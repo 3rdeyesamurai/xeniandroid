@@ -1,0 +1,80 @@
+package com.xenia.fold7.thermal
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import com.xenia.fold7.ui.components.LabeledSwitch
+import com.xenia.fold7.ui.components.SectionCard
+import com.xenia.fold7.ui.theme.LocalDesignTokens
+
+@Composable
+fun PerformanceScreen(
+    thermal: ThermalUiState,
+    hudEnabled: Boolean,
+    flexSplitEnabled: Boolean,
+    onThermalMode: (Boolean) -> Unit,
+    onDismissGuidance: (dontShowAgain: Boolean) -> Unit,
+    onReenableGuidance: () -> Unit,
+    onHudChange: (Boolean) -> Unit,
+    onFlexSplitChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val t = LocalDesignTokens.current
+    Column(
+        modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(t.spacing.md.dp),
+        verticalArrangement = Arrangement.spacedBy(t.spacing.md.dp),
+    ) {
+        Text("Performance", style = MaterialTheme.typography.headlineMedium, color = MaterialTheme.colorScheme.onBackground)
+        SectionCard("Thermal") {
+            LabeledSwitch(
+                label = "Thermal Mode",
+                description = if (thermal.thermalModeEnabled) {
+                    "On: the thermal ladder engages earlier and the frame-rate target is capped for long sessions."
+                } else {
+                    "Off: Standard. The governor still protects the device."
+                },
+                checked = thermal.thermalModeEnabled,
+                onCheckedChange = onThermalMode,
+            )
+            if (thermal.pendingUntilSession) {
+                Text("Saved. It will apply when a game session starts.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        if (thermal.showGuidance) {
+            SectionCard(thermal.guidance.title) {
+                Text(thermal.guidance.body, color = MaterialTheme.colorScheme.onSurface)
+                Row(horizontalArrangement = Arrangement.spacedBy(t.spacing.sm.dp)) {
+                    Button(onClick = { onDismissGuidance(false) }) { Text("Dismiss") }
+                    OutlinedButton(onClick = { onDismissGuidance(true) }) { Text("Don't show again") }
+                }
+            }
+        } else if (thermal.guidanceDontShowAgain) {
+            OutlinedButton(onClick = onReenableGuidance) { Text("Show charging-heat guidance again") }
+        }
+        SectionCard("Display") {
+            LabeledSwitch(
+                label = "Flex split",
+                description = "When half-folded, play on the upper half and show controls and HUD below.",
+                checked = flexSplitEnabled,
+                onCheckedChange = onFlexSplitChange,
+            )
+            LabeledSwitch(
+                label = "Telemetry HUD",
+                description = "Off by default. Shows FPS, frame times, thermal state and driver status.",
+                checked = hudEnabled,
+                onCheckedChange = onHudChange,
+            )
+        }
+    }
+}
