@@ -1,0 +1,47 @@
+From: Xenia Fold 7 Backend <backend@xenia-fold7.local>
+Subject: [PATCH P1] Use host-injected Turnip loader handle on Android (zero libvulkan.so dlopen)
+
+Injects the Turnip Vulkan ICD handle opened via turnip_loader (RTLD_LOCAL)
+from xe_vulkan_get_injected_handle() instead of calling dlopen("libvulkan.so").
+Enforces GATE-C6 and NG-5 (never silently fall back to system libvulkan.so).
+---
+
+diff --git a/src/xenia/ui/vulkan/vulkan_instance.cc b/src/xenia/ui/vulkan/vulkan_instance.cc
+index f62272e..b31561d 100644
+--- a/src/xenia/ui/vulkan/vulkan_instance.cc
++++ b/src/xenia/ui/vulkan/vulkan_instance.cc
+@@ -45,6 +45,10 @@ DEFINE_bool(
+     "the OS debug output.",
+     "Vulkan");
+ 
++#if XE_PLATFORM_ANDROID
++extern "C" void* xe_vulkan_get_injected_handle(void);
++#endif
++
+ namespace xe {
+ namespace ui {
+ namespace vulkan {
+@@ -64,16 +68,21 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(
+   bool functions_loaded = true;
+ #if XE_PLATFORM_LINUX
+ #if XE_PLATFORM_ANDROID
+-  const char* const loader_library_name = "libvulkan.so";
++  // Patch P1 (GATE-C6 / NG-5): Use Turnip ICD handle injected by turnip_loader.
++  vulkan_instance->loader_ = xe_vulkan_get_injected_handle();
++  if (!vulkan_instance->loader_) {
++    XELOGE("No injected Turnip Vulkan loader handle; refusing system fallback");
++    return nullptr;
++  }
+ #else
+   const char* const loader_library_name = "libvulkan.so.1";
+-#endif
+   // http://developer.download.nvidia.com/mobile/shield/assets/Vulkan/UsingtheVulkanAPI.pdf
+   vulkan_instance->loader_ = dlopen(loader_library_name, RTLD_NOW | RTLD_LOCAL);
+   if (!vulkan_instance->loader_) {
+     XELOGE("Failed to load {}", loader_library_name);
+     return nullptr;
+   }
++#endif
+ #define XE_VULKAN_LOAD_LOADER_FUNCTION(name)                             \
+   functions_loaded &=                                                    \
+       (ifn.name = PFN_##name(dlsym(vulkan_instance->loader_, #name))) != \

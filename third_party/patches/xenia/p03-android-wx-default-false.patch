@@ -1,0 +1,27 @@
+From: Xenia Fold 7 Backend <backend@xenia-fold7.local>
+Subject: [PATCH P3] Default writable_executable_memory to false on Android
+
+Forces dual-mapped RW/RX JIT views on Android 15/16 (SELinux W^X enforcement)
+instead of requesting PROT_READ|PROT_WRITE|PROT_EXEC mappings.
+---
+
+diff --git a/src/xenia/base/memory.cc b/src/xenia/base/memory.cc
+index 709f9ad..5cf7e4b 100644
+--- a/src/xenia/base/memory.cc
++++ b/src/xenia/base/memory.cc
+@@ -16,8 +16,14 @@
+ #include <arm_neon.h>
+ #endif
+ 
++// Patch P3: Enforce dual-mapped W^X (RW/RX) JIT views by default on Android.
++#if XE_PLATFORM_ANDROID
++#define XE_WRITABLE_EXECUTABLE_DEFAULT false
++#else
++#define XE_WRITABLE_EXECUTABLE_DEFAULT true
++#endif
+ DEFINE_bool(
+-    writable_executable_memory, true,
++    writable_executable_memory, XE_WRITABLE_EXECUTABLE_DEFAULT,
+     "Allow mapping memory with both write and execute access, for simulating "
+     "behavior on platforms where that's not supported",
+     "Memory");

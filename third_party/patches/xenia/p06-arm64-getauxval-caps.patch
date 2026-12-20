@@ -1,0 +1,45 @@
+From: Xenia Fold 7 Backend <backend@xenia-fold7.local>
+Subject: [PATCH P6] Use getauxval(AT_HWCAP) on Android ARM64 instead of xbyak /sys probing
+
+Avoids SELinux-restricted /sys CPU topology reads inside Xbyak_aarch64::util::Cpu
+on Android by querying AT_HWCAP directly via getauxval().
+---
+
+diff --git a/src/xenia/base/platform_arm64.cc b/src/xenia/base/platform_arm64.cc
+index d6cb9ee..66d000d 100644
+--- a/src/xenia/base/platform_arm64.cc
++++ b/src/xenia/base/platform_arm64.cc
+@@ -16,6 +16,10 @@
+ #define XBYAK_NO_OP_NAMES
+ #include "third_party/xbyak_aarch64/xbyak_aarch64/xbyak_aarch64.h"
+ #include "third_party/xbyak_aarch64/xbyak_aarch64/xbyak_aarch64_util.h"
++#if XE_PLATFORM_ANDROID
++#include <asm/hwcap.h>
++#include <sys/auxv.h>
++#endif
+ DEFINE_int64(a64_extension_mask, -1LL,
+              "Allow the detection and utilization of specific instruction set "
+              "features.\n"
+@@ -39,6 +43,14 @@ XE_NOINLINE
+ void InitFeatureFlags() {
+   uint64_t feature_flags_ = 0U;
+   {
++#if XE_PLATFORM_ANDROID
++    // Patch P6: Use getauxval(AT_HWCAP) on Android to avoid /sys probing.
++    const unsigned long hwcap = getauxval(AT_HWCAP);
++    if ((cvars::a64_extension_mask & kA64EmitLSE) == kA64EmitLSE &&
++        (hwcap & HWCAP_ATOMICS) != 0) {
++      feature_flags_ |= kA64EmitLSE;
++    }
++#else
+     Xbyak_aarch64::util::Cpu cpu_;
+ #define TEST_EMIT_FEATURE(emit, ext)                \
+   if ((cvars::a64_extension_mask & emit) == emit) { \
+@@ -47,6 +59,7 @@ void InitFeatureFlags() {
+     TEST_EMIT_FEATURE(kA64EmitLSE,
+                       Xbyak_aarch64::util::XBYAK_AARCH64_HWCAP_ATOMIC);
+ #undef TEST_EMIT_FEATURE
++#endif
+   }
+ 
+   // Detect whether FPCR.FZ flushes denormal float32 inputs to zero.

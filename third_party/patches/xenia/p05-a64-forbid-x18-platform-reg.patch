@@ -1,0 +1,27 @@
+From: Xenia Fold 7 Backend <backend@xenia-fold7.local>
+Subject: [PATCH P5] Forbid x18/w18 platform register in A64Emitter (Android SCS)
+
+Android ARM64 reserves x18 as the Shadow Call Stack (SCS) platform register.
+Documents and guards the scratch register range as x0-x17 (never x18/w18).
+
+---
+ src/xenia/cpu/backend/a64/a64_emitter.h | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/src/xenia/cpu/backend/a64/a64_emitter.h b/src/xenia/cpu/backend/a64/a64_emitter.h
+index 000000000..111111111 100644
+--- a/src/xenia/cpu/backend/a64/a64_emitter.h
++++ b/src/xenia/cpu/backend/a64/a64_emitter.h
+@@ -79,8 +79,10 @@ class A64Emitter : public oaknut::CodeGenerator {
+             std::vector<SourceMapEntry>* out_source_map);
+ 
+  public:
+-  // Reserved: sp, x19 (backend context), x20 (context), x21 (membase)
+-  // Scratch: x0-x18 (caller-saved), v0-v3
++  // Patch P5: x18/w18 is reserved by Android AArch64 Shadow Call Stack (SCS).
++  // Reserved: sp, x18 (platform/SCS), x19 (backend context), x20 (context),
++  //           x21 (membase)
++  // Scratch: x0-x17 (caller-saved), v0-v3 (NEVER allocate or clobber x18/w18)
+   // Available GPRs for register allocator: x22-x28
+   static constexpr int GPR_COUNT = 7;
+   // Available VEC regs: v4-v15, v16-v31

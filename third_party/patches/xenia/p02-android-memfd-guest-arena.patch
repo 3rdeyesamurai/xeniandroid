@@ -1,0 +1,35 @@
+From: Xenia Fold 7 Backend <backend@xenia-fold7.local>
+Subject: [PATCH P2] Prefer Rust page_size memfd_create helper on Android API 35+
+
+Routes CreateFileMappingHandle on Android through xe_mem_create_guest_memfd()
+from the Rust page_size crate (single sparse memfd for the 4.5 GiB guest
+memory arena and dual-mapped W^X JIT mappings) before ASharedMemory fallback.
+---
+
+diff --git a/src/xenia/base/memory_posix.cc b/src/xenia/base/memory_posix.cc
+index b2af11f..40a5ae9 100644
+--- a/src/xenia/base/memory_posix.cc
++++ b/src/xenia/base/memory_posix.cc
+@@ -445,10 +445,22 @@ bool QueryProtect(void* base_address, size_t& length, PageAccess& access_out) {
+ #endif  // XE_PLATFORM_MAC
+ }
+ 
++#if XE_PLATFORM_ANDROID
++extern "C" int32_t xe_mem_create_guest_memfd(uint64_t size_bytes,
++                                             int32_t* out_fd);
++#endif
++
+ FileMappingHandle CreateFileMappingHandle(const std::filesystem::path& path,
+                                           size_t length, PageAccess access,
+                                           bool commit) {
+ #if XE_PLATFORM_ANDROID
++  // Patch P2: Prefer Rust page_size memfd_create backing on API 35+ (16 KiB safe).
++  int32_t rust_memfd = -1;
++  if (xe_mem_create_guest_memfd(static_cast<uint64_t>(length), &rust_memfd) ==
++          0 &&
++      rust_memfd >= 0) {
++    return rust_memfd;
++  }
+   // TODO(Triang3l): Check if memfd can be used instead on API 30+.
+   if (android_ASharedMemory_create_) {
+     int sharedmem_fd = android_ASharedMemory_create_(path.c_str(), length);

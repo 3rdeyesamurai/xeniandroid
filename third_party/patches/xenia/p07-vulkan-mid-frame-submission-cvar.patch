@@ -1,0 +1,39 @@
+From: Xenia Fold 7 Backend <backend@xenia-fold7.local>
+Subject: [PATCH P7] Expose vulkan_mid_frame_submission_draws cvar for Adreno 830 TBDR pacing
+
+Exposes the draw-call threshold in EndSubmissionIfGpuStarved() as a cvar
+(default 128; tunable per game profile for Adreno 830 GMEM tile binning).
+
+---
+ src/xenia/gpu/vulkan/vulkan_command_processor.cc | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+index 000000000..111111111 100644
+--- a/src/xenia/gpu/vulkan/vulkan_command_processor.cc
++++ b/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+@@ -55,6 +55,12 @@ DEFINE_bool(vulkan_depth_bias_force_unorm, true,
+             "Z-fight, especially with reversed depth.",
+             "Vulkan");
+ 
++DEFINE_uint32(
++    vulkan_mid_frame_submission_draws, 128,
++    "Minimum draw calls before EndSubmissionIfGpuStarved() considers a "
++    "mid-frame Vulkan queue submission (0 disables mid-frame flush).",
++    "Vulkan");
++
+ namespace xe {
+ namespace gpu {
+ namespace vulkan {
+@@ -2667,7 +2673,10 @@ void VulkanCommandProcessor::OnPrimaryBufferEnd() {
+ 
+ void VulkanCommandProcessor::EndSubmissionIfGpuStarved() {
+   // Bounds the submissions in a frame.
+-  constexpr uint32_t kMinDraws = 128;
++  const uint32_t kMinDraws = cvars::vulkan_mid_frame_submission_draws;
++  if (kMinDraws == 0) {
++    return;
++  }
+   constexpr uint32_t kDrawsPerCheck = 16;
+   // One earlier submission may still be queued, so the GPU has work while this
+   // one is replayed.

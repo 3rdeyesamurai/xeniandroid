@@ -1,0 +1,61 @@
+From: Xenia Fold 7 Backend <backend@xenia-fold7.local>
+Subject: [PATCH P9] Set Android Turnip A8xx defaults for GPU host-buffer & raw CNTVCT clock
+
+Turnip A8xx lacks VK_EXT_external_memory_host, so shared_memory_zero_copy and
+enable_host_buffer must default to false on Android. Also defaults
+clock_no_scaling and clock_source_raw to true on Android ARM64 (Oryon CNTVCT_EL0).
+---
+
+diff --git a/src/xenia/base/clock.cc b/src/xenia/base/clock.cc
+index 20d406f..e89dd8c 100644
+--- a/src/xenia/base/clock.cc
++++ b/src/xenia/base/clock.cc
+@@ -21,11 +21,17 @@
+ 
+ #endif
+ 
+-DEFINE_bool(clock_no_scaling, false,
++// Patch P9: Default raw CNTVCT_EL0 clock on Android ARM64 (Snapdragon 8 Elite).
++#if XE_PLATFORM_ANDROID
++#define XE_CLOCK_RAW_DEFAULT true
++#else
++#define XE_CLOCK_RAW_DEFAULT false
++#endif
++DEFINE_bool(clock_no_scaling, XE_CLOCK_RAW_DEFAULT,
+             "Disable scaling code. Time management and locking is bypassed. "
+             "Guest system time is directly pulled from host.",
+             "CPU");
+-DEFINE_bool(clock_source_raw, false,
++DEFINE_bool(clock_source_raw, XE_CLOCK_RAW_DEFAULT,
+             "On x64, Use the RDTSC instruction as the time source. Requires "
+             "invariant TSC. "
+             "On a64, Use the CNTVCT_EL0 register as the time source",
+diff --git a/src/xenia/gpu/gpu_flags.cc b/src/xenia/gpu/gpu_flags.cc
+index 363e6f1..5e3ba5b 100644
+--- a/src/xenia/gpu/gpu_flags.cc
++++ b/src/xenia/gpu/gpu_flags.cc
+@@ -16,7 +16,8 @@
+ // Unified-memory hosts (Apple Silicon, Windows on ARM) benefit from aliasing
+ // guest RAM directly. x86-64 hosts are overwhelmingly discrete, where it is
+ // slow, so default off there.
+-#if XE_ARCH_ARM64
++// Patch P9: Turnip A8xx lacks VK_EXT_external_memory_host; keep off on Android.
++#if XE_ARCH_ARM64 && !XE_PLATFORM_ANDROID
+ #define XE_GPU_ZERO_COPY_DEFAULT true
+ #else
+ #define XE_GPU_ZERO_COPY_DEFAULT false
+@@ -32,8 +33,13 @@ DEFINE_bool(
+     "GPU");
+ #undef XE_GPU_ZERO_COPY_DEFAULT
+ 
++#if XE_PLATFORM_ANDROID
++#define XE_ENABLE_HOST_BUFFER_DEFAULT false
++#else
++#define XE_ENABLE_HOST_BUFFER_DEFAULT true
++#endif
+ DEFINE_bool(
+-    enable_host_buffer, true,
++    enable_host_buffer, XE_ENABLE_HOST_BUFFER_DEFAULT,
+     "Import guest RAM as a second GPU buffer, so memexport output and resolve "
+     "readback reach the CPU in place rather than through a staging copy. With "
+     "it off, or where the driver can't import guest RAM, both fall back to "

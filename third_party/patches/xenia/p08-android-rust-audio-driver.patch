@@ -1,0 +1,116 @@
+From: Xenia Fold 7 Backend <backend@xenia-fold7.local>
+Subject: [PATCH P8] Add Android RustAudioDriver (--apu=android) bridging XMA2 to Rust SPSC ring
+
+Adds src/xenia/apu/android/rust_audio_driver.{h,cc} (< 120 LOC) forwarding
+SubmitFrame(float*) and SetVolume(float) to the lock-free Rust audio_pipeline
+and NDK AAudio Exclusive LowLatency bridge.
+
+---
+ src/xenia/apu/android/rust_audio_driver.cc | 52 ++++++++++++++++++++++++++++++
+ src/xenia/apu/android/rust_audio_driver.h  | 34 +++++++++++++++++++
+ 2 files changed, 86 insertions(+)
+ create mode 100644 src/xenia/apu/android/rust_audio_driver.cc
+ create mode 100644 src/xenia/apu/android/rust_audio_driver.h
+
+diff --git a/src/xenia/apu/android/rust_audio_driver.h b/src/xenia/apu/android/rust_audio_driver.h
+new file mode 100644
+index 000000000..111111111
+--- /dev/null
++++ b/src/xenia/apu/android/rust_audio_driver.h
+@@ -0,0 +1,34 @@
++/**
++ * Xenia Fold 7 Patch P8: Android AudioDriver forwarding XMA2 PCM frames
++ * into the lock-free Rust audio_pipeline SPSC ring + NDK AAudio bridge.
++ */
++
++#ifndef XENIA_APU_ANDROID_RUST_AUDIO_DRIVER_H_
++#define XENIA_APU_ANDROID_RUST_AUDIO_DRIVER_H_
++
++#include "xenia/apu/audio_driver.h"
++
++namespace xe {
++namespace apu {
++namespace android {
++
++class RustAudioDriver final : public AudioDriver {
++ public:
++  RustAudioDriver() = default;
++  ~RustAudioDriver() override { Shutdown(); }
++
++  bool Initialize() override;
++  void Shutdown() override;
++  void SubmitFrame(float* samples) override;
++  void SetVolume(float volume) override;
++  bool QueuesFrames() const override { return true; }
++
++ private:
++  bool initialized_ = false;
++};
++
++}  // namespace android
++}  // namespace apu
++}  // namespace xe
++
++#endif  // XENIA_APU_ANDROID_RUST_AUDIO_DRIVER_H_
+diff --git a/src/xenia/apu/android/rust_audio_driver.cc b/src/xenia/apu/android/rust_audio_driver.cc
+new file mode 100644
+index 000000000..111111111
+--- /dev/null
++++ b/src/xenia/apu/android/rust_audio_driver.cc
+@@ -0,0 +1,52 @@
++#include "xenia/apu/android/rust_audio_driver.h"
++
++#include <cstdint>
++
++extern "C" {
++struct XeAudioConfig {
++  uint32_t sample_rate_hz;
++  uint32_t channels;
++  uint32_t ring_capacity_frames;
++  uint32_t pump_period_num_us;
++  uint32_t pump_period_den_us;
++};
++int32_t xe_audio_init(const XeAudioConfig* cfg);
++int32_t xe_audio_shutdown(void);
++int32_t xe_audio_submit_f32(const float* interleaved_pcm, uint32_t frame_count,
++                            uint32_t* out_written_frames);
++int32_t xe_audio_set_volume(float volume);
++int32_t xe_aaudio_start(uint32_t sample_rate_hz, uint32_t channels);
++int32_t xe_aaudio_stop(void);
++}
++
++namespace xe {
++namespace apu {
++namespace android {
++
++bool RustAudioDriver::Initialize() {
++  if (initialized_) return true;
++  const XeAudioConfig cfg{kFrameFrequencyDefault, kFrameChannelsDefault, 1u << 12,
++                          16000u, 3u};
++  if (xe_audio_init(&cfg) != 0) return false;
++  if (xe_aaudio_start(kFrameFrequencyDefault, kFrameChannelsDefault) != 0) {
++    xe_audio_shutdown();
++    return false;
++  }
++  initialized_ = true;
++  return true;
++}
++
++void RustAudioDriver::Shutdown() {
++  if (!initialized_) return;
++  xe_aaudio_stop();
++  xe_audio_shutdown();
++  initialized_ = false;
++}
++
++void RustAudioDriver::SubmitFrame(float* samples) {
++  if (!initialized_ || !samples) return;
++  uint32_t written = 0;
++  xe_audio_submit_f32(samples, kChannelSamplesDefault, &written);
++}
++
++void RustAudioDriver::SetVolume(float volume) { xe_audio_set_volume(volume); }
++
++}  // namespace android
++}  // namespace apu
++}  // namespace xe
