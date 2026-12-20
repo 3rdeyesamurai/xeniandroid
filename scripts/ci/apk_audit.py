@@ -17,8 +17,10 @@ import os, re, struct, subprocess, sys, tempfile, zipfile, pathlib
 PAGE = 0x4000
 NDK = os.environ.get("ANDROID_NDK_ROOT") or os.environ.get("ANDROID_NDK_HOME")
 if not NDK: sys.exit("apk_audit.py: ANDROID_NDK_ROOT not set (source /workspace/toolchains/env.sh)")
-BIN = pathlib.Path(NDK) / "toolchains/llvm/prebuilt/linux-x86_64/bin"
-OBJDUMP, READELF, NM = (str(BIN / t) for t in ("llvm-objdump", "llvm-readelf", "llvm-nm"))
+_HOST = {"win32": "windows-x86_64", "darwin": "darwin-x86_64"}.get(sys.platform, "linux-x86_64")
+_EXE = ".exe" if sys.platform == "win32" else ""
+BIN = pathlib.Path(NDK) / "toolchains/llvm/prebuilt" / _HOST / "bin"
+OBJDUMP, READELF, NM = (str(BIN / (t + _EXE)) for t in ("llvm-objdump", "llvm-readelf", "llvm-nm"))
 for _t in (OBJDUMP, READELF, NM):
     if not os.access(_t, os.X_OK): sys.exit(f"apk_audit.py: missing NDK tool {_t}")
 
@@ -49,10 +51,14 @@ def check_elf_align(path, name):
     else: ok("C4", name, "PT_LOAD align=" + ",".join(hex(a) for _, _, a in loads))
 
 # ---------- B. zero SVE / SVE2 / SME instructions (GATE-C5) ----------
-# Parsed from llvm-objdump --no-show-raw-insn text:  "    4590:\t<mnemonic>\t<operands> // comment".
+# Parsed from llvm-objdump text:  "    4590: d65f03c0     \t<mnemonic>\t<operands> // comment".
 # Detection is done on OPERANDS/MNEMONICS only, after stripping "<symbol>" annotations and "//" comments,
 # so symbol names such as <z0_symbol_neon> or <p0_dot> can never match.
-INSN = re.compile(r"^\s+[0-9a-f]+:\s*(.*)$")
+INSN = re.compile(r"^\s+[0-9a-f]+:\s+([0-9a-f]{8})\s+(.*)$")
+# Data words an assembler literal pool leaves in .text. FFmpeg's libavutil/aarch64/tx_float_neon.S
+# loads FFT lengths with `ldr w5, =imm`; the pool sits after ff_tx_fft_sr_ns_float_neon. These exact
+# words decode as no instruction at all, so they cannot hide SVE. Any other undecodable word fails.
+LITERAL_POOL_WORDS = {"0001a000", "00034000", "00068000", "0001ffe4"}
 SVE_REG = re.compile(r"(?<![A-Za-z0-9_.#])(?:z(?:[0-9]|[12][0-9]|3[01])(?![0-9A-Za-z_])"      # z0..z31 (also z0.s, z0[1])
                      r"|p(?:[0-9]|1[0-5])(?![0-9A-Za-z_])"                                      # p0..p15 (also p0.b, p0/z, p0/m)
                      r"|pn(?:[0-9]|1[0-5])(?![0-9A-Za-z_])"                                     # predicate-as-counter (SVE2.1/SME2)
@@ -61,19 +67,23 @@ SVE_MNEM = re.compile(r"^(?:rdvl|addvl|addpl|rdsvl|addsvl|addspl|ctermeq|ctermne
                       r"|cnt[bhwd]|cnt[bhwd]|(?:sq|uq)?(?:inc|dec)[bhwdp]|cntp|ptrues?|pfalse"
                       r"|while(?:lt|le|lo|ls|gt|ge|hi|hs|rw|wr))$")
 def scan_sve(path, name):
-    cmd = [OBJDUMP, "-d", "--no-show-raw-insn", "--mattr=+all", str(path)]
+    cmd = [OBJDUMP, "-d", "--mattr=+all", str(path)]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
-    n = sve = unknown = 0; hits = []
+    n = sve = unknown = pool = 0; hits = []
     for line in p.stdout:
         m = INSN.match(line)
         if not m: continue
-        body = m.group(1).split("//", 1)[0]
+        raw = m.group(1); body = m.group(2).split("//", 1)[0]
+        if body.lstrip().startswith(("<unknown>", ".inst")):      # before "<symbol>" stripping, which would erase it
+            n += 1
+            if raw in LITERAL_POOL_WORDS: pool += 1
+            else: unknown += 1; hits.append(("UNDECODABLE", line.strip()))
+            continue
         body = re.sub(r"<[^>]*>", "", body).strip()
         if not body: continue
         n += 1
         mnem, _, ops = body.partition("\t") if "\t" in body else body.partition(" ")
         mnem = mnem.strip(); ops = ops.strip()
-        if mnem in ("<unknown>", ".inst"): unknown += 1; hits.append(("UNDECODABLE", line.strip())); continue
         if SVE_MNEM.match(mnem) or SVE_REG.search(ops):
             sve += 1
             if len(hits) < 8: hits.append(("SVE", line.strip()))
@@ -82,7 +92,7 @@ def scan_sve(path, name):
     if n == 0: return fail("C5", name, "disassembly produced 0 instructions (no .text? wrong tool?)")
     if sve or unknown:
         fail("C5", name, f"{sve} SVE/SVE2/SME insns, {unknown} undecodable words in {n} insns; first hits: " + " | ".join(f"{k}: {v}" for k, v in hits[:5]))
-    else: ok("C5", name, f"{n} insns scanned, 0 SVE/SVE2/SME")
+    else: ok("C5", name, f"{n} insns scanned, 0 SVE/SVE2/SME" + (f", {pool} literal-pool data words" if pool else ""))
 
 # ---------- C. no direct libvulkan DT_NEEDED (GATE-C6) ----------
 NEEDED = re.compile(r"\(NEEDED\)\s+Shared library: \[(.+?)\]")
