@@ -8,3 +8,5 @@ emulator-core/src/main/rust/target/
 local.properties
 *.iml
 .idea/
+captures/
+.kotlin/
