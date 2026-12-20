@@ -33,12 +33,17 @@ fun interface ManifestProvider {
     fun readJson(): String
 }
 
+/** An activation waiting for the user's explicit OK because the driver is not Verified (ED lock 5). */
+data class PendingDriverConfirmation(val driverId: String, val displayName: String, val kind: DriverBadgeKind)
+
 data class DriverManagerUiState(
     val registry: DriverRegistry = DriverRegistry(),
     val manifestError: String? = null,
     /** True while the bundled artifact digest is still `PENDING_M0_ARTIFACT_PIN`. */
     val bundledPinPending: Boolean = false,
     val importInProgress: Boolean = false,
+    /** Set when the user chose an unverified (or pending-pin) driver; the UI must show the confirmation dialog. */
+    val pendingConfirmation: PendingDriverConfirmation? = null,
     /** One-shot human-readable result of the last action; UI shows it and calls [DriverManagerViewModel.consumeMessage]. */
     val message: String? = null,
 )
@@ -157,8 +162,33 @@ class DriverManagerViewModel(
         applyChange(_state.value.registry.select(driverId))
     }
 
-    /** "Apply and test": select, then bring Vulkan up with the current sysmem toggle; roll back on failure. */
-    fun activate(driverId: String) {
+    /**
+     * The only way the UI selects a driver. Verified drivers activate immediately; Unverified and pending-pin drivers
+     * open the confirmation dialog first ([confirmPendingActivation] continues); Mismatch is blocked and never reaches
+     * native. A pending-pin bundled driver is never reported as Verified (see [DriverBadgeKind.of]).
+     */
+    fun requestActivate(driverId: String) {
+        val driver = _state.value.registry.find(driverId) ?: return message("Unknown driver $driverId")
+        val kind = DriverBadgeKind.of(driver)
+        when {
+            kind.isBlocked -> message("${driver.displayName} is blocked: its SHA-256 does not match, so it is never loaded.")
+            kind.requiresConfirmation -> _state.update { it.copy(pendingConfirmation = PendingDriverConfirmation(driverId, driver.displayName, kind)) }
+            else -> activate(driverId)
+        }
+    }
+
+    fun confirmPendingActivation() {
+        val pending = _state.value.pendingConfirmation ?: return
+        _state.update { it.copy(pendingConfirmation = null) }
+        activate(pending.driverId)
+    }
+
+    fun cancelPendingActivation() = _state.update { it.copy(pendingConfirmation = null) }
+
+    /** "Apply and test": select, then bring Vulkan up with the current sysmem toggle; roll back on failure. Mismatch never loads. */
+    private fun activate(driverId: String) {
+        val driver = _state.value.registry.find(driverId) ?: return message("Unknown driver $driverId")
+        if (DriverBadgeKind.of(driver).isBlocked) return message("${driver.displayName} is blocked and is never loaded.")
         select(driverId)
         if (_state.value.registry.activeId != driverId) return
         val status = bridge.openVulkan(driverId, nativeLibDir, _state.value.registry.sysmemFallback)

@@ -24,6 +24,8 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import com.xenia.fold7.ui.components.LocalControlsBandTopPx
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
@@ -107,7 +109,9 @@ fun XeniaApp(container: AppContainer, callbacks: ShellCallbacks, driverExpectedS
                 DriverManagerScreen(
                     state = driverState,
                     onImport = { sha -> driverExpectedSha(sha); callbacks.onPickDriverZip() },
-                    onUse = drivers::activate,
+                    onUse = drivers::requestActivate,
+                    onConfirmUnverified = drivers::confirmPendingActivation,
+                    onCancelUnverified = drivers::cancelPendingActivation,
                     onDelete = drivers::delete,
                     onRollback = drivers::rollback,
                     onSysmemChange = drivers::setSysmemFallback,
@@ -176,16 +180,18 @@ private fun FlexShell(
 ) {
     val density = LocalDensity.current
     val top = WindowInsets.systemBars.union(WindowInsets.displayCutout).only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
-    Column(Modifier.fillMaxSize()) {
-        Box(Modifier.fillMaxWidth().height(with(density) { flex.game.heightPx.toDp() }).clipToBounds().windowInsetsPadding(top)) {
-            destinations()
-        }
-        Spacer(Modifier.fillMaxWidth().height(with(density) { (flex.controls.topPx - flex.game.bottomPx).toDp() }))
-        Column(Modifier.weight(1f).fillMaxWidth()) {
-            Box(Modifier.weight(1f).fillMaxWidth()) {
-                if (current == AppDestination.Play) FlexControlsPane()
+    CompositionLocalProvider(LocalControlsBandTopPx provides flex.controls.topPx) {
+        Column(Modifier.fillMaxSize()) {
+            Box(Modifier.fillMaxWidth().height(with(density) { flex.game.heightPx.toDp() }).clipToBounds().windowInsetsPadding(top)) {
+                destinations()
             }
-            ShellNavigationBar(current, navigate)
+            Spacer(Modifier.fillMaxWidth().height(with(density) { (flex.controls.topPx - flex.game.bottomPx).toDp() }))
+            Column(Modifier.weight(1f).fillMaxWidth()) {
+                Box(Modifier.weight(1f).fillMaxWidth()) {
+                    if (current == AppDestination.Play) FlexControlsPane()
+                }
+                ShellNavigationBar(current, navigate)
+            }
         }
     }
 }

@@ -42,6 +42,12 @@ class DriverManagerViewModelTest {
     private val pinnedSha = Sha256.hexOf(pinnedBytes)
     private val pinnedManifest = asset.replace("PENDING_M0_ARTIFACT_PIN", pinnedSha).replace("pending_m0_artifact_pin", "pinned")
 
+    /** What a user does for an Unverified driver: choose it, then accept the confirmation dialog. */
+    private fun DriverManagerViewModel.activateConfirmed(id: String) {
+        requestActivate(id)
+        if (state.value.pendingConfirmation != null) confirmPendingActivation()
+    }
+
     private fun vm(
         manifestJson: String = asset,
         bridge: FakeDriverBridge = FakeDriverBridge(),
@@ -158,7 +164,7 @@ class DriverManagerViewModelTest {
         val bridge = FakeDriverBridge()
         val v = vm(bridge = bridge, store = store)
         v.importZip(FakeZip("one".toByteArray()))
-        v.activate("user-import-1")
+        v.activateConfirmed("user-import-1")
         val r = v.state.value.registry
         assertEquals("user-import-1", r.activeId)
         assertEquals("user-import-1", r.lastKnownGoodId)
@@ -173,9 +179,9 @@ class DriverManagerViewModelTest {
         val v = vm(bridge = bridge)
         v.importZip(FakeZip("one".toByteArray()))
         v.importZip(FakeZip("two".toByteArray()))
-        v.activate("user-import-1")
+        v.activateConfirmed("user-import-1")
         bridge.failingDriverIds += "user-import-2"
-        v.activate("user-import-2")
+        v.activateConfirmed("user-import-2")
         val r = v.state.value.registry
         assertEquals("user-import-1", r.activeId)
         assertEquals("user-import-2", r.lastRollback?.fromDriverId)
@@ -191,7 +197,7 @@ class DriverManagerViewModelTest {
         assertFalse(v.state.value.registry.sysmemFallback)
         v.setSysmemFallback(true)
         assertTrue(store.getBoolean(DriverManagerViewModel.KEY_SYSMEM, false))
-        v.activate("user-import-1")
+        v.activateConfirmed("user-import-1")
         assertEquals(true, bridge.lastSysmemFlag)
         assertTrue(vm(bridge = bridge, store = store).state.value.registry.sysmemFallback)
     }
@@ -202,7 +208,7 @@ class DriverManagerViewModelTest {
         val v = vm(bridge = bridge)
         v.importZip(FakeZip("one".toByteArray()))
         v.importZip(FakeZip("two".toByteArray()))
-        v.activate("user-import-1")
+        v.activateConfirmed("user-import-1")
         v.select("user-import-2")
         v.rollback()
         assertEquals("user-import-1", v.state.value.registry.activeId)
@@ -218,5 +224,80 @@ class DriverManagerViewModelTest {
         assertEquals(2, v.state.value.registry.drivers.size)
         v.delete("user-import-1")
         assertEquals(listOf("turnip-a8xx-bundled-v1"), v.state.value.registry.drivers.map { it.driverId })
+    }
+
+    // ---- ED lock 5: unverified / pending-pin selection needs confirmation and is never shown as Verified ----
+
+    private val bundledId = "turnip-a8xx-bundled-v1"
+
+    @Test
+    fun selectingTheBundledPendingPinDriverShowsTheConfirmationDialogAndNeverClaimsVerified() {
+        val bridge = FakeDriverBridge()
+        val v = vm(bridge = bridge)
+        v.requestActivate(bundledId)
+        val pending = v.state.value.pendingConfirmation
+        assertNotNull("confirmation dialog must be requested", pending)
+        assertEquals(bundledId, pending!!.driverId)
+        assertEquals(DriverBadgeKind.PendingPin, pending.kind)
+        assertEquals("Hash pending pin", pending.kind.label)
+        // Nothing reached native and nothing became active before the user said yes.
+        assertNull(bridge.selected)
+        assertNull(bridge.lastSysmemFlag)
+        assertNull(v.state.value.registry.activeId)
+        // Never Verified: before, during and after confirmation.
+        assertEquals(DriverBadgeKind.PendingPin, DriverBadgeKind.of(v.state.value.registry.find(bundledId)!!))
+        v.confirmPendingActivation()
+        assertNull(v.state.value.pendingConfirmation)
+        assertEquals(bundledId, v.state.value.registry.activeId)
+        assertEquals(bundledId, bridge.selected)
+        assertEquals(DriverVerifyStatus.Unverified, v.state.value.registry.find(bundledId)!!.status)
+        assertEquals(DriverBadgeKind.PendingPin, DriverBadgeKind.of(v.state.value.registry.find(bundledId)!!))
+    }
+
+    @Test
+    fun cancellingTheConfirmationLeavesEverythingUntouched() {
+        val bridge = FakeDriverBridge()
+        val v = vm(bridge = bridge)
+        v.requestActivate(bundledId)
+        v.cancelPendingActivation()
+        assertNull(v.state.value.pendingConfirmation)
+        assertNull(v.state.value.registry.activeId)
+        assertNull(bridge.selected)
+        v.confirmPendingActivation() // nothing pending: no-op
+        assertNull(bridge.selected)
+    }
+
+    @Test
+    fun importedUnverifiedDriverAlsoNeedsConfirmation() {
+        val bridge = FakeDriverBridge()
+        val v = vm(bridge = bridge)
+        v.importZip(FakeZip("one".toByteArray()))
+        v.requestActivate("user-import-1")
+        assertEquals(DriverBadgeKind.Unverified, v.state.value.pendingConfirmation?.kind)
+        assertNull(bridge.selected)
+    }
+
+    @Test
+    fun pinnedVerifiedBundledDriverActivatesWithoutADialog() {
+        val bridge = FakeDriverBridge()
+        val v = vm(pinnedManifest, bridge)
+        v.requestActivate(bundledId)
+        assertNull(v.state.value.pendingConfirmation)
+        assertEquals(bundledId, v.state.value.registry.activeId)
+        assertEquals(DriverBadgeKind.Verified, DriverBadgeKind.of(v.state.value.registry.find(bundledId)!!))
+    }
+
+    @Test
+    fun mismatchIsBlockedWithoutADialogOrANativeCall() {
+        val bridge = FakeDriverBridge()
+        val mismatching = object : com.xenia.fold7.nativebridge.DriverBridge by bridge {
+            override fun list() = listOf(DriverInfo("bad", "Bad driver", "f".repeat(64), "", DriverVerifyStatus.Mismatch, false))
+        }
+        val v = DriverManagerViewModel(mismatching, { asset }, InMemoryKeyValueStore(), "/native/lib", Dispatchers.Unconfined)
+        v.requestActivate("bad")
+        assertNull(v.state.value.pendingConfirmation)
+        assertNull(bridge.selected)
+        assertNull(v.state.value.registry.activeId)
+        assertTrue(v.state.value.message!!.contains("never loaded"))
     }
 }

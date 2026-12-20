@@ -23,7 +23,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
-import com.xenia.fold7.nativebridge.DriverVerifyStatus
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.res.painterResource
+import androidx.compose.material3.Icon
+import androidx.compose.foundation.layout.size
+import com.xenia.fold7.drivers.DriverBadgeKind
 import com.xenia.fold7.ui.theme.LocalDesignTokens
 
 @Composable
@@ -31,7 +37,7 @@ fun SectionCard(title: String, modifier: Modifier = Modifier, content: @Composab
     val t = LocalDesignTokens.current
     Card(
         modifier = modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        colors = CardDefaults.cardColors(containerColor = Color(t.colors.surface)),
         shape = RoundedCornerShape(t.radius.md.dp),
     ) {
         Column(Modifier.padding(t.spacing.md.dp), verticalArrangement = Arrangement.spacedBy(t.spacing.sm.dp)) {
@@ -70,26 +76,26 @@ fun LabeledSwitch(
     }
 }
 
-/** Verified / Unverified / Mismatch badge. Meaning is carried by the text and symbol, never by color alone. */
+/**
+ * Driver status badge (design/HANDOFF section 5). The label text and the glyph are always drawn and TalkBack gets the
+ * full description, so state is never carried by colour alone: 28 dp high, 8 dp radius, 1 dp border, 18 dp glyph.
+ */
 @Composable
-fun DriverStatusBadge(status: DriverVerifyStatus, modifier: Modifier = Modifier) {
-    val t = LocalDesignTokens.current
-    val (symbol, label, color) = when (status) {
-        DriverVerifyStatus.Verified -> Triple("\u2713", "Verified", t.colors.statusVerified)
-        DriverVerifyStatus.Unverified -> Triple("?", "Unverified", t.colors.statusUnverified)
-        DriverVerifyStatus.Mismatch -> Triple("\u2715", "Mismatch (blocked)", t.colors.statusMismatch)
-    }
+fun DriverStatusBadge(kind: DriverBadgeKind, modifier: Modifier = Modifier) {
+    val style = kind.style
     Surface(
-        modifier = modifier,
-        shape = RoundedCornerShape(t.radius.sm.dp),
-        color = Color(t.colors.surfaceVariant),
-        border = BorderStroke(1.dp, Color(color)),
+        modifier = modifier.semantics(mergeDescendants = true) { contentDescription = kind.talkBack },
+        shape = RoundedCornerShape(8.dp),
+        color = style.container,
+        border = BorderStroke(1.dp, style.border),
     ) {
-        Text(
-            "$symbol $label",
-            modifier = Modifier.padding(horizontal = t.spacing.sm.dp, vertical = t.spacing.xs.dp),
-            style = MaterialTheme.typography.labelLarge,
-            color = Color(color),
-        )
+        Row(
+            Modifier.defaultMinSize(minHeight = 28.dp).padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Icon(painterResource(style.glyph.iconRes()), contentDescription = null, modifier = Modifier.size(18.dp), tint = style.onContainer)
+            Text(kind.label, style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold), color = style.onContainer)
+        }
     }
 }

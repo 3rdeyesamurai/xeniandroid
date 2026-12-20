@@ -24,6 +24,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.xenia.fold7.ui.components.DriverStatusBadge
+import com.xenia.fold7.ui.components.XeniaDialog
 import com.xenia.fold7.ui.components.LabeledSwitch
 import com.xenia.fold7.ui.components.SectionCard
 import com.xenia.fold7.ui.theme.LocalDesignTokens
@@ -34,6 +35,8 @@ fun DriverManagerScreen(
     state: DriverManagerUiState,
     onImport: (expectedSha: String) -> Unit,
     onUse: (String) -> Unit,
+    onConfirmUnverified: () -> Unit,
+    onCancelUnverified: () -> Unit,
     onDelete: (String) -> Unit,
     onRollback: () -> Unit,
     onSysmemChange: (Boolean) -> Unit,
@@ -100,9 +103,10 @@ fun DriverManagerScreen(
             }
         }
         items(registry.drivers, key = { it.driverId }) { d ->
+            val blocked = DriverBadgeKind.of(d).isBlocked
             SectionCard(d.displayName) {
                 Row(horizontalArrangement = Arrangement.spacedBy(t.spacing.sm.dp)) {
-                    DriverStatusBadge(d.status)
+                    DriverStatusBadge(DriverBadgeKind.of(d))
                     if (d.isBundled) Text("Bundled", color = MaterialTheme.colorScheme.onSurfaceVariant)
                     if (d.driverId == registry.activeId) Text("Active", color = MaterialTheme.colorScheme.primary)
                     if (d.driverId == registry.lastKnownGoodId) Text("Known-good", color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -112,12 +116,42 @@ fun DriverManagerScreen(
                     style = MonoStyle,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                if (blocked) {
+                    Text(
+                        "Blocked: this driver's SHA-256 does not match, so it is never loaded.",
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(t.spacing.sm.dp)) {
-                    Button(onClick = { onUse(d.driverId) }, enabled = d.status.name != "Mismatch") { Text("Use and test") }
+                    Button(onClick = { onUse(d.driverId) }, enabled = !blocked) { Text("Use and test") }
                     if (!d.isBundled) OutlinedButton(onClick = { onDelete(d.driverId) }) { Text("Delete") }
                 }
             }
         }
         item { SnackbarHost(snackbar) }
+    }
+    state.pendingConfirmation?.let { pending ->
+        XeniaDialog(
+            title = "Use an unverified driver?",
+            confirmLabel = "Use unverified driver",
+            dismissLabel = "Cancel",
+            onConfirm = onConfirmUnverified,
+            onDismiss = onCancelUnverified,
+        ) {
+            DriverStatusBadge(pending.kind)
+            Text(
+                if (pending.kind == DriverBadgeKind.PendingPin) {
+                    "${pending.displayName} is the bundled build and its digest is not pinned yet, so it cannot be verified " +
+                        "and is not claimed as Verified."
+                } else {
+                    "${pending.displayName} is not in the known-good manifest, so its contents are not verified."
+                },
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Text(
+                "A bad GPU driver can crash the game. If it fails to start, Xenia rolls back to the last known-good driver.",
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
     }
 }
