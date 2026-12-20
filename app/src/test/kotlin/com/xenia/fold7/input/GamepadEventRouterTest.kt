@@ -45,6 +45,7 @@ class GamepadEventRouterTest {
     }
 
     @Test
+    @Suppress("DEPRECATION") // ACTION_MULTIPLE is deprecated, but a device can still deliver it: it must be ignored.
     fun otherKeyActionsAreIgnored() {
         assertFalse(router.onKey(KeyEvent.KEYCODE_BUTTON_A, KeyEvent.ACTION_MULTIPLE, pad, 0))
     }

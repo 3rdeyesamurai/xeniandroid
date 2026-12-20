@@ -134,7 +134,7 @@ class RealNativeBridgesTest {
         val r = NativeDriverBridge(api, "/r").importZip(5, "")
         assertEquals(DriverVerifyStatus.Unverified, r.info!!.status)
         assertEquals("driverImportZip(5,,/r)", api.calls.first())
-        assertEquals("no registry row: fall back to the id", "user-turnip-aaaaaaaaaaaa", r.info!!.displayName)
+        assertEquals("no registry row: fall back to the id", "user-turnip-aaaaaaaaaaaa", r.info.displayName)
     }
 
     @Test
