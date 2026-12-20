@@ -13,11 +13,6 @@ object DriverTestAssets {
     val realManifest: String = File("src/main/assets/drivers/driver-manifest.json").readText()
     val bundledZip = File("src/main/assets/drivers/turnip-a8xx-pinned.zip")
 
-    /** The real manifest with the pin removed, as it was before the artifact was pinned. */
-    val pendingManifest: String = realManifest
-        .replace(REAL_PIN, "PENDING_M0_ARTIFACT_PIN")
-        .replace("\"sha256_status\": \"pinned\"", "\"sha256_status\": \"pending_m0_artifact_pin\"")
-
     fun pinnedTo(sha: String): String = realManifest.replace(REAL_PIN, sha)
 }
 

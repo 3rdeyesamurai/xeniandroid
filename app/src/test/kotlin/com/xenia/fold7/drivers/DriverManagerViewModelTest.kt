@@ -37,8 +37,8 @@ class DriverManagerViewModelTest {
         }
     }
 
-    /** The pre-pin shape of the real manifest, used by the pending-pin (ED lock 5) tests. */
-    private val asset = DriverTestAssets.pendingManifest
+    /** The real bundled manifest; the bundled ZIP is only listed when [BundledDriverAssets] provides its bytes. */
+    private val asset = DriverTestAssets.realManifest
     private val pinnedBytes = "pinned-turnip-bytes".toByteArray()
     private val pinnedSha = Sha256.hexOf(pinnedBytes)
     private val pinnedManifest = DriverTestAssets.pinnedTo(pinnedSha)
@@ -57,13 +57,11 @@ class DriverManagerViewModelTest {
     ) = DriverManagerViewModel(bridge, { manifestJson }, store, "/native/lib", Dispatchers.Unconfined, bundled)
 
     @Test
-    fun listsBundledDriverAsUnverifiedWhilePinIsPending() {
-        val s = vm().state.value
-        val bundled = s.registry.drivers.single()
-        assertTrue(bundled.isBundled)
-        assertEquals(DriverVerifyStatus.Unverified, bundled.status)
-        assertTrue(s.bundledPinPending)
-        assertNull(s.manifestError)
+    fun legacyPendingPinManifestIsRejectedAndListsNoBundledDriver() {
+        val legacy = DriverTestAssets.realManifest.replace(DriverTestAssets.REAL_PIN, "PENDING_M0_ARTIFACT_PIN")
+        val s = vm(legacy, bundled = FakeBundledAssets(pinnedBytes)).state.value
+        assertNotNull("a non-pinned manifest is a manifest error, never an Unverified bundled driver", s.manifestError)
+        assertTrue(s.registry.drivers.isEmpty())
     }
 
     @Test
@@ -77,7 +75,6 @@ class DriverManagerViewModelTest {
         assertEquals(pinnedSha, d.sha256Hex)
         assertEquals("Mesa Turnip A8xx (v26.0.0-rc08, Vulkan 1.4.335, Adreno 830)", d.displayName)
         assertEquals(DriverBadgeKind.Verified, DriverBadgeKind.of(d))
-        assertFalse(s.bundledPinPending)
         assertEquals("native must be asked to verify against the pin", listOf(pinnedSha), bridge.importedExpectedSha)
         assertEquals(1, assets.fdOpens)
     }
@@ -181,7 +178,7 @@ class DriverManagerViewModelTest {
         assertEquals("fd must never be opened for a blocked ZIP", 0, zip.fdOpens)
         assertTrue(bridge.list().isEmpty())
         assertTrue(v.state.value.message!!.startsWith("Blocked"))
-        assertEquals(1, v.state.value.registry.drivers.size) // bundled only
+        assertTrue("no bundled bytes and nothing imported", v.state.value.registry.drivers.isEmpty())
     }
 
     @Test
@@ -197,7 +194,7 @@ class DriverManagerViewModelTest {
         val v = vm(bridge = bridge)
         v.importZip(FakeZip(pinnedBytes))
         assertTrue(v.state.value.message!!.contains("DRIVER_ZIP_UNSAFE"))
-        assertEquals(1, v.state.value.registry.drivers.size)
+        assertTrue(v.state.value.registry.drivers.isEmpty())
     }
 
     @Test
@@ -297,47 +294,54 @@ class DriverManagerViewModelTest {
     @Test
     fun bundledDriverCannotBeDeletedAndImportedCan() {
         val bridge = FakeDriverBridge()
-        val v = vm(bridge = bridge)
+        val v = vm(pinnedManifest, bridge, bundled = FakeBundledAssets(pinnedBytes))
+        val bundledId = v.state.value.registry.drivers.single().driverId
+        assertTrue(v.state.value.registry.find(bundledId)!!.isBundled)
         v.importZip(FakeZip("one".toByteArray()))
-        v.delete("turnip-a8xx-v26.0.0-rc08")
+        val importedId = v.state.value.registry.drivers.single { !it.isBundled }.driverId
+        v.delete(bundledId)
         assertEquals(2, v.state.value.registry.drivers.size)
-        v.delete("user-import-1")
-        assertEquals(listOf("turnip-a8xx-v26.0.0-rc08"), v.state.value.registry.drivers.map { it.driverId })
+        v.delete(importedId)
+        assertEquals(listOf(bundledId), v.state.value.registry.drivers.map { it.driverId })
     }
 
-    // ---- ED lock 5: unverified / pending-pin selection needs confirmation and is never shown as Verified ----
+    // ---- ED lock 3: unverified (user-imported) selection needs confirmation and is never shown as Verified ----
 
-    private val bundledId = "turnip-a8xx-v26.0.0-rc08"
+    private val importedId = "user-import-1"
+
+    private fun DriverManagerViewModel.importUnverified() = importZip(FakeZip("one".toByteArray()))
 
     @Test
-    fun selectingTheBundledPendingPinDriverShowsTheConfirmationDialogAndNeverClaimsVerified() {
+    fun selectingAnUnverifiedImportShowsTheConfirmationDialogAndNeverClaimsVerified() {
         val bridge = FakeDriverBridge()
         val v = vm(bridge = bridge)
-        v.requestActivate(bundledId)
+        v.importUnverified()
+        v.requestActivate(importedId)
         val pending = v.state.value.pendingConfirmation
         assertNotNull("confirmation dialog must be requested", pending)
-        assertEquals(bundledId, pending!!.driverId)
-        assertEquals(DriverBadgeKind.PendingPin, pending.kind)
-        assertEquals("Hash pending pin", pending.kind.label)
+        assertEquals(importedId, pending!!.driverId)
+        assertEquals(DriverBadgeKind.Unverified, pending.kind)
+        assertEquals("Unverified", pending.kind.label)
         // Nothing reached native and nothing became active before the user said yes.
         assertNull(bridge.selected)
         assertNull(bridge.lastSysmemFlag)
         assertNull(v.state.value.registry.activeId)
         // Never Verified: before, during and after confirmation.
-        assertEquals(DriverBadgeKind.PendingPin, DriverBadgeKind.of(v.state.value.registry.find(bundledId)!!))
+        assertEquals(DriverBadgeKind.Unverified, DriverBadgeKind.of(v.state.value.registry.find(importedId)!!))
         v.confirmPendingActivation()
         assertNull(v.state.value.pendingConfirmation)
-        assertEquals(bundledId, v.state.value.registry.activeId)
-        assertEquals(bundledId, bridge.selected)
-        assertEquals(DriverVerifyStatus.Unverified, v.state.value.registry.find(bundledId)!!.status)
-        assertEquals(DriverBadgeKind.PendingPin, DriverBadgeKind.of(v.state.value.registry.find(bundledId)!!))
+        assertEquals(importedId, v.state.value.registry.activeId)
+        assertEquals(importedId, bridge.selected)
+        assertEquals(DriverVerifyStatus.Unverified, v.state.value.registry.find(importedId)!!.status)
+        assertEquals(DriverBadgeKind.Unverified, DriverBadgeKind.of(v.state.value.registry.find(importedId)!!))
     }
 
     @Test
     fun cancellingTheConfirmationLeavesEverythingUntouched() {
         val bridge = FakeDriverBridge()
         val v = vm(bridge = bridge)
-        v.requestActivate(bundledId)
+        v.importUnverified()
+        v.requestActivate(importedId)
         v.cancelPendingActivation()
         assertNull(v.state.value.pendingConfirmation)
         assertNull(v.state.value.registry.activeId)

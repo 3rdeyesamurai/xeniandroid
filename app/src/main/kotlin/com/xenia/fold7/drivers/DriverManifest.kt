@@ -40,10 +40,21 @@ data class KnownGoodDriver(
     @SerialName("sha256_status") val sha256Status: String,
     val license: String,
     @SerialName("default_tu_debug_sysmem") val defaultTuDebugSysmem: Boolean,
+    @SerialName("upstream_provenance") val upstreamProvenance: UpstreamProvenance? = null,
 ) {
-    /** False while the artifact pin is still `PENDING_M0_ARTIFACT_PIN` (toolchain-matrix.md). */
-    val hasPinnedSha: Boolean get() = sha256Status == "pinned" && Sha256.isValidHex(zipSha256)
+    /** Always true for a parsed manifest: the parser only accepts `sha256_status = "pinned"` with a 64-hex digest. */
+    val hasPinnedSha: Boolean get() = sha256Status == DriverManifestParser.PINNED && Sha256.isValidHex(zipSha256)
 }
+
+/** Where the bundled driver ZIP came from (schema `upstream_provenance`; every field is required when the object is present). */
+@Serializable
+data class UpstreamProvenance(
+    val repository: String,
+    @SerialName("release_tag") val releaseTag: String,
+    @SerialName("asset_name") val assetName: String,
+    @SerialName("release_url") val releaseUrl: String,
+    val author: String,
+)
 
 sealed interface ManifestParseResult {
     data class Success(val manifest: DriverManifest) : ManifestParseResult
@@ -52,6 +63,9 @@ sealed interface ManifestParseResult {
 }
 
 object DriverManifestParser {
+    /** The only `sha256_status` the schema allows: every known-good entry carries a real digest. */
+    const val PINNED = "pinned"
+
     private val json = Json { ignoreUnknownKeys = false }
 
     /** Strict (unknown keys rejected, like the schema's additionalProperties=false) plus semantic checks. */
@@ -67,8 +81,12 @@ object DriverManifestParser {
         return if (problem == null) ManifestParseResult.Success(manifest) else ManifestParseResult.Failure(problem)
     }
 
-    private val idPattern = Regex("^[a-z0-9._-]+$")
+    private val idPattern = Regex("^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9_-])?$")
     private val commitPattern = Regex("^[0-9a-f]{40}$")
+    private val sha256Pattern = Regex("^[0-9a-f]{64}$")
+
+    /** The two entry libraries the schema (and native `turnip_loader`) accept. */
+    private val entryLibraries = setOf("vulkan.ad08xx.so", "libvulkan_freedreno.so")
 
     private fun validate(m: DriverManifest): String? {
         if (m.schemaVersion != "1.0.0") return "unsupported schema_version ${m.schemaVersion}"
@@ -80,17 +98,21 @@ object DriverManifestParser {
         if (m.knownGoodDrivers.isEmpty()) return "known_good_drivers is empty"
         for (d in m.knownGoodDrivers) {
             if (!idPattern.matches(d.driverId)) return "bad driver_id '${d.driverId}'"
+            if (d.displayName.isEmpty()) return "${d.driverId}: empty display_name"
             if (d.abi != "arm64-v8a") return "${d.driverId}: abi must be arm64-v8a"
-            if (d.entryLibrary != "libvulkan_freedreno.so") return "${d.driverId}: unexpected entry_library"
+            if (d.bundledAssetPath.isEmpty()) return "${d.driverId}: empty bundled_asset_path"
+            if (d.entryLibrary !in entryLibraries) return "${d.driverId}: unexpected entry_library '${d.entryLibrary}'"
             if (!commitPattern.matches(d.mesaMinCommit)) return "${d.driverId}: bad mesa_min_commit"
-            when (d.sha256Status) {
-                "pinned" -> if (!Sha256.isValidHex(d.zipSha256)) return "${d.driverId}: pinned entry needs a 64-hex zip_sha256"
-                "pending_m0_artifact_pin" -> if (d.zipSha256 != PENDING_PIN) return "${d.driverId}: pending entry must use $PENDING_PIN"
-                else -> return "${d.driverId}: unknown sha256_status '${d.sha256Status}'"
+            if (d.mesaMergeRequests.isEmpty() || d.mesaMergeRequests.any { it < 1 }) return "${d.driverId}: bad mesa_merge_requests"
+            if (d.license.isEmpty()) return "${d.driverId}: empty license"
+            if (d.sha256Status != PINNED) return "${d.driverId}: sha256_status must be '$PINNED', was '${d.sha256Status}'"
+            if (!sha256Pattern.matches(d.zipSha256)) return "${d.driverId}: zip_sha256 must be 64 lowercase hex characters"
+            d.upstreamProvenance?.let { p ->
+                if (listOf(p.repository, p.releaseTag, p.assetName, p.releaseUrl, p.author).any { it.isEmpty() }) {
+                    return "${d.driverId}: upstream_provenance fields must be non-empty"
+                }
             }
         }
         return null
     }
-
-    const val PENDING_PIN = "PENDING_M0_ARTIFACT_PIN"
 }

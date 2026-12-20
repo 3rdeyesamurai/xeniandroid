@@ -58,14 +58,6 @@ fun DriverManagerScreen(
         if (state.manifestError != null) {
             item { Text("Driver manifest problem: ${state.manifestError}", color = MaterialTheme.colorScheme.error) }
         }
-        if (state.bundledPinPending) {
-            item {
-                Text(
-                    "The bundled Turnip build is not pinned yet (digest pending), so it shows as Unverified.",
-                    color = MaterialTheme.colorScheme.onBackground,
-                )
-            }
-        }
         item {
             SectionCard("GPU fallback") {
                 LabeledSwitch(

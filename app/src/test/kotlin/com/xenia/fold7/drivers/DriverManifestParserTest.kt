@@ -10,7 +10,6 @@ import org.junit.Test
 
 class DriverManifestParserTest {
     private val bundledAsset = File("src/main/assets/drivers/driver-manifest.json")
-    private val contractExample = File("../docs/architecture/contracts/examples/bundled-turnip-a8xx.manifest.json")
 
     @Test
     fun parsesBundledAssetWithThePinnedRc08Digest() {
@@ -37,29 +36,58 @@ class DriverManifestParserTest {
     }
 
     @Test
-    fun bundledAssetMatchesContractExampleExceptForThePinnedArtifact() {
-        val asset = (DriverManifestParser.parse(bundledAsset.readText()) as ManifestParseResult.Success).manifest
-        val example = (DriverManifestParser.parse(contractExample.readText()) as ManifestParseResult.Success).manifest
-        assertEquals("zip security limits are contract-owned", example.zipSecurityLimits, asset.zipSecurityLimits)
-        val a = asset.knownGoodDrivers.single()
-        val e = example.knownGoodDrivers.single()
-        assertEquals(e.abi, a.abi)
-        assertEquals(e.entryLibrary, a.entryLibrary)
-        assertEquals(e.mesaMinCommit, a.mesaMinCommit)
-        assertEquals(e.mesaMergeRequests, a.mesaMergeRequests)
-        assertEquals(e.bundledAssetPath, a.bundledAssetPath)
-        assertEquals(e.license, a.license)
-        assertFalse("the contract example still has no pin", e.hasPinnedSha)
+    fun bundledAssetConformsToTheSchemaConstants() {
+        val m = (DriverManifestParser.parse(bundledAsset.readText()) as ManifestParseResult.Success).manifest
+        assertEquals("1.0.0", m.schemaVersion)
+        assertEquals(32, m.zipSecurityLimits.maxEntryCount)
+        assertTrue(m.zipSecurityLimits.forbidSymlinks && m.zipSecurityLimits.forbidPathTraversal)
+        assertEquals("EM_AARCH64", m.zipSecurityLimits.requiredElfMachine)
+        val d = m.knownGoodDrivers.single()
+        assertEquals("arm64-v8a", d.abi)
+        assertEquals("vulkan.ad08xx.so", d.entryLibrary)
+        assertEquals("pinned", d.sha256Status)
+        assertEquals("901c006e67bd5e467071c3643a95a618215b1020", d.mesaMinCommit)
+        assertEquals("drivers/turnip-a8xx-pinned.zip", d.bundledAssetPath)
+    }
+
+    @Test
+    fun parsesUpstreamProvenanceOfTheBundledAsset() {
+        val m = (DriverManifestParser.parse(bundledAsset.readText()) as ManifestParseResult.Success).manifest
+        val p = m.knownGoodDrivers.single().upstreamProvenance!!
+        assertEquals("K11MCH1/AdrenoToolsDrivers", p.repository)
+        assertEquals("v26.0.0-rc08", p.releaseTag)
+        assertEquals("turnip_a8xx.zip", p.assetName)
+        assertEquals("https://github.com/K11MCH1/AdrenoToolsDrivers/releases/tag/v26.0.0-rc08", p.releaseUrl)
+        assertEquals("KIMCHI", p.author)
+    }
+
+    @Test
+    fun upstreamProvenanceIsOptional() {
+        val text = bundledAsset.readText()
+        val noProvenance = text.substring(0, text.indexOf(",\n      \"upstream_provenance\"")) + "\n    }\n  ]\n}\n"
+        val result = DriverManifestParser.parse(noProvenance)
+        assertTrue(result.toString(), result is ManifestParseResult.Success)
+        assertNull((result as ManifestParseResult.Success).manifest.knownGoodDrivers.single().upstreamProvenance)
+    }
+
+    @Test
+    fun rejectsUnknownOrEmptyUpstreamProvenanceFields() {
+        val text = bundledAsset.readText()
+        assertTrue(DriverManifestParser.parse(text.replace("\"author\": \"KIMCHI\"", "\"author\": \"KIMCHI\", \"extra\": 1")) is ManifestParseResult.Failure)
+        assertTrue(DriverManifestParser.parse(text.replace("\"author\": \"KIMCHI\"", "\"author\": \"\"")) is ManifestParseResult.Failure)
+        assertTrue(DriverManifestParser.parse(text.replace("\"author\": \"KIMCHI\"", "\"unknown\": \"KIMCHI\"")) is ManifestParseResult.Failure)
+    }
+
+    @Test
+    fun acceptsBothSchemaEntryLibrariesAndNothingElse() {
+        val text = bundledAsset.readText()
+        assertTrue(DriverManifestParser.parse(text) is ManifestParseResult.Success)
+        assertTrue(DriverManifestParser.parse(text.replace("vulkan.ad08xx.so", "libvulkan_freedreno.so")) is ManifestParseResult.Success)
+        assertTrue(DriverManifestParser.parse(text.replace("vulkan.ad08xx.so", "libvulkan_other.so")) is ManifestParseResult.Failure)
+        assertTrue(DriverManifestParser.parse(text.replace("vulkan.ad08xx.so", "../vulkan.ad08xx.so")) is ManifestParseResult.Failure)
     }
 
     private fun pinned(sha: String) = DriverTestAssets.pinnedTo(sha)
-
-    @Test
-    fun pendingVariantOfTheAssetIsStillAValidUnpinnedManifest() {
-        val m = (DriverManifestParser.parse(DriverTestAssets.pendingManifest) as ManifestParseResult.Success).manifest
-        assertFalse(m.knownGoodDrivers.single().hasPinnedSha)
-        assertNull(m.findBySha("27e400a39cae06ac22695d74b837449868f712c679662c5793776bd575eca3bd"))
-    }
 
     @Test
     fun pinnedEntryMatchesByShaCaseInsensitively() {
@@ -70,9 +98,20 @@ class DriverManifestParserTest {
     }
 
     @Test
-    fun rejectsPinnedStatusWithoutRealDigest() {
-        val bad = bundledAsset.readText().replace("27e400a39cae06ac22695d74b837449868f712c679662c5793776bd575eca3bd", "PENDING_M0_ARTIFACT_PIN")
-        assertTrue(DriverManifestParser.parse(bad) is ManifestParseResult.Failure)
+    fun rejectsTheLegacyPendingPinShapeAndAnyNonStrictDigest() {
+        val text = bundledAsset.readText()
+        val pin = DriverTestAssets.REAL_PIN
+        // Legacy pending-pin sentinel, with and without the old status: no bypass exists any more.
+        val sentinel = "PENDING_M0_ARTIFACT_PIN"
+        assertTrue(DriverManifestParser.parse(text.replace(pin, sentinel)) is ManifestParseResult.Failure)
+        val legacy = text.replace(pin, sentinel).replace("\"sha256_status\": \"pinned\"", "\"sha256_status\": \"pending_m0_artifact_pin\"")
+        assertTrue(DriverManifestParser.parse(legacy) is ManifestParseResult.Failure)
+        // Status must be exactly "pinned"; digest must be 64 lowercase hex (schema pattern ^[0-9a-f]{64}$).
+        assertTrue(DriverManifestParser.parse(text.replace("\"sha256_status\": \"pinned\"", "\"sha256_status\": \"unpinned\"")) is ManifestParseResult.Failure)
+        assertTrue(DriverManifestParser.parse(text.replace(pin, pin.substring(1))) is ManifestParseResult.Failure)
+        assertTrue(DriverManifestParser.parse(text.replace(pin, pin + "0")) is ManifestParseResult.Failure)
+        assertTrue(DriverManifestParser.parse(text.replace(pin, pin.uppercase())) is ManifestParseResult.Failure)
+        assertTrue(DriverManifestParser.parse(text.replace(pin, "g".repeat(64))) is ManifestParseResult.Failure)
     }
 
     @Test

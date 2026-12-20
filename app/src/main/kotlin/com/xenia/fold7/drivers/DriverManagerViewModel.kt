@@ -45,8 +45,6 @@ data class PendingDriverConfirmation(val driverId: String, val displayName: Stri
 data class DriverManagerUiState(
     val registry: DriverRegistry = DriverRegistry(),
     val manifestError: String? = null,
-    /** True while the bundled artifact digest is still `PENDING_M0_ARTIFACT_PIN`. */
-    val bundledPinPending: Boolean = false,
     val importInProgress: Boolean = false,
     /** Set when the user chose an unverified (or pending-pin) driver; the UI must show the confirmation dialog. */
     val pendingConfirmation: PendingDriverConfirmation? = null,
@@ -160,7 +158,6 @@ class DriverManagerViewModel(
             .filter { k -> native.none { it.driverId == k.driverId || (k.hasPinnedSha && Sha256.matches(it.sha256Hex, k.zipSha256)) } }
             .mapNotNull { k ->
                 when {
-                    !k.hasPinnedSha -> placeholder(k, "", DriverVerifyStatus.Unverified)
                     provisionFailures[k.driverId] != null ->
                         placeholder(k, provisionFailures.getValue(k.driverId).actualSha256, DriverVerifyStatus.Mismatch)
                     else -> null // pinned but not (yet) verified by native: not listed, cannot be selected or shown as Verified
@@ -175,7 +172,6 @@ class DriverManagerViewModel(
             it.copy(
                 registry = restored,
                 manifestError = (manifestResult as? ManifestParseResult.Failure)?.reason,
-                bundledPinPending = manifest?.knownGoodDrivers.orEmpty().any { k -> !k.hasPinnedSha },
             )
         }
     }
