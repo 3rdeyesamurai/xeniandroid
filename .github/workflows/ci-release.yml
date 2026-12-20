@@ -1,0 +1,105 @@
+# ci-release.yml — gates + reproducibility + release-candidate artifact for Xenia Fold 7 APK.
+#
+#   every push/PR/tag/dispatch : scripts/ci/ci-local.sh --strict      (GATE-C1..C9, C11, NFR-14, EC-2; a SKIP is a failure)
+#   push to main + v* tags      : scripts/ci/ci-local.sh --repro       (GATE-C10: two clean builds, byte-identical unsigned APK)
+#   v* tags only                : audit the repro-verified unsigned release APK, write SHA256SUMS.txt, upload both.
+#
+# Secrets: none are used and none are needed. This workflow NEVER signs anything. The uploaded APK is UNSIGNED; sign it
+# offline/manually with scripts/release/sign-release-apk.sh and a keystore that never enters git or CI.
+#
+# Toolchain: scripts/ci/provision-toolchains.sh installs exactly the versions in scripts/ci/toolchain-pins.env (every
+# archive is SHA-256 verified) into $XENIA_TOOLCHAINS — the same script docker/Dockerfile.build runs. Only the
+# SHA-verified download directory is cached, so a cache hit cannot change what gets built (reproducibility is unaffected).
+#
+# ANDROID SDK/NDK LICENSE: provision-toolchains.sh unpacks Google's archives directly and records no license acceptance.
+# By enabling this workflow in a GitHub repository the repository owner takes responsibility for reviewing and accepting
+# https://developer.android.com/studio/terms for the CI runners.
+name: ci-release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  XENIA_TOOLCHAINS: /home/runner/xenia-toolchains
+  TZ: UTC
+  LC_ALL: C
+
+jobs:
+  gates:
+    name: gates (strict, repro, release artifact)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Check out full history (gitleaks scans it; AGP embeds the git HEAD)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Restore verified toolchain downloads
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.XENIA_TOOLCHAINS }}/downloads
+          key: xf7-toolchain-dl-${{ hashFiles('scripts/ci/toolchain-pins.env', 'scripts/ci/provision-toolchains.sh') }}
+
+      - name: Provision pinned toolchains
+        run: scripts/ci/provision-toolchains.sh --dest "$XENIA_TOOLCHAINS"
+
+      - name: ci-local --strict
+        run: ./scripts/ci/ci-local.sh --strict
+
+      - name: ci-local --repro (GATE-C10)
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        env:
+          KEEP: '1'   # keep the two work dirs so the verified APK can be collected for tags
+        run: |
+          set -euo pipefail
+          ./scripts/ci/ci-local.sh --repro 2>&1 | tee "$RUNNER_TEMP/repro.log"
+          grep -q '^REPRODUCIBLE: sha256=' "$RUNNER_TEMP/repro.log"
+
+      - name: Collect, audit and checksum the unsigned release APK (v* tags)
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "unexpected tag format: $TAG" >&2; exit 1; }
+          . "$XENIA_TOOLCHAINS/env.sh"
+          built="$(grep -oE '/[^ ]+/build1\.apk' "$RUNNER_TEMP/repro.log" | head -1)"
+          [ -f "$built" ] || { echo "repro build1.apk not found ($built)" >&2; exit 1; }
+          expected="$(sed -n 's/^REPRODUCIBLE: sha256=//p' "$RUNNER_TEMP/repro.log")"
+          [ "$(sha256sum "$built" | cut -d' ' -f1)" = "$expected" ] || { echo "hash differs from the reproducibility check" >&2; exit 1; }
+          python3 scripts/ci/apk_audit.py --legacy-packaging "$built"
+          scripts/ci/check-no-audiotrack.sh "$built"
+          scripts/ci/check-no-internet-perm.sh "$built"
+          mkdir -p release-out
+          cp "$built" "release-out/xenia-fold7-$TAG-unsigned.apk"
+          ( cd release-out && sha256sum "xenia-fold7-$TAG-unsigned.apk" > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt && cat SHA256SUMS.txt )
+          {
+            echo "### Release candidate $TAG (UNSIGNED)"
+            echo '~~~'; cat release-out/SHA256SUMS.txt; echo '~~~'
+            echo "Commit ${{ github.sha }}. Sign offline with scripts/release/sign-release-apk.sh; no signing key is stored in CI."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload unsigned release APK + SHA256SUMS.txt
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: xenia-fold7-${{ github.ref_name }}-unsigned
+          path: |
+            release-out/*.apk
+            release-out/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 90
