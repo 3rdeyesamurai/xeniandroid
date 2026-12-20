@@ -1,0 +1,84 @@
+package com.xenia.fold7.fold
+
+import androidx.lifecycle.ViewModel
+import com.xenia.fold7.core.KeyValueStore
+import com.xenia.fold7.nativebridge.FoldPosture
+import com.xenia.fold7.nativebridge.RuntimeBridge
+import com.xenia.fold7.nativebridge.SurfaceUpdate
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+
+data class PostureUiState(
+    val posture: FoldPosture = FoldPosture.UnfoldedFlat,
+    val flexSplitEnabled: Boolean = true,
+    val layout: GameLayout = GameLayout.FullScreen,
+    val windowWidthPx: Int = 0,
+    val windowHeightPx: Int = 0,
+)
+
+/**
+ * Holds posture + Flex split toggle and tells the runtime when the surface geometry or posture changes while a
+ * surface is attached (FR-FOLD-3: swapchain rebuild without ending the session happens natively).
+ */
+class PostureViewModel(
+    private val runtime: RuntimeBridge,
+    private val store: KeyValueStore,
+) : ViewModel() {
+    private val _state = MutableStateFlow(PostureUiState(flexSplitEnabled = store.getBoolean(KEY_FLEX_SPLIT, true)))
+    val state: StateFlow<PostureUiState> = _state.asStateFlow()
+
+    private var surfaceAttached = false
+    private var lastSent: SurfaceUpdate? = null
+    private var lastHinge: HingeSnapshot? = null
+    private var metrics = HingeMetrics.forDensity(1f)
+
+    /** @param density display density; converts the 32 dp safe band and 8 dp clearance to pixels. */
+    fun onWindowChanged(window: WindowSnapshot, widthPx: Int, heightPx: Int, density: Float) {
+        lastHinge = window.hinge
+        metrics = HingeMetrics.forDensity(density)
+        val posture = PostureMapper.map(window)
+        _state.update {
+            it.copy(
+                posture = posture,
+                windowWidthPx = widthPx,
+                windowHeightPx = heightPx,
+                layout = GameLayoutPlanner.plan(posture, it.flexSplitEnabled, window.hinge, heightPx, metrics),
+            )
+        }
+        pushSurfaceUpdate()
+    }
+
+    fun setFlexSplitEnabled(enabled: Boolean) {
+        store.putBoolean(KEY_FLEX_SPLIT, enabled)
+        _state.update {
+            it.copy(
+                flexSplitEnabled = enabled,
+                layout = GameLayoutPlanner.plan(it.posture, enabled, lastHinge, it.windowHeightPx, metrics),
+            )
+        }
+        pushSurfaceUpdate()
+    }
+
+    /** Called by the SurfaceView host when a game surface appears/disappears. */
+    fun setSurfaceAttached(attached: Boolean) {
+        surfaceAttached = attached
+        if (!attached) lastSent = null
+        pushSurfaceUpdate()
+    }
+
+    private fun pushSurfaceUpdate() {
+        if (!surfaceAttached) return
+        val s = _state.value
+        if (s.windowWidthPx <= 0 || s.windowHeightPx <= 0) return
+        val update = SurfaceUpdate(s.windowWidthPx, s.windowHeightPx, s.posture, s.flexSplitEnabled)
+        if (update == lastSent) return
+        lastSent = update
+        runtime.updateSurface(update)
+    }
+
+    companion object {
+        const val KEY_FLEX_SPLIT = "fold.flexSplitEnabled"
+    }
+}
