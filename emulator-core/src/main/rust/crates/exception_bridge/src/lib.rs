@@ -138,6 +138,41 @@ pub fn altstack_size_bytes() -> usize {
     page_size::align_up_with(MIN_ALTSTACK_BYTES, ps).unwrap_or(MIN_ALTSTACK_BYTES)
 }
 
+/// Reference Android Bionic LP64 `struct sigaction` layout (`<bits/signal_types.h>`).
+/// Exposed for compile-time ABI verification on both host and Android targets (`CR-B1`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+#[allow(clippy::struct_field_names)]
+pub struct BionicLp64SigAction {
+    pub sa_flags: core::ffi::c_int,
+    pub sa_sigaction: usize,
+    pub sa_mask: u64,
+    pub sa_restorer: usize,
+}
+
+const _: () = assert!(core::mem::size_of::<BionicLp64SigAction>() == 32);
+const _: () = assert!(core::mem::offset_of!(BionicLp64SigAction, sa_flags) == 0);
+const _: () = assert!(core::mem::offset_of!(BionicLp64SigAction, sa_sigaction) == 8);
+const _: () = assert!(core::mem::offset_of!(BionicLp64SigAction, sa_mask) == 16);
+const _: () = assert!(core::mem::offset_of!(BionicLp64SigAction, sa_restorer) == 24);
+
+/// Reference Linux glibc LP64 `struct sigaction` layout (`<bits/sigaction.h>`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+#[allow(clippy::struct_field_names)]
+pub struct GlibcLp64SigAction {
+    pub sa_sigaction: usize,
+    pub sa_mask: [u64; 16],
+    pub sa_flags: core::ffi::c_int,
+    pub sa_restorer: usize,
+}
+
+const _: () = assert!(core::mem::size_of::<GlibcLp64SigAction>() == 152);
+const _: () = assert!(core::mem::offset_of!(GlibcLp64SigAction, sa_sigaction) == 0);
+const _: () = assert!(core::mem::offset_of!(GlibcLp64SigAction, sa_mask) == 8);
+const _: () = assert!(core::mem::offset_of!(GlibcLp64SigAction, sa_flags) == 136);
+const _: () = assert!(core::mem::offset_of!(GlibcLp64SigAction, sa_restorer) == 144);
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod unix_sig {
     use super::{altstack_size_bytes, GLOBAL_TRAMPOLINE, STATUS_IO_ERROR, STATUS_OK};
@@ -149,6 +184,7 @@ mod unix_sig {
     const SIGBUS: c_int = 7;
     const SA_SIGINFO: c_int = 0x0000_0004;
     const SA_ONSTACK: c_int = 0x0800_0000;
+    const SS_DISABLE: c_int = 2;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -159,23 +195,62 @@ mod unix_sig {
         ss_size: usize,
     }
 
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct SigSet {
-        #[cfg(target_pointer_width = "64")]
-        val: [u64; 16],
-        #[cfg(target_pointer_width = "32")]
-        val: [u32; 32],
+    #[cfg(all(target_os = "android", target_pointer_width = "64"))]
+    type SigAction = super::BionicLp64SigAction;
+
+    #[cfg(all(
+        target_os = "linux",
+        not(target_os = "android"),
+        target_pointer_width = "64"
+    ))]
+    type SigAction = super::GlibcLp64SigAction;
+
+    #[cfg(all(target_os = "android", target_pointer_width = "64"))]
+    const fn empty_sigaction() -> SigAction {
+        SigAction {
+            sa_flags: 0,
+            sa_sigaction: 0,
+            sa_mask: 0,
+            sa_restorer: 0,
+        }
     }
 
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    #[allow(clippy::struct_field_names)]
-    struct SigAction {
-        sa_sigaction: usize,
-        sa_flags: usize,
-        sa_restorer: usize,
-        sa_mask: SigSet,
+    #[cfg(all(
+        target_os = "linux",
+        not(target_os = "android"),
+        target_pointer_width = "64"
+    ))]
+    const fn empty_sigaction() -> SigAction {
+        SigAction {
+            sa_sigaction: 0,
+            sa_mask: [0; 16],
+            sa_flags: 0,
+            sa_restorer: 0,
+        }
+    }
+
+    #[cfg(all(target_os = "android", target_pointer_width = "64"))]
+    fn make_sigaction(handler: usize, flags: c_int) -> SigAction {
+        SigAction {
+            sa_flags: flags,
+            sa_sigaction: handler,
+            sa_mask: 0,
+            sa_restorer: 0,
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        not(target_os = "android"),
+        target_pointer_width = "64"
+    ))]
+    fn make_sigaction(handler: usize, flags: c_int) -> SigAction {
+        SigAction {
+            sa_sigaction: handler,
+            sa_mask: [0; 16],
+            sa_flags: flags,
+            sa_restorer: 0,
+        }
     }
 
     #[repr(C)]
@@ -193,22 +268,31 @@ mod unix_sig {
         fn raise(sig: c_int) -> c_int;
     }
 
-    thread_local! {
-        static THREAD_ALTSTACK: RefCell<Option<Box<[u8]>>> = const { RefCell::new(None) };
+    /// Guard that disables the thread's alternate signal stack before freeing its backing buffer (`CR-m3`).
+    struct AltStackGuard {
+        _buf: Box<[u8]>,
     }
 
-    static mut PREV_SIGSEGV: SigAction = SigAction {
-        sa_sigaction: 0,
-        sa_flags: 0,
-        sa_restorer: 0,
-        sa_mask: SigSet { val: [0; 16] },
-    };
-    static mut PREV_SIGBUS: SigAction = SigAction {
-        sa_sigaction: 0,
-        sa_flags: 0,
-        sa_restorer: 0,
-        sa_mask: SigSet { val: [0; 16] },
-    };
+    impl Drop for AltStackGuard {
+        fn drop(&mut self) {
+            let disable = StackT {
+                ss_sp: ptr::null_mut(),
+                ss_flags: SS_DISABLE,
+                ss_size: 0,
+            };
+            // SAFETY: Disabling sigaltstack before _buf is dropped avoids a dangling altstack pointer during TLS teardown.
+            unsafe {
+                let _ = sigaltstack(&raw const disable, ptr::null_mut());
+            }
+        }
+    }
+
+    thread_local! {
+        static THREAD_ALTSTACK: RefCell<Option<AltStackGuard>> = const { RefCell::new(None) };
+    }
+
+    static mut PREV_SIGSEGV: SigAction = empty_sigaction();
+    static mut PREV_SIGBUS: SigAction = empty_sigaction();
 
     extern "C" fn signal_trampoline(sig: c_int, info: *mut c_void, ucontext: *mut c_void) {
         let fault_addr = if info.is_null() {
@@ -246,23 +330,21 @@ mod unix_sig {
                 ss_flags: 0,
                 ss_size: size,
             };
-            // SAFETY: buf remains pinned in thread-local storage for the lifetime of the thread.
+            // SAFETY: buf remains pinned in thread-local AltStackGuard until SS_DISABLE is called on thread teardown.
             let rc = unsafe { sigaltstack(&raw const ss, ptr::null_mut()) };
             if rc != 0 {
                 return STATUS_IO_ERROR;
             }
-            *slot = Some(buf);
+            *slot = Some(AltStackGuard { _buf: buf });
             STATUS_OK
         })
     }
 
     pub fn install_os_handlers() -> i32 {
-        let act = SigAction {
-            sa_sigaction: signal_trampoline as *const () as usize,
-            sa_flags: usize::try_from(SA_SIGINFO | SA_ONSTACK).unwrap_or(0),
-            sa_restorer: 0,
-            sa_mask: SigSet { val: [0; 16] },
-        };
+        let act = make_sigaction(
+            signal_trampoline as *const () as usize,
+            SA_SIGINFO | SA_ONSTACK,
+        );
         // SAFETY: Installing signal_trampoline while saving prior handlers in PREV_SIGSEGV/PREV_SIGBUS.
         let rc1 = unsafe { sigaction(SIGSEGV, &raw const act, &raw mut PREV_SIGSEGV) };
         // SAFETY: Installing signal_trampoline for SIGBUS while saving prior handler.
@@ -427,5 +509,20 @@ mod tests {
         assert_eq!(state.uninstall(), STATUS_OK);
         assert_eq!(state.uninstall(), STATUS_NOT_INITIALIZED);
         assert_eq!(writewatch_tracker::xe_ww_destroy(ww_handle), STATUS_OK);
+    }
+
+    #[test]
+    fn sigaction_abi_layouts_match_bionic_lp64_and_glibc_lp64() {
+        assert_eq!(core::mem::size_of::<BionicLp64SigAction>(), 32);
+        assert_eq!(core::mem::offset_of!(BionicLp64SigAction, sa_flags), 0);
+        assert_eq!(core::mem::offset_of!(BionicLp64SigAction, sa_sigaction), 8);
+        assert_eq!(core::mem::offset_of!(BionicLp64SigAction, sa_mask), 16);
+        assert_eq!(core::mem::offset_of!(BionicLp64SigAction, sa_restorer), 24);
+
+        assert_eq!(core::mem::size_of::<GlibcLp64SigAction>(), 152);
+        assert_eq!(core::mem::offset_of!(GlibcLp64SigAction, sa_sigaction), 0);
+        assert_eq!(core::mem::offset_of!(GlibcLp64SigAction, sa_mask), 8);
+        assert_eq!(core::mem::offset_of!(GlibcLp64SigAction, sa_flags), 136);
+        assert_eq!(core::mem::offset_of!(GlibcLp64SigAction, sa_restorer), 144);
     }
 }

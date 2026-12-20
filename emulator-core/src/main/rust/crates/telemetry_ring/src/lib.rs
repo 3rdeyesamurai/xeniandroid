@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use std::fs::File;
 use std::io::Write as _;
 use std::path::Path;
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 pub const STATUS_OK: i32 = 0;
 pub const STATUS_INVALID_ARG: i32 = -1;
@@ -137,14 +137,89 @@ impl Default for SessionMetadata {
     }
 }
 
-/// Lock-free SPSC telemetry ring buffer.
+/// Packs a 64-byte `TelemetrySlot` into 8 `u64` words without `unsafe` transmutes.
+#[allow(clippy::used_underscore_binding)]
+fn pack_slot_words(s: &TelemetrySlot) -> [u64; 8] {
+    let w2 = u64::from(s.frame_time_us) | (u64::from(s.cpu_work_us) << 32);
+    let w3 = u64::from(s.gpu_work_us)
+        | (u64::from(s.thermal_headroom_x1000) << 32)
+        | (u64::from(s.thermal_tier) << 48)
+        | (u64::from(s.record_kind) << 56);
+    let w4 = u64::from(s.gmem_loads)
+        | (u64::from(s.gmem_stores) << 16)
+        | (u64::from(s.fbo_switches) << 32)
+        | (u64::from(s.shader_stalls) << 48);
+    let w5 = u64::from(s.audio_underruns_delta)
+        | (u64::from(s.io_read_stalls_delta) << 16)
+        | (u64::from(s.jit_cache_used_kib) << 32);
+    let w6 = u64::from(s.pipeline_cache_hit_permille)
+        | (u64::from(s.adpf_target_fps) << 16)
+        | (u64::from(s.flags) << 24)
+        | (u64::from(u32::from_le_bytes([
+            s._reserved[0],
+            s._reserved[1],
+            s._reserved[2],
+            s._reserved[3],
+        ])) << 32);
+    let w7 = u64::from_le_bytes([
+        s._reserved[4],
+        s._reserved[5],
+        s._reserved[6],
+        s._reserved[7],
+        s._reserved[8],
+        s._reserved[9],
+        s._reserved[10],
+        s._reserved[11],
+    ]);
+    [s.timestamp_ns, s.frame_index, w2, w3, w4, w5, w6, w7]
+}
+
+/// Unpacks 8 `u64` words back into a 64-byte `TelemetrySlot`.
+#[allow(clippy::cast_possible_truncation)]
+fn unpack_slot_words(w: [u64; 8]) -> TelemetrySlot {
+    let r0 = ((w[6] >> 32) as u32).to_le_bytes();
+    let r1 = w[7].to_le_bytes();
+    TelemetrySlot {
+        timestamp_ns: w[0],
+        frame_index: w[1],
+        frame_time_us: w[2] as u32,
+        cpu_work_us: (w[2] >> 32) as u32,
+        gpu_work_us: w[3] as u32,
+        thermal_headroom_x1000: (w[3] >> 32) as u16,
+        thermal_tier: (w[3] >> 48) as u8,
+        record_kind: (w[3] >> 56) as u8,
+        gmem_loads: w[4] as u16,
+        gmem_stores: (w[4] >> 16) as u16,
+        fbo_switches: (w[4] >> 32) as u16,
+        shader_stalls: (w[4] >> 48) as u16,
+        audio_underruns_delta: w[5] as u16,
+        io_read_stalls_delta: (w[5] >> 16) as u16,
+        jit_cache_used_kib: (w[5] >> 32) as u32,
+        pipeline_cache_hit_permille: w[6] as u16,
+        adpf_target_fps: (w[6] >> 16) as u8,
+        flags: (w[6] >> 24) as u8,
+        _reserved: [
+            r0[0], r0[1], r0[2], r0[3], r1[0], r1[1], r1[2], r1[3], r1[4], r1[5], r1[6], r1[7],
+        ],
+    }
+}
+
+/// Lock-free SPSC telemetry ring buffer with seqlock-protected `latest_slot()` snapshot (`CR-M1`).
+/// Separate producer and consumer serialization guards prevent data races if multiple FFI threads
+/// call `push()` or `pop_batch()` concurrently, while keeping producer and consumer completely
+/// lock-free with respect to each other.
 pub struct TelemetryRing {
     header: TelemetryRingHeader,
     slots: Box<[UnsafeCell<TelemetrySlot>]>,
     mask: usize,
+    producer_lock: Mutex<()>,
+    consumer_lock: Mutex<()>,
+    latest_seq: AtomicU64,
+    latest_words: [AtomicU64; 8],
 }
 
-// SAFETY: SPSC protocol synchronizes slot access via Acquire/Release on write_seq and read_seq.
+// SAFETY: SPSC protocol synchronizes producer vs consumer via Acquire/Release on write_seq and read_seq;
+// producer_lock and consumer_lock serialize same-role callers; latest_slot uses atomic seqlock words.
 unsafe impl Sync for TelemetryRing {}
 
 impl TelemetryRing {
@@ -175,6 +250,10 @@ impl TelemetryRing {
             },
             slots: slots.into_boxed_slice(),
             mask: capacity_slots - 1,
+            producer_lock: Mutex::new(()),
+            consumer_lock: Mutex::new(()),
+            latest_seq: AtomicU64::new(0),
+            latest_words: [const { AtomicU64::new(0) }; 8],
         })
     }
 
@@ -183,8 +262,12 @@ impl TelemetryRing {
         &self.header
     }
 
-    /// Producer-only lock-free push. Returns false and increments `dropped_records` when full.
+    /// Producer push (lock-free vs consumer; serialized across concurrent producers).
+    /// Returns false and increments `dropped_records` when full.
     pub fn push(&self, slot: TelemetrySlot) -> bool {
+        let Ok(_pguard) = self.producer_lock.lock() else {
+            return false;
+        };
         let w = self.header.write_seq.load(Ordering::Relaxed);
         let r = self.header.read_seq.load(Ordering::Acquire);
         if w.wrapping_sub(r) >= u64::from(self.header.capacity_slots) {
@@ -197,14 +280,28 @@ impl TelemetryRing {
         unsafe {
             *self.slots[idx].get() = slot;
         }
+        // Publish atomic seqlock snapshot for latest_slot() (pure atomic, zero UnsafeCell race).
+        let words = pack_slot_words(&slot);
+        let seq = self.latest_seq.load(Ordering::Relaxed);
+        self.latest_seq.store(seq.wrapping_add(1), Ordering::SeqCst);
+        for (dst, &val) in self.latest_words.iter().zip(&words) {
+            dst.store(val, Ordering::Relaxed);
+        }
+        self.latest_seq
+            .store(seq.wrapping_add(2), Ordering::Release);
+
         self.header
             .write_seq
             .store(w.wrapping_add(1), Ordering::Release);
         true
     }
 
-    /// Consumer-only lock-free batch pop. Returns number of slots popped into out.
+    /// Consumer batch pop (lock-free vs producer; serialized across concurrent consumers).
+    /// Returns number of slots popped into out.
     pub fn pop_batch(&self, out: &mut [TelemetrySlot]) -> usize {
+        let Ok(_cguard) = self.consumer_lock.lock() else {
+            return 0;
+        };
         let r = self.header.read_seq.load(Ordering::Relaxed);
         let w = self.header.write_seq.load(Ordering::Acquire);
         let avail = w.wrapping_sub(r);
@@ -224,18 +321,29 @@ impl TelemetryRing {
         n
     }
 
-    /// Non-blocking snapshot of the latest published slot (if any).
+    /// Non-blocking, data-race-free seqlock snapshot of the latest published slot (if any).
     #[must_use]
     pub fn latest_slot(&self) -> Option<TelemetrySlot> {
-        let w = self.header.write_seq.load(Ordering::Acquire);
-        let r = self.header.read_seq.load(Ordering::Acquire);
-        if w == r {
-            return None;
+        for _ in 0..64 {
+            let s1 = self.latest_seq.load(Ordering::Acquire);
+            if s1 == 0 {
+                return None;
+            }
+            if (s1 & 1) != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            let mut words = [0u64; 8];
+            for (dst, src) in words.iter_mut().zip(&self.latest_words) {
+                *dst = src.load(Ordering::Relaxed);
+            }
+            core::sync::atomic::fence(Ordering::SeqCst);
+            let s2 = self.latest_seq.load(Ordering::Acquire);
+            if s1 == s2 {
+                return Some(unpack_slot_words(words));
+            }
         }
-        #[allow(clippy::cast_possible_truncation)]
-        let idx = (w.wrapping_sub(1) as usize) & self.mask;
-        // SAFETY: Slot at w - 1 was published prior to Release store on write_seq.
-        Some(unsafe { *self.slots[idx].get() })
+        None
     }
 
     #[must_use]
@@ -678,5 +786,50 @@ mod tests {
         let csv = format_export_csv(&slots);
         assert!(csv.starts_with("# schema_version=1.0.0\n"));
         assert_eq!(csv.lines().count(), 4);
+    }
+
+    #[test]
+    fn concurrent_push_pop_and_latest_slot_is_race_free_under_miri() {
+        use std::sync::Arc;
+        let ring = Arc::new(TelemetryRing::new(8).expect("ring"));
+        assert!(ring.latest_slot().is_none());
+
+        let r_prod1 = Arc::clone(&ring);
+        let r_prod2 = Arc::clone(&ring);
+        let r_reader = Arc::clone(&ring);
+        let t1 = std::thread::spawn(move || {
+            for i in 1..=16u64 {
+                let _ = r_prod1.push(TelemetrySlot {
+                    timestamp_ns: i * 1000,
+                    frame_index: i,
+                    frame_time_us: 16_667,
+                    ..TelemetrySlot::default()
+                });
+            }
+        });
+        let t2 = std::thread::spawn(move || {
+            for i in 101..=116u64 {
+                let _ = r_prod2.push(TelemetrySlot {
+                    timestamp_ns: i * 1000,
+                    frame_index: i,
+                    frame_time_us: 33_333,
+                    ..TelemetrySlot::default()
+                });
+            }
+        });
+        let t3 = std::thread::spawn(move || {
+            let mut batch = [TelemetrySlot::default(); 4];
+            for _ in 0..32 {
+                let _ = r_reader.pop_batch(&mut batch);
+                if let Some(latest) = r_reader.latest_slot() {
+                    // Snapshot must never be torn between timestamp_ns and frame_index.
+                    assert_eq!(latest.timestamp_ns, latest.frame_index * 1000);
+                }
+            }
+        });
+        t1.join().expect("p1");
+        t2.join().expect("p2");
+        t3.join().expect("reader");
+        assert!(ring.latest_slot().is_some());
     }
 }

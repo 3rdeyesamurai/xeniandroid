@@ -14,6 +14,8 @@ pub const XEX2_MAGIC: [u8; 4] = *b"XEX2";
 pub const XGD_MEDIA_MAGIC: &[u8; 20] = b"MICROSOFT*XBOX*MEDIA";
 /// Default prefetch ring size: 8 MiB.
 pub const DEFAULT_PREFETCH_BYTES: usize = 8 * 1024 * 1024;
+/// Hard upper bound on prefetch ring allocation (64 MiB) to prevent FFI OOM/panic (`AS-5`).
+pub const MAX_PREFETCH_BYTES: usize = 64 * 1024 * 1024;
 /// Default prefetch chunk size: 256 KiB.
 pub const DEFAULT_CHUNK_BYTES: usize = 256 * 1024;
 
@@ -207,7 +209,7 @@ impl<R: BlockReader> PrefetchReader<R> {
         let eff_total = if prefetch_bytes == 0 {
             DEFAULT_PREFETCH_BYTES
         } else {
-            prefetch_bytes
+            prefetch_bytes.min(MAX_PREFETCH_BYTES)
         };
         let slot_count = (eff_total / eff_chunk).max(1).next_power_of_two();
         let mut slots = Vec::with_capacity(slot_count);
@@ -348,5 +350,12 @@ mod tests {
         assert_eq!(reader.read_stalls(), 1);
         assert_eq!(reader.cache_hits(), 1);
         assert_eq!(&out[..], &data[512..1024]);
+    }
+
+    #[test]
+    fn prefetch_reader_clamps_huge_prefetch_bytes_without_panic() {
+        let reader =
+            PrefetchReader::open_with_chunk(MemReader(vec![0u8; 8192]), usize::MAX, 64 * 1024);
+        assert!(reader.slots.len() <= (MAX_PREFETCH_BYTES / (64 * 1024)).next_power_of_two());
     }
 }

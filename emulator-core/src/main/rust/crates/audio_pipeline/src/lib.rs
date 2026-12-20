@@ -2,8 +2,9 @@
 #![warn(clippy::all, clippy::pedantic)]
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{OnceLock, RwLock};
+use core::ptr;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 pub const STATUS_OK: i32 = 0;
 pub const STATUS_INVALID_ARG: i32 = -1;
@@ -53,15 +54,23 @@ pub struct XeAudioStats {
 #[repr(align(64))]
 struct CachePaddedUsize(AtomicUsize);
 
+/// Maximum stereo ring capacity in frames (1 MiB frames = 2M f32 samples = 8 MiB) (`CR-M2`).
+pub const MAX_RING_CAPACITY_FRAMES: usize = 1 << 20;
+
 /// Lock-free SPSC PCM sample ring buffer for real-time AAudio/Oboe callback consumption.
+/// Uses lock-free `AtomicBool` single-producer / single-consumer busy guards so concurrent
+/// same-role callers can never trigger data-race UB on `UnsafeCell` (`CR-M1`).
 pub struct AudioSpscRing {
     buf: Box<[UnsafeCell<f32>]>,
     mask: usize,
     write_idx: CachePaddedUsize,
     read_idx: CachePaddedUsize,
+    producer_busy: AtomicBool,
+    consumer_busy: AtomicBool,
 }
 
-// SAFETY: SPSC protocol synchronizes reads/writes via Acquire/Release on write_idx and read_idx.
+// SAFETY: SPSC protocol synchronizes producer vs consumer via Acquire/Release on write_idx and read_idx;
+// producer_busy and consumer_busy CAS guards enforce exclusive access within each role without blocking.
 unsafe impl Sync for AudioSpscRing {}
 
 impl AudioSpscRing {
@@ -80,6 +89,8 @@ impl AudioSpscRing {
             mask: capacity_samples - 1,
             write_idx: CachePaddedUsize(AtomicUsize::new(0)),
             read_idx: CachePaddedUsize(AtomicUsize::new(0)),
+            producer_busy: AtomicBool::new(false),
+            consumer_busy: AtomicBool::new(false),
         })
     }
 
@@ -88,15 +99,22 @@ impl AudioSpscRing {
         self.buf.len()
     }
 
-    /// Producer-only non-blocking push. Returns number of samples written.
+    /// Producer-only non-blocking push. Returns number of samples written (0 if another producer is active).
     pub fn push_slice(&self, samples: &[f32]) -> usize {
+        if self
+            .producer_busy
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return 0;
+        }
         let w = self.write_idx.0.load(Ordering::Relaxed);
         let r = self.read_idx.0.load(Ordering::Acquire);
         let free = self.buf.len().saturating_sub(w.wrapping_sub(r));
         let n = usize::min(free, samples.len());
         for (i, &sample) in samples.iter().take(n).enumerate() {
             let idx = w.wrapping_add(i) & self.mask;
-            // SAFETY: Producer exclusively owns slots in [w, w + n) prior to Release store.
+            // SAFETY: Producer exclusively owns slots in [w, w + n) while producer_busy is true.
             unsafe {
                 *self.buf[idx].get() = sample;
             }
@@ -104,23 +122,32 @@ impl AudioSpscRing {
         if n > 0 {
             self.write_idx.0.store(w.wrapping_add(n), Ordering::Release);
         }
+        self.producer_busy.store(false, Ordering::Release);
         n
     }
 
-    /// Consumer-only RT-safe non-blocking pop. Returns number of samples read.
+    /// Consumer-only RT-safe non-blocking pop. Returns number of samples read (0 if another consumer is active).
     pub fn pop_slice(&self, out: &mut [f32]) -> usize {
+        if self
+            .consumer_busy
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return 0;
+        }
         let r = self.read_idx.0.load(Ordering::Relaxed);
         let w = self.write_idx.0.load(Ordering::Acquire);
         let avail = w.wrapping_sub(r);
         let n = usize::min(avail, out.len());
         for (i, dst) in out.iter_mut().take(n).enumerate() {
             let idx = r.wrapping_add(i) & self.mask;
-            // SAFETY: Consumer exclusively reads slots in [r, r + n) after Acquire load.
+            // SAFETY: Consumer exclusively reads slots in [r, r + n) while consumer_busy is true.
             *dst = unsafe { *self.buf[idx].get() };
         }
         if n > 0 {
             self.read_idx.0.store(r.wrapping_add(n), Ordering::Release);
         }
+        self.consumer_busy.store(false, Ordering::Release);
         n
     }
 
@@ -150,12 +177,15 @@ impl AudioEngine {
     /// Creates an audio engine for `cfg`. Stereo output ring; 6-channel input downmixed on submit.
     #[must_use]
     pub fn new(cfg: XeAudioConfig) -> Option<Self> {
-        if cfg.sample_rate_hz == 0 || (cfg.channels != 2 && cfg.channels != 6) {
+        if cfg.sample_rate_hz == 0
+            || (cfg.channels != 2 && cfg.channels != 6)
+            || (cfg.ring_capacity_frames as usize) > MAX_RING_CAPACITY_FRAMES
+        {
             return None;
         }
         let frames = (cfg.ring_capacity_frames as usize)
-            .next_power_of_two()
-            .max(64);
+            .max(64)
+            .checked_next_power_of_two()?;
         let cap_samples = frames.checked_mul(2)?;
         let ring = AudioSpscRing::new(cap_samples)?;
         Some(Self {
@@ -295,10 +325,59 @@ impl AudioEngine {
     }
 }
 
-static GLOBAL_AUDIO: OnceLock<RwLock<Option<AudioEngine>>> = OnceLock::new();
+/// Lock-free global audio slot so `[RT-SAFE]` `xe_audio_render_stereo_f32` performs zero locks,
+/// zero syscalls, and zero allocations (`CR-M2`). Lifecycle mutations (`xe_audio_init` /
+/// `xe_audio_shutdown`) serialize on `AUDIO_LIFECYCLE_LOCK` and wait for `active_readers == 0`
+/// before freeing the old `AudioEngine`.
+static AUDIO_ENGINE_PTR: AtomicPtr<AudioEngine> = AtomicPtr::new(ptr::null_mut());
+static AUDIO_ACTIVE_READERS: AtomicUsize = AtomicUsize::new(0);
+static AUDIO_LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
 
-fn audio_slot() -> &'static RwLock<Option<AudioEngine>> {
-    GLOBAL_AUDIO.get_or_init(|| RwLock::new(None))
+struct AudioEngineGuard {
+    ptr: *const AudioEngine,
+}
+
+impl AudioEngineGuard {
+    fn as_ref(&self) -> &AudioEngine {
+        // SAFETY: AUDIO_ACTIVE_READERS was incremented before AUDIO_ENGINE_PTR was loaded (SeqCst), preventing free until Drop.
+        unsafe { &*self.ptr }
+    }
+}
+
+impl Drop for AudioEngineGuard {
+    fn drop(&mut self) {
+        AUDIO_ACTIVE_READERS.fetch_sub(1, Ordering::Release);
+    }
+}
+
+#[inline]
+fn acquire_audio_engine() -> Option<AudioEngineGuard> {
+    AUDIO_ACTIVE_READERS.fetch_add(1, Ordering::SeqCst);
+    let ptr = AUDIO_ENGINE_PTR.load(Ordering::SeqCst).cast_const();
+    if ptr.is_null() {
+        AUDIO_ACTIVE_READERS.fetch_sub(1, Ordering::Release);
+        return None;
+    }
+    Some(AudioEngineGuard { ptr })
+}
+
+fn swap_audio_engine(next: *mut AudioEngine) -> i32 {
+    let Ok(_guard) = AUDIO_LIFECYCLE_LOCK.lock() else {
+        if !next.is_null() {
+            // SAFETY: next was created by Box::into_raw and never published.
+            let _ = unsafe { Box::from_raw(next) };
+        }
+        return STATUS_NOT_INITIALIZED;
+    };
+    let prev = AUDIO_ENGINE_PTR.swap(next, Ordering::SeqCst);
+    if !prev.is_null() {
+        while AUDIO_ACTIVE_READERS.load(Ordering::SeqCst) != 0 {
+            core::hint::spin_loop();
+        }
+        // SAFETY: prev was exclusively swapped out and all active readers have exited.
+        let _ = unsafe { Box::from_raw(prev) };
+    }
+    STATUS_OK
 }
 
 /// FFI export: initializes global audio pipeline.
@@ -313,21 +392,14 @@ pub extern "C" fn xe_audio_init(cfg: *const XeAudioConfig) -> i32 {
     let Some(engine) = AudioEngine::new(c) else {
         return STATUS_INVALID_ARG;
     };
-    let Ok(mut guard) = audio_slot().write() else {
-        return STATUS_NOT_INITIALIZED;
-    };
-    *guard = Some(engine);
-    STATUS_OK
+    let raw = Box::into_raw(Box::new(engine));
+    swap_audio_engine(raw)
 }
 
-/// FFI export: shuts down global audio pipeline.
+/// FFI export: shuts down global audio pipeline after quiescing active RT callbacks.
 #[no_mangle]
 pub extern "C" fn xe_audio_shutdown() -> i32 {
-    let Ok(mut guard) = audio_slot().write() else {
-        return STATUS_NOT_INITIALIZED;
-    };
-    *guard = None;
-    STATUS_OK
+    swap_audio_engine(ptr::null_mut())
 }
 
 /// FFI export: lock-free RT-safe producer submit from XMA2.
@@ -341,12 +413,10 @@ pub extern "C" fn xe_audio_submit_f32(
     if out_written_frames.is_null() || (frame_count > 0 && interleaved_pcm.is_null()) {
         return STATUS_INVALID_ARG;
     }
-    let Ok(guard) = audio_slot().read() else {
+    let Some(guard) = acquire_audio_engine() else {
         return STATUS_NOT_INITIALIZED;
     };
-    let Some(engine) = guard.as_ref() else {
-        return STATUS_NOT_INITIALIZED;
-    };
+    let engine = guard.as_ref();
     let sample_len = (frame_count as usize).saturating_mul(engine.cfg.channels as usize);
     let slice = if sample_len == 0 {
         &[]
@@ -375,13 +445,10 @@ pub extern "C" fn xe_audio_submit_f32(
 /// FFI export: atomically updates master gain in `[0.0, 1.0]`.
 #[no_mangle]
 pub extern "C" fn xe_audio_set_volume(volume: f32) -> i32 {
-    let Ok(guard) = audio_slot().read() else {
+    let Some(guard) = acquire_audio_engine() else {
         return STATUS_NOT_INITIALIZED;
     };
-    let Some(engine) = guard.as_ref() else {
-        return STATUS_NOT_INITIALIZED;
-    };
-    engine.set_volume(volume);
+    guard.as_ref().set_volume(volume);
     STATUS_OK
 }
 
@@ -392,37 +459,32 @@ pub extern "C" fn xe_audio_get_stats(out_stats: *mut XeAudioStats) -> i32 {
     if out_stats.is_null() {
         return STATUS_INVALID_ARG;
     }
-    let Ok(guard) = audio_slot().read() else {
-        return STATUS_NOT_INITIALIZED;
-    };
-    let Some(engine) = guard.as_ref() else {
+    let Some(guard) = acquire_audio_engine() else {
         return STATUS_NOT_INITIALIZED;
     };
     // SAFETY: out_stats was checked non-null.
     unsafe {
-        *out_stats = engine.stats();
+        *out_stats = guard.as_ref().stats();
     }
     STATUS_OK
 }
 
 /// FFI export: `[RT-SAFE]` `AAudio` data callback drain into interleaved stereo f32 buffer.
+/// Lock-free (zero mutexes / `RwLocks` / heap allocations).
 #[no_mangle]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn xe_audio_render_stereo_f32(out_stereo: *mut f32, frame_count: u32) -> i32 {
     if frame_count > 0 && out_stereo.is_null() {
         return STATUS_INVALID_ARG;
     }
-    let Ok(guard) = audio_slot().read() else {
-        return STATUS_NOT_INITIALIZED;
-    };
-    let Some(engine) = guard.as_ref() else {
+    let Some(guard) = acquire_audio_engine() else {
         return STATUS_NOT_INITIALIZED;
     };
     let samples = (frame_count as usize).saturating_mul(2);
     if samples > 0 {
         // SAFETY: out_stereo is non-null and caller guarantees frame_count * 2 writable f32 samples.
         let slice = unsafe { core::slice::from_raw_parts_mut(out_stereo, samples) };
-        engine.render_stereo_callback(slice);
+        guard.as_ref().render_stereo_callback(slice);
     }
     STATUS_OK
 }
@@ -430,26 +492,22 @@ pub extern "C" fn xe_audio_render_stereo_f32(out_stereo: *mut f32, frame_count: 
 /// FFI export: flags audio stream as disconnected from `AAudio` error callback.
 #[no_mangle]
 pub extern "C" fn xe_audio_mark_disconnected() -> i32 {
-    let Ok(guard) = audio_slot().read() else {
+    let Some(guard) = acquire_audio_engine() else {
         return STATUS_NOT_INITIALIZED;
     };
-    let Some(engine) = guard.as_ref() else {
-        return STATUS_NOT_INITIALIZED;
-    };
-    engine.mark_disconnected();
+    guard.as_ref().mark_disconnected();
     STATUS_AUDIO_STREAM_DISCONNECTED
 }
 
 /// FFI export: records `AAudio` stream open/rebuild exclusivity & low-latency flags.
 #[no_mangle]
 pub extern "C" fn xe_audio_mark_rebuilt(is_exclusive: u8, is_low_latency: u8) -> i32 {
-    let Ok(guard) = audio_slot().read() else {
+    let Some(guard) = acquire_audio_engine() else {
         return STATUS_NOT_INITIALIZED;
     };
-    let Some(engine) = guard.as_ref() else {
-        return STATUS_NOT_INITIALIZED;
-    };
-    engine.mark_rebuilt(is_exclusive != 0, is_low_latency != 0);
+    guard
+        .as_ref()
+        .mark_rebuilt(is_exclusive != 0, is_low_latency != 0);
     STATUS_OK
 }
 
@@ -533,5 +591,47 @@ mod tests {
         );
         engine.mark_rebuilt(true, true);
         assert_eq!(engine.stats().rebuild_count, 1);
+    }
+
+    #[test]
+    fn audio_engine_rejects_excessive_ring_capacity() {
+        let cfg = XeAudioConfig {
+            sample_rate_hz: 48_000,
+            channels: 2,
+            ring_capacity_frames: u32::try_from(MAX_RING_CAPACITY_FRAMES).expect("u32") + 1,
+            pump_period_num_us: 16_000,
+            pump_period_den_us: 3,
+        };
+        assert!(AudioEngine::new(cfg).is_none());
+    }
+
+    #[test]
+    fn lock_free_rt_callback_and_concurrent_shutdown_is_ub_free_under_miri() {
+        let cfg = XeAudioConfig {
+            sample_rate_hz: 48_000,
+            channels: 2,
+            ring_capacity_frames: 256,
+            pump_period_num_us: 16_000,
+            pump_period_den_us: 3,
+        };
+        assert_eq!(xe_audio_init(&raw const cfg), STATUS_OK);
+        let t_render = std::thread::spawn(|| {
+            let mut out = [0.0f32; 32];
+            for _ in 0..16 {
+                let rc = xe_audio_render_stereo_f32(out.as_mut_ptr(), 16);
+                assert!(rc == STATUS_OK || rc == STATUS_NOT_INITIALIZED);
+            }
+        });
+        let t_submit = std::thread::spawn(|| {
+            let pcm = [0.25f32; 32];
+            let mut written = 0u32;
+            for _ in 0..16 {
+                let rc = xe_audio_submit_f32(pcm.as_ptr(), 16, &raw mut written);
+                assert!(rc == STATUS_OK || rc == STATUS_NOT_INITIALIZED || rc == STATUS_RING_FULL);
+            }
+        });
+        assert_eq!(xe_audio_shutdown(), STATUS_OK);
+        t_render.join().expect("render thread");
+        t_submit.join().expect("submit thread");
     }
 }

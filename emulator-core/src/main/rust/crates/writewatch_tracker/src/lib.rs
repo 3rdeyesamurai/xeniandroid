@@ -113,7 +113,8 @@ impl WriteWatchBitmap {
     }
 
     /// Lock-free atomic drain + contiguous range coalescing into caller-provided `out_ranges`.
-    /// Returns the number of coalesced ranges written.
+    /// Returns the number of coalesced ranges written. Any dirty pages past `out_ranges` capacity
+    /// are preserved (never cleared) for subsequent drains (`CR-M5`).
     pub fn drain_ranges(&self, out_ranges: &mut [XeDirtyRange]) -> usize {
         if out_ranges.is_empty() {
             return 0;
@@ -124,32 +125,44 @@ impl WriteWatchBitmap {
         let mut cur_end_page: usize = 0;
 
         for (word_idx, atom) in self.words.iter().enumerate() {
+            if count == out_ranges.len() {
+                break;
+            }
             let mut bits = atom.swap(0, Ordering::AcqRel);
             while bits != 0 {
                 let tz = bits.trailing_zeros() as usize;
                 let page_idx = word_idx * 64 + tz;
-                bits &= bits - 1;
+                let remaining_after = bits & (bits - 1);
                 if page_idx >= self.page_count {
+                    bits = remaining_after;
                     continue;
                 }
                 match cur_start_page {
                     Some(_start) if page_idx == cur_end_page => {
                         cur_end_page = page_idx + 1;
+                        bits = remaining_after;
                     }
                     Some(start) => {
-                        if count < out_ranges.len() {
-                            out_ranges[count] = XeDirtyRange {
-                                guest_offset: (start as u64) * ps_u64,
-                                length_bytes: ((cur_end_page - start) as u64) * ps_u64,
-                            };
-                            count += 1;
+                        out_ranges[count] = XeDirtyRange {
+                            guest_offset: (start as u64) * ps_u64,
+                            length_bytes: ((cur_end_page - start) as u64) * ps_u64,
+                        };
+                        count += 1;
+                        if count == out_ranges.len() {
+                            // Restore this un-emitted bit and all remaining bits in this word.
+                            let restore_mask = (1u64 << tz) | remaining_after;
+                            atom.fetch_or(restore_mask, Ordering::Release);
+                            cur_start_page = None;
+                            break;
                         }
                         cur_start_page = Some(page_idx);
                         cur_end_page = page_idx + 1;
+                        bits = remaining_after;
                     }
                     None => {
                         cur_start_page = Some(page_idx);
                         cur_end_page = page_idx + 1;
+                        bits = remaining_after;
                     }
                 }
             }
@@ -168,22 +181,55 @@ impl WriteWatchBitmap {
     }
 }
 
-/// Fixed-capacity lock-free handle table (zero locks in async-signal-safe `xe_ww_mark_dirty`).
-const MAX_HANDLES: usize = 64;
-static HANDLE_SLOTS: [AtomicPtr<WriteWatchBitmap>; MAX_HANDLES] =
-    [const { AtomicPtr::new(ptr::null_mut()) }; MAX_HANDLES];
+/// Fixed-capacity lock-free handle slot with quiescent active-reader reclamation (`CR-M5`).
+/// Zero locks in async-signal-safe `xe_ww_mark_dirty`; `xe_ww_destroy` waits for all
+/// active readers/signal handlers to exit before freeing the allocation.
+struct HandleSlot {
+    ptr: AtomicPtr<WriteWatchBitmap>,
+    active_readers: core::sync::atomic::AtomicUsize,
+}
 
-fn lookup_bitmap(handle: usize) -> Option<&'static WriteWatchBitmap> {
+impl HandleSlot {
+    const fn new() -> Self {
+        Self {
+            ptr: AtomicPtr::new(ptr::null_mut()),
+            active_readers: core::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+struct BitmapGuard {
+    slot: &'static HandleSlot,
+    ptr: *const WriteWatchBitmap,
+}
+
+impl BitmapGuard {
+    fn as_ref(&self) -> &WriteWatchBitmap {
+        // SAFETY: active_readers was incremented before ptr was loaded non-null (SeqCst), preventing free until Drop.
+        unsafe { &*self.ptr }
+    }
+}
+
+impl Drop for BitmapGuard {
+    fn drop(&mut self) {
+        self.slot.active_readers.fetch_sub(1, Ordering::Release);
+    }
+}
+
+const MAX_HANDLES: usize = 64;
+static HANDLE_SLOTS: [HandleSlot; MAX_HANDLES] = [const { HandleSlot::new() }; MAX_HANDLES];
+
+fn acquire_bitmap(handle: usize) -> Option<BitmapGuard> {
     let idx = handle.checked_sub(1)?;
-    if idx >= MAX_HANDLES {
-        return None;
-    }
-    let ptr = HANDLE_SLOTS[idx].load(Ordering::Acquire).cast_const();
+    let slot = HANDLE_SLOTS.get(idx)?;
+    // SeqCst pair with xe_ww_destroy's ptr.swap(null, SeqCst) + active_readers.load(SeqCst).
+    slot.active_readers.fetch_add(1, Ordering::SeqCst);
+    let ptr = slot.ptr.load(Ordering::SeqCst).cast_const();
     if ptr.is_null() {
+        slot.active_readers.fetch_sub(1, Ordering::Release);
         return None;
     }
-    // SAFETY: Non-null entries in HANDLE_SLOTS point to live Box<WriteWatchBitmap> until xe_ww_destroy.
-    Some(unsafe { &*ptr })
+    Some(BitmapGuard { slot, ptr })
 }
 
 /// FFI export: allocates an atomic dirty bitmap for `region_bytes` at runtime host page size.
@@ -199,6 +245,7 @@ pub extern "C" fn xe_ww_create(region_bytes: u64, out_handle: *mut usize) -> i32
     let raw = Box::into_raw(Box::new(bitmap));
     for (idx, slot) in HANDLE_SLOTS.iter().enumerate() {
         if slot
+            .ptr
             .compare_exchange(ptr::null_mut(), raw, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
         {
@@ -215,20 +262,24 @@ pub extern "C" fn xe_ww_create(region_bytes: u64, out_handle: *mut usize) -> i32
     STATUS_OUT_OF_MEMORY
 }
 
-/// FFI export: destroys a writewatch handle.
+/// FFI export: destroys a writewatch handle after waiting for active readers/handlers to quiesce.
 #[no_mangle]
 pub extern "C" fn xe_ww_destroy(handle: usize) -> i32 {
     let Some(idx) = handle.checked_sub(1) else {
         return STATUS_INVALID_ARG;
     };
-    if idx >= MAX_HANDLES {
+    let Some(slot) = HANDLE_SLOTS.get(idx) else {
         return STATUS_INVALID_ARG;
-    }
-    let raw = HANDLE_SLOTS[idx].swap(ptr::null_mut(), Ordering::AcqRel);
+    };
+    let raw = slot.ptr.swap(ptr::null_mut(), Ordering::SeqCst);
     if raw.is_null() {
         return STATUS_INVALID_ARG;
     }
-    // SAFETY: raw was exclusively removed from HANDLE_SLOTS via atomic swap.
+    // Wait for any in-flight acquire_bitmap() readers to drop before reclaiming raw.
+    while slot.active_readers.load(Ordering::SeqCst) != 0 {
+        core::hint::spin_loop();
+    }
+    // SAFETY: raw was exclusively removed from HANDLE_SLOTS and all active readers have exited.
     let _ = unsafe { Box::from_raw(raw) };
     STATUS_OK
 }
@@ -236,10 +287,10 @@ pub extern "C" fn xe_ww_destroy(handle: usize) -> i32 {
 /// FFI export: async-signal-safe, lock-free mark of the host page containing `guest_offset`.
 #[no_mangle]
 pub extern "C" fn xe_ww_mark_dirty(handle: usize, guest_offset: u64) -> i32 {
-    let Some(bm) = lookup_bitmap(handle) else {
+    let Some(guard) = acquire_bitmap(handle) else {
         return STATUS_INVALID_ARG;
     };
-    if bm.mark_dirty_offset(guest_offset) {
+    if guard.as_ref().mark_dirty_offset(guest_offset) {
         STATUS_OK
     } else {
         STATUS_INVALID_ARG
@@ -258,9 +309,10 @@ pub extern "C" fn xe_ww_drain_ranges(
     if out_count.is_null() || (max_ranges > 0 && out_ranges.is_null()) {
         return STATUS_INVALID_ARG;
     }
-    let Some(bm) = lookup_bitmap(handle) else {
+    let Some(guard) = acquire_bitmap(handle) else {
         return STATUS_INVALID_ARG;
     };
+    let bm = guard.as_ref();
     let slice = if max_ranges == 0 {
         &mut []
     } else {
@@ -370,5 +422,62 @@ mod tests {
         assert_eq!(ranges[0].length_bytes, ps * 2);
         assert_eq!(xe_ww_destroy(handle), STATUS_OK);
         assert_eq!(xe_ww_destroy(handle), STATUS_INVALID_ARG);
+    }
+
+    #[test]
+    fn drain_ranges_preserves_overflow_pages_across_calls() {
+        let ps = page_size::host_page_size() as u64;
+        let bm = WriteWatchBitmap::new(ps * 200).expect("bitmap");
+        // Mark 4 non-contiguous ranges spanning multiple 64-bit words:
+        // [0..2), [5..6), [65..67), [130..131)
+        assert!(bm.mark_dirty_offset(0));
+        assert!(bm.mark_dirty_offset(ps));
+        assert!(bm.mark_dirty_offset(ps * 5));
+        assert!(bm.mark_dirty_offset(ps * 65));
+        assert!(bm.mark_dirty_offset(ps * 66));
+        assert!(bm.mark_dirty_offset(ps * 130));
+
+        // Drain with capacity 2 -> must emit first 2 ranges and preserve the rest.
+        let mut buf = [XeDirtyRange::default(); 2];
+        let n1 = bm.drain_ranges(&mut buf);
+        assert_eq!(n1, 2);
+        assert_eq!(buf[0].guest_offset, 0);
+        assert_eq!(buf[0].length_bytes, ps * 2);
+        assert_eq!(buf[1].guest_offset, ps * 5);
+        assert_eq!(buf[1].length_bytes, ps);
+
+        // Second drain with capacity 1 -> must emit [65..67) and preserve [130..131).
+        let mut buf2 = [XeDirtyRange::default(); 1];
+        let n2 = bm.drain_ranges(&mut buf2);
+        assert_eq!(n2, 1);
+        assert_eq!(buf2[0].guest_offset, ps * 65);
+        assert_eq!(buf2[0].length_bytes, ps * 2);
+
+        // Third drain -> must emit [130..131) and leave bitmap empty.
+        let mut buf3 = [XeDirtyRange::default(); 4];
+        let n3 = bm.drain_ranges(&mut buf3);
+        assert_eq!(n3, 1);
+        assert_eq!(buf3[0].guest_offset, ps * 130);
+        assert_eq!(buf3[0].length_bytes, ps);
+
+        assert_eq!(bm.drain_ranges(&mut buf3), 0);
+    }
+
+    #[test]
+    fn concurrent_mark_and_destroy_is_uaf_free_under_miri() {
+        let ps = page_size::host_page_size() as u64;
+        let mut handle = 0usize;
+        assert_eq!(xe_ww_create(ps * 32, &raw mut handle), STATUS_OK);
+
+        let t = std::thread::spawn(move || {
+            for i in 0..32u64 {
+                let rc = xe_ww_mark_dirty(handle, i * ps);
+                assert!(rc == STATUS_OK || rc == STATUS_INVALID_ARG);
+            }
+        });
+        // Destroy concurrently with the marking thread.
+        assert_eq!(xe_ww_destroy(handle), STATUS_OK);
+        t.join().expect("marker thread");
+        assert_eq!(xe_ww_mark_dirty(handle, 0), STATUS_INVALID_ARG);
     }
 }

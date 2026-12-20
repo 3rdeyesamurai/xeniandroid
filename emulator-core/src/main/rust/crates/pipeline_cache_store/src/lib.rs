@@ -7,7 +7,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread::{self, JoinHandle};
 
 pub const STATUS_OK: i32 = 0;
@@ -25,6 +25,9 @@ pub const FREE_SPACE_FLOOR_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 const BLOB_MAGIC: [u8; 4] = *b"XPLC";
 const BLOB_VERSION: u32 = 1;
+/// Hard per-blob size cap (64 MiB) to prevent OOM `DoS` from corrupt/tampered cache headers (`AS-3`).
+pub const MAX_BLOB_BYTES: usize = 64 * 1024 * 1024;
+const INITIAL_DECOMPRESS_CAP: usize = 64 * 1024;
 
 /// Cache partition identity binding driver SHA-256, Vulkan pipelineCacheUUID, vendor/device, and title.
 #[repr(C)]
@@ -128,7 +131,10 @@ pub fn compress_blob(input: &[u8]) -> Vec<u8> {
 /// # Errors
 /// Returns `STATUS_CACHE_CORRUPT` if the stream is truncated or exceeds `expected_len`.
 pub fn decompress_blob(input: &[u8], expected_len: usize) -> Result<Vec<u8>, i32> {
-    let mut out = Vec::with_capacity(expected_len);
+    if expected_len > MAX_BLOB_BYTES {
+        return Err(STATUS_CACHE_CORRUPT);
+    }
+    let mut out = Vec::with_capacity(expected_len.min(INITIAL_DECOMPRESS_CAP));
     let mut i = 0;
     while i < input.len() {
         let ctrl = input[i];
@@ -161,28 +167,45 @@ pub fn decompress_blob(input: &[u8], expected_len: usize) -> Result<Vec<u8>, i32
     Ok(out)
 }
 
-/// Encodes a cache entry with magic, version, identity hash, uncompressed length, and checksum.
+/// Computes FNV-1a 64-bit checksum over the 20-byte envelope header prefix and compressed payload (`AS-3`).
+fn envelope_checksum64(header_prefix: &[u8], compressed: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in header_prefix.iter().chain(compressed.iter()) {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// Encodes a cache entry with magic, version, identity hash, uncompressed length, and
+/// full-header-authenticated checksum (`AS-3`).
 #[must_use]
 pub fn encode_envelope(identity_hash: u64, payload: &[u8]) -> Vec<u8> {
     let compressed = compress_blob(payload);
-    let sum = checksum64(&compressed);
-    let mut buf = Vec::with_capacity(28 + compressed.len());
-    buf.extend_from_slice(&BLOB_MAGIC);
-    buf.extend_from_slice(&BLOB_VERSION.to_le_bytes());
-    buf.extend_from_slice(&identity_hash.to_le_bytes());
+    let mut header_prefix = [0u8; 20];
+    header_prefix[0..4].copy_from_slice(&BLOB_MAGIC);
+    header_prefix[4..8].copy_from_slice(&BLOB_VERSION.to_le_bytes());
+    header_prefix[8..16].copy_from_slice(&identity_hash.to_le_bytes());
     #[allow(clippy::cast_possible_truncation)]
-    buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    header_prefix[16..20].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    let sum = envelope_checksum64(&header_prefix, &compressed);
+    let mut buf = Vec::with_capacity(28 + compressed.len());
+    buf.extend_from_slice(&header_prefix);
     buf.extend_from_slice(&sum.to_le_bytes());
     buf.extend_from_slice(&compressed);
     buf
 }
 
-/// Verifies integrity checksum + identity hash and decompresses a cache envelope.
+/// Verifies integrity checksum (covering the 20-byte header + compressed payload), bounds `raw_len`
+/// to `<= MAX_BLOB_BYTES`, checks identity hash, and decompresses a cache envelope (`AS-3`).
 ///
 /// # Errors
-/// Returns `STATUS_CACHE_CORRUPT` on header/checksum/identity mismatch or decompression failure.
+/// Returns `STATUS_CACHE_CORRUPT` on header/checksum/identity mismatch, oversized length, or decompression failure.
 pub fn decode_envelope(expected_identity_hash: u64, bytes: &[u8]) -> Result<Vec<u8>, i32> {
-    if bytes.len() < 28 || bytes[0..4] != BLOB_MAGIC {
+    if bytes.len() < 28
+        || bytes.len() > MAX_BLOB_BYTES.saturating_add(1024 * 1024)
+        || bytes[0..4] != BLOB_MAGIC
+    {
         return Err(STATUS_CACHE_CORRUPT);
     }
     let ver = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
@@ -194,24 +217,33 @@ pub fn decode_envelope(expected_identity_hash: u64, bytes: &[u8]) -> Result<Vec<
         return Err(STATUS_CACHE_CORRUPT);
     }
     let raw_len = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
+    if raw_len > MAX_BLOB_BYTES {
+        return Err(STATUS_CACHE_CORRUPT);
+    }
     let stored_sum =
         u64::from_le_bytes(bytes[20..28].try_into().map_err(|_| STATUS_CACHE_CORRUPT)?);
     let compressed = &bytes[28..];
-    if checksum64(compressed) != stored_sum {
+    if envelope_checksum64(&bytes[0..20], compressed) != stored_sum {
         return Err(STATUS_CACHE_CORRUPT);
     }
     decompress_blob(compressed, raw_len)
 }
 
-/// Lock-free bounded SPSC queue for non-blocking `put_async` handoff (verified under Miri).
+/// Bounded SPSC queue for non-blocking `put_async` handoff (verified under Miri).
+/// Separate producer and consumer locks serialize concurrent same-role callers (e.g. concurrent
+/// `put_async` or `flush_sync` alongside the background worker) while keeping producer and consumer
+/// lock-free with respect to each other (`CR-M1`).
 pub struct AsyncFlushQueue<T> {
     slots: Box<[UnsafeCell<Option<T>>]>,
     mask: usize,
     write_idx: AtomicUsize,
     read_idx: AtomicUsize,
+    producer_lock: Mutex<()>,
+    consumer_lock: Mutex<()>,
 }
 
-// SAFETY: SPSC queue synchronizes slot ownership via Acquire/Release on write_idx and read_idx.
+// SAFETY: SPSC protocol synchronizes producer vs consumer via Acquire/Release on write_idx and read_idx;
+// producer_lock and consumer_lock serialize same-role callers.
 unsafe impl<T: Send> Sync for AsyncFlushQueue<T> {}
 
 impl<T> AsyncFlushQueue<T> {
@@ -229,14 +261,20 @@ impl<T> AsyncFlushQueue<T> {
             mask: capacity - 1,
             write_idx: AtomicUsize::new(0),
             read_idx: AtomicUsize::new(0),
+            producer_lock: Mutex::new(()),
+            consumer_lock: Mutex::new(()),
         })
     }
 
-    /// Non-blocking producer push. Returns `Err(item)` if full.
+    /// Producer push (lock-free vs consumer; serialized across concurrent producers).
+    /// Returns `Err(item)` if full.
     ///
     /// # Errors
     /// Returns `Err(item)` when the queue is full.
     pub fn push(&self, item: T) -> Result<(), T> {
+        let Ok(_pguard) = self.producer_lock.lock() else {
+            return Err(item);
+        };
         let w = self.write_idx.load(Ordering::Relaxed);
         let r = self.read_idx.load(Ordering::Acquire);
         if w.wrapping_sub(r) >= self.slots.len() {
@@ -251,15 +289,18 @@ impl<T> AsyncFlushQueue<T> {
         Ok(())
     }
 
-    /// Non-blocking consumer pop.
+    /// Consumer pop (lock-free vs producer; serialized across concurrent consumers).
     pub fn pop(&self) -> Option<T> {
+        let Ok(_cguard) = self.consumer_lock.lock() else {
+            return None;
+        };
         let r = self.read_idx.load(Ordering::Relaxed);
         let w = self.write_idx.load(Ordering::Acquire);
         if r == w {
             return None;
         }
         let idx = r & self.mask;
-        // SAFETY: Consumer exclusively owns slot at `r` after Acquire load of `write_idx`.
+        // SAFETY: Consumer exclusively reads slot at `r` after Acquire load of write_idx.
         let item = unsafe { (*self.slots[idx].get()).take() };
         self.read_idx.store(r.wrapping_add(1), Ordering::Release);
         item
@@ -446,6 +487,16 @@ impl PipelineCacheStore {
             b
         } else if !self.memory_only_mode {
             let path = blob_path(&self.dir, key_xxh3);
+            let Ok(meta) = fs::metadata(&path) else {
+                self.miss_count.fetch_add(1, Ordering::Relaxed);
+                return Err(STATUS_NOT_INITIALIZED);
+            };
+            let max_file_len = (MAX_BLOB_BYTES as u64).saturating_add(1024 * 1024);
+            if meta.len() > max_file_len {
+                let _ = fs::remove_file(&path);
+                self.miss_count.fetch_add(1, Ordering::Relaxed);
+                return Err(STATUS_CACHE_CORRUPT);
+            }
             if let Ok(disk_bytes) = fs::read(&path) {
                 disk_bytes
             } else {
@@ -481,6 +532,9 @@ impl PipelineCacheStore {
     /// # Errors
     /// Returns `STATUS_RING_FULL` if the async flush queue is full.
     pub fn put_async(&self, key_xxh3: u64, data: &[u8]) -> Result<(), i32> {
+        if data.len() > MAX_BLOB_BYTES {
+            return Err(STATUS_INVALID_ARG);
+        }
         let env = encode_envelope(self.identity_hash, data);
         let evicted = {
             let Ok(mut guard) = self.index.write() else {
@@ -824,5 +878,50 @@ mod tests {
         let mut out = [0u8; 64];
         let n = store.get(7, &mut out).expect("get");
         assert_eq!(&out[..n], b"shader_spirv_blob");
+    }
+
+    #[test]
+    fn decode_envelope_rejects_tampered_raw_len_and_oversized_header() {
+        let mut env = encode_envelope(0x1234, b"hello pipeline cache");
+        env[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(decode_envelope(0x1234, &env), Err(STATUS_CACHE_CORRUPT));
+
+        let mut env2 = encode_envelope(0x1234, b"hello pipeline cache");
+        env2[16..20].copy_from_slice(&4096u32.to_le_bytes());
+        assert_eq!(decode_envelope(0x1234, &env2), Err(STATUS_CACHE_CORRUPT));
+    }
+
+    #[test]
+    fn async_flush_queue_concurrent_mpmc_is_race_free_under_miri() {
+        let q = Arc::new(AsyncFlushQueue::<u64>::new(16).expect("queue"));
+        let qp1 = Arc::clone(&q);
+        let qp2 = Arc::clone(&q);
+        let qc1 = Arc::clone(&q);
+        let qc2 = Arc::clone(&q);
+
+        let p1 = std::thread::spawn(move || {
+            for i in 0..16u64 {
+                let _ = qp1.push(i);
+            }
+        });
+        let p2 = std::thread::spawn(move || {
+            for i in 100..116u64 {
+                let _ = qp2.push(i);
+            }
+        });
+        let c1 = std::thread::spawn(move || {
+            for _ in 0..24 {
+                let _ = qc1.pop();
+            }
+        });
+        let c2 = std::thread::spawn(move || {
+            for _ in 0..24 {
+                let _ = qc2.pop();
+            }
+        });
+        p1.join().expect("p1");
+        p2.join().expect("p2");
+        c1.join().expect("c1");
+        c2.join().expect("c2");
     }
 }
