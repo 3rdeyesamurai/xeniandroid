@@ -46,6 +46,19 @@ class ManifestAndSourcePolicyTest {
         assertFalse(text.contains("MANAGE_EXTERNAL_STORAGE"))
     }
 
+    /** FR-FOLD-3 / EC-6: folding must not recreate the Activity, so the fold-related config changes are handled in place. */
+    @Test
+    fun activityHandlesFoldConfigChangesWithoutRecreation() {
+        val doc = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }.newDocumentBuilder().parse(manifestFile)
+        val ns = "http://schemas.android.com/apk/res/android"
+        val activities = doc.getElementsByTagName("activity")
+        val main = (0 until activities.length).map { activities.item(it) as org.w3c.dom.Element }
+            .single { it.getAttributeNS(ns, "name") == ".MainActivity" }
+        val handled = main.getAttributeNS(ns, "configChanges").split('|').toSet()
+        val required = setOf("screenSize", "smallestScreenSize", "screenLayout", "orientation", "keyboardHidden")
+        assertEquals("missing configChanges", emptySet<String>(), required - handled)
+    }
+
     @Test
     fun noAudioTrackInKotlinSources() {
         val offenders = kotlinMain.walkTopDown().filter { it.extension == "kt" && it.readText().contains("AudioTrack") }.toList()

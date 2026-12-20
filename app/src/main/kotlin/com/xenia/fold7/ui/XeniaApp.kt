@@ -27,6 +27,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
+import com.xenia.fold7.ui.theme.XeniaSize
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
@@ -47,7 +52,6 @@ import com.xenia.fold7.input.ControllerMapperViewModel
 import com.xenia.fold7.input.ControllerScreen
 import com.xenia.fold7.library.LibraryScreen
 import com.xenia.fold7.library.LibraryViewModel
-import com.xenia.fold7.nativebridge.FoldPosture
 import com.xenia.fold7.nativebridge.NativeDiagnosticsViewModel
 import com.xenia.fold7.telemetry.HudViewModel
 import com.xenia.fold7.thermal.PerformanceScreen
@@ -80,8 +84,10 @@ fun XeniaApp(container: AppContainer, callbacks: ShellCallbacks, driverExpectedS
     val nav = rememberNavController()
     val backStack by nav.currentBackStackEntryAsState()
     val current = AppDestination.entries.firstOrNull { it.route == backStack?.destination?.route } ?: AppDestination.Library
-    // Cover display is narrow: bottom bar. Wider postures get a rail so content keeps its width.
-    val compact = postureState.posture == FoldPosture.Cover
+    // Navigation follows the current window's size class (Compact: bottom bar, Medium/Expanded: rail), not the posture.
+    val config = LocalConfiguration.current
+    val shell = ShellLayout.from(config.screenWidthDp.toFloat(), config.screenHeightDp.toFloat())
+    val compact = shell.navigation == NavigationStyle.BottomBar
     val navigate: (AppDestination) -> Unit = { d ->
         nav.navigate(d.route) {
             popUpTo(AppDestination.Library.route) { saveState = true }
@@ -145,7 +151,11 @@ fun XeniaApp(container: AppContainer, callbacks: ShellCallbacks, driverExpectedS
             Scaffold(bottomBar = { if (compact) ShellNavigationBar(current, navigate) }) { inner ->
                 Row(Modifier.fillMaxSize().padding(inner)) {
                     if (!compact) ShellNavigationRail(current, navigate)
-                    Box(Modifier.weight(1f)) { destinations() }
+                    Box(Modifier.weight(1f), contentAlignment = Alignment.TopCenter) {
+                        // Play is full-bleed; every other screen is capped at the design system's content max width.
+                        val maxWidth = if (current == AppDestination.Play) Dp.Unspecified else XeniaSize.contentMaxWidth
+                        Box(Modifier.widthIn(max = maxWidth)) { destinations() }
+                    }
                 }
             }
         }

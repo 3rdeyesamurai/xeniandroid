@@ -27,11 +27,13 @@ fun PostureEffect(activity: Activity, posture: PostureViewModel) {
     }
     val config = LocalConfiguration.current
     val density = LocalDensity.current.density
-    LaunchedEffect(layoutInfo, config) {
-        val bounds = WindowMetricsCalculator.getOrCreate().computeCurrentWindowMetrics(activity).bounds
+    LaunchedEffect(layoutInfo, config, density) {
+        val calculator = WindowMetricsCalculator.getOrCreate()
+        val bounds = calculator.computeCurrentWindowMetrics(activity).bounds // the window: swapchain size and Flex split
+        val display = calculator.computeMaximumWindowMetrics(activity).bounds // the display: classifies Cover vs Flat
         val hinge = layoutInfo?.displayFeatures.orEmpty().filterIsInstance<FoldingFeature>().firstOrNull()?.toHingeSnapshot()
         posture.onWindowChanged(
-            WindowSnapshot(config.screenWidthDp.toFloat(), config.screenHeightDp.toFloat(), hinge),
+            WindowSnapshot.ofDisplay(display.width(), display.height(), density, hinge),
             widthPx = bounds.width(),
             heightPx = bounds.height(),
             density = density,
