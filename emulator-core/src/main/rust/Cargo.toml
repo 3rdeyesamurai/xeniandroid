@@ -1,0 +1,45 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/xenia-android-runtime",
+    "crates/adpf_governor",
+    "crates/audio_pipeline",
+    "crates/saf_vfs",
+    "crates/turnip_loader",
+    "crates/page_size",
+    "crates/exception_bridge",
+    "crates/writewatch_tracker",
+    "crates/pipeline_cache_store",
+    "crates/xex_iso_reader",
+    "crates/input_mapper",
+    "crates/telemetry_ring",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "BSD-3-Clause"
+publish = false
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = "line-tables-only"
+
+[profile.release-fat-fallback]
+inherits = "release"
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = "line-tables-only"
+
+[profile.release-cross-lto]
+inherits = "release"
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+debug = "line-tables-only"

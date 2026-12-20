@@ -1,0 +1,10 @@
+.gradle/
+.cxx/
+build/
+app/build/
+emulator-core/build/
+emulator-core/.cxx/
+emulator-core/src/main/rust/target/
+local.properties
+*.iml
+.idea/

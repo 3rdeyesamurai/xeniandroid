@@ -1,0 +1,33 @@
+cmake_minimum_required(VERSION 3.22)
+project(xenia_android_core LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+include(cmake/android-ndk.cmake)
+
+set(XENIA_RUST_LIB_DIR "" CACHE PATH "Directory containing libxenia_android_runtime.a")
+if(NOT XENIA_RUST_LIB_DIR)
+  message(FATAL_ERROR "XENIA_RUST_LIB_DIR must point to the cargo-ndk output directory")
+endif()
+
+add_library(xenia_android_runtime STATIC IMPORTED)
+set_target_properties(xenia_android_runtime PROPERTIES
+  IMPORTED_LOCATION "${XENIA_RUST_LIB_DIR}/libxenia_android_runtime.a"
+)
+
+add_library(xenia_android_core SHARED
+  bridges/lifecycle_jni.cpp
+)
+
+target_include_directories(xenia_android_core PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+
+# GATE-C6: Never link libvulkan.so; Vulkan is loaded exclusively via turnip_loader.
+target_link_libraries(xenia_android_core PRIVATE
+  xenia_android_runtime
+  android
+  log
+)

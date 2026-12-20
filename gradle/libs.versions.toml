@@ -1,0 +1,11 @@
+[versions]
+agp = "9.5.3"
+ndk = "29.0.14206865"
+cmake = "4.4.5"
+compileSdk = "36"
+targetSdk = "36"
+minSdk = "35"
+
+[plugins]
+android-application = { id = "com.android.application", version.ref = "agp" }
+android-library = { id = "com.android.library", version.ref = "agp" }

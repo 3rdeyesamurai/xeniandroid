@@ -1,0 +1,9 @@
+[package]
+name = "writewatch_tracker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+page_size = { path = "../page_size" }
