@@ -6,6 +6,8 @@ import android.view.Surface
  * Unified panic-free FFI status codes matching docs/architecture/contracts/ffi/README.md.
  */
 enum class XeStatus(val code: Int) {
+    /** The title stopped; the process must restart before the next launch. */
+    RESTART_REQUIRED(1),
     OK(0),
     INVALID_ARG(-1),
     NOT_INITIALIZED(-2),
@@ -24,6 +26,7 @@ enum class XeStatus(val code: Int) {
     RING_EMPTY(-15),
     AUDIO_STREAM_DISCONNECTED(-16),
     UNSUPPORTED_PLATFORM_API(-17),
+    CORE_NOT_LINKED(-18),
     INTERNAL_ERROR(-99);
 
     companion object {
@@ -62,6 +65,17 @@ object NativeRuntime {
         XeStatus.fromCode(nativeRtLaunchTitle(uriKey, overrideToml))
 
     fun stopTitle(): XeStatus = XeStatus.fromCode(nativeRtStopTitle())
+
+    fun setPaused(paused: Boolean): XeStatus = XeStatus.fromCode(nativeRtSetPaused(paused))
+
+    /**
+     * Bit 0x100 is set when the Xenia core is linked into the native library. The low byte is
+     * the host state: 0 idle, 1 booting, 2 running, 3 paused, 4 stopping, 5 failed.
+     */
+    fun coreStatus(): Int = nativeRtCoreStatus()
+
+    /** Most recent launch or setup failure, or "" when there is none. */
+    fun lastError(): String = nativeRtLastError()
 
     fun updateSurface(
         surface: Surface?,
@@ -119,6 +133,10 @@ object NativeRuntime {
     fun setInputDeadzone(playerIdx: Int, deadzone: Float): XeStatus =
         XeStatus.fromCode(nativeInputSetDeadzone(playerIdx, deadzone))
 
+    /** Marks a player slot connected or disconnected; disconnecting clears its held state. */
+    fun setInputConnected(playerIdx: Int, connected: Boolean): XeStatus =
+        XeStatus.fromCode(nativeInputSetConnected(playerIdx, connected))
+
     fun driverListJson(): String = nativeDriverList()
 
     fun driverImportZipJson(
@@ -159,6 +177,10 @@ object NativeRuntime {
     @JvmStatic private external fun nativeRtShutdown(): Int
     @JvmStatic private external fun nativeRtLaunchTitle(uriKey: String, overrideToml: String): Int
     @JvmStatic private external fun nativeRtStopTitle(): Int
+    @JvmStatic private external fun nativeRtSetPaused(paused: Boolean): Int
+    @JvmStatic private external fun nativeRtCoreStatus(): Int
+    @JvmStatic private external fun nativeRtLastError(): String
+    @JvmStatic private external fun nativeInputSetConnected(playerIdx: Int, connected: Boolean): Int
     @JvmStatic private external fun nativeRtUpdateSurface(
         surface: Surface?,
         widthPx: Int,

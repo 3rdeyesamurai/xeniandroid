@@ -55,9 +55,6 @@ int32_t xe_host_launch(const char* host_path, const char* config_toml);
 // Suspends or resumes guest execution and audio output.
 int32_t xe_host_set_paused(uint8_t paused);
 
-// Guest frame cap in frames per second; 0 removes the cap.
-int32_t xe_host_set_frame_limit(uint32_t fps);
-
 // Stops the running title. XE_STATUS_OK when it was torn down in-process,
 // XE_STATUS_RESTART_REQUIRED when the process must be restarted before the
 // next launch.

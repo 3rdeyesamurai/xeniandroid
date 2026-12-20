@@ -145,6 +145,9 @@ int32_t xe_rt_stop_title(void);
 int32_t xe_rt_set_paused(uint8_t paused);
 // (linked ? 0x100 : 0) | XeHostState (xenia_host.h); never negative.
 int32_t xe_rt_core_status(void);
+// Copies the most recent launch or setup failure as NUL-terminated printable
+// ASCII (other bytes become '?') and returns its full length; 0 when none.
+size_t xe_rt_last_error(char* out_ascii, size_t cap);
 int32_t xe_rt_update_surface(const XeSurfaceUpdate* update);
 int32_t xe_rt_set_thermal_mode(uint8_t enabled);
 int32_t xe_rt_export_diagnostic_zip(const uint8_t* path, size_t path_len);

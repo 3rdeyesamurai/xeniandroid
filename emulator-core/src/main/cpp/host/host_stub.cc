@@ -12,7 +12,6 @@ int32_t xe_host_start(const char*, const char*) { return XE_STATUS_CORE_NOT_LINK
 int32_t xe_host_set_surface(void*, uint32_t, uint32_t) { return XE_STATUS_CORE_NOT_LINKED; }
 int32_t xe_host_launch(const char*, const char*) { return XE_STATUS_CORE_NOT_LINKED; }
 int32_t xe_host_set_paused(uint8_t) { return XE_STATUS_CORE_NOT_LINKED; }
-int32_t xe_host_set_frame_limit(uint32_t) { return XE_STATUS_CORE_NOT_LINKED; }
 int32_t xe_host_stop(void) { return XE_STATUS_CORE_NOT_LINKED; }
 
 int32_t xe_host_get_stats(XeHostStats* out_stats) {

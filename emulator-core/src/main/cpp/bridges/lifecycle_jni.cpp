@@ -76,6 +76,26 @@ Java_com_xenia_fold7_nativebridge_NativeRuntime_nativeRtStopTitle(
 }
 
 extern "C" JNIEXPORT jint JNICALL
+Java_com_xenia_fold7_nativebridge_NativeRuntime_nativeRtSetPaused(
+    JNIEnv* /*env*/, jclass /*clazz*/, jboolean paused) {
+  return xe_rt_set_paused(paused ? 1 : 0);
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_xenia_fold7_nativebridge_NativeRuntime_nativeRtCoreStatus(
+    JNIEnv* /*env*/, jclass /*clazz*/) {
+  return xe_rt_core_status();
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_xenia_fold7_nativebridge_NativeRuntime_nativeRtLastError(
+    JNIEnv* env, jclass /*clazz*/) {
+  char message[512];
+  const size_t len = xe_rt_last_error(message, sizeof(message));
+  return env->NewStringUTF(len ? message : "");
+}
+
+extern "C" JNIEXPORT jint JNICALL
 Java_com_xenia_fold7_nativebridge_NativeRuntime_nativeRtSetThermalMode(
     JNIEnv* /*env*/, jclass /*clazz*/, jboolean enabled) {
   return xe_rt_set_thermal_mode(enabled ? 1 : 0);
