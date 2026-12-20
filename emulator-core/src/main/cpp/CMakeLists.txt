@@ -19,6 +19,11 @@ set_target_properties(xenia_android_runtime PROPERTIES
 
 add_library(xenia_android_core SHARED
   bridges/lifecycle_jni.cpp
+  bridges/surface_jni.cpp
+  bridges/saf_fd_jni.cpp
+  bridges/input_ndk_bridge.cpp
+  bridges/xenia_memory_bridge.cpp
+  bridges/xenia_telemetry_bridge.cpp
 )
 
 target_include_directories(xenia_android_core PRIVATE

@@ -1,5 +1,7 @@
 package com.xenia.fold7.nativebridge
 
+import android.view.Surface
+
 /**
  * Unified panic-free FFI status codes matching docs/architecture/contracts/ffi/README.md.
  */
@@ -45,15 +47,106 @@ object NativeRuntime {
 
     fun telemetrySlotSizeBytes(): Long = nativeTelemetrySlotSize()
 
-    @JvmStatic
-    private external fun nativeHelloFromRust(): String
+    fun init(
+        appPrivateDir: String,
+        cacheDir: String,
+        activeDriverId: String,
+        tuDebugSysmem: Boolean,
+    ): XeStatus = XeStatus.fromCode(
+        nativeRtInit(appPrivateDir, cacheDir, activeDriverId, tuDebugSysmem),
+    )
 
-    @JvmStatic
-    private external fun nativeHostPageSize(): Long
+    fun shutdown(): XeStatus = XeStatus.fromCode(nativeRtShutdown())
 
-    @JvmStatic
-    private external fun nativeTelemetryHeaderSize(): Long
+    fun launchTitle(uriKey: String, overrideToml: String = ""): XeStatus =
+        XeStatus.fromCode(nativeRtLaunchTitle(uriKey, overrideToml))
 
-    @JvmStatic
-    private external fun nativeTelemetrySlotSize(): Long
+    fun stopTitle(): XeStatus = XeStatus.fromCode(nativeRtStopTitle())
+
+    fun updateSurface(
+        surface: Surface?,
+        widthPx: Int,
+        heightPx: Int,
+        posture: Int,
+        flexSplitEnabled: Boolean,
+    ): XeStatus = XeStatus.fromCode(
+        nativeRtUpdateSurface(surface, widthPx, heightPx, posture, flexSplitEnabled),
+    )
+
+    fun setThermalMode(enabled: Boolean): XeStatus =
+        XeStatus.fromCode(nativeRtSetThermalMode(enabled))
+
+    fun exportDiagnosticZip(outZipPath: String): XeStatus =
+        XeStatus.fromCode(nativeRtExportDiagnosticZip(outZipPath))
+
+    /**
+     * Transfers POSIX FD ownership from ParcelFileDescriptor.detachFd() to Rust OwnedFd.
+     * Rust closes detachedFd on all error paths; JVM must not close it after detachFd().
+     */
+    fun registerSafFd(uriKey: String, detachedFd: Int, sizeBytes: Long): XeStatus =
+        XeStatus.fromCode(nativeSafRegisterFd(uriKey, detachedFd, sizeBytes))
+
+    fun unregisterSafFd(uriKey: String): XeStatus =
+        XeStatus.fromCode(nativeSafUnregisterFd(uriKey))
+
+    fun resolveSafHandle(uriKey: String): Long = nativeSafResolveHandle(uriKey)
+
+    fun pushInputKey(playerIdx: Int, keyCode: Int, pressed: Boolean): XeStatus =
+        XeStatus.fromCode(nativeInputPushKey(playerIdx, keyCode, pressed))
+
+    fun snapshotTelemetryHudJson(): String = nativeTelSnapshotHud()
+
+    fun exportTelemetry(outPath: String, format: Int): XeStatus =
+        XeStatus.fromCode(nativeTelExport(outPath, format))
+
+    @JvmStatic private external fun nativeHelloFromRust(): String
+    @JvmStatic private external fun nativeHostPageSize(): Long
+    @JvmStatic private external fun nativeTelemetryHeaderSize(): Long
+    @JvmStatic private external fun nativeTelemetrySlotSize(): Long
+    @JvmStatic private external fun nativeRtInit(
+        appDir: String,
+        cacheDir: String,
+        driverId: String,
+        tuDebugSysmem: Boolean,
+    ): Int
+    @JvmStatic private external fun nativeRtShutdown(): Int
+    @JvmStatic private external fun nativeRtLaunchTitle(uriKey: String, overrideToml: String): Int
+    @JvmStatic private external fun nativeRtStopTitle(): Int
+    @JvmStatic private external fun nativeRtUpdateSurface(
+        surface: Surface?,
+        widthPx: Int,
+        heightPx: Int,
+        posture: Int,
+        flexSplitEnabled: Boolean,
+    ): Int
+    @JvmStatic private external fun nativeRtSetThermalMode(enabled: Boolean): Int
+    @JvmStatic private external fun nativeRtExportDiagnosticZip(outZipPath: String): Int
+    @JvmStatic private external fun nativeSafRegisterFd(
+        uriKey: String,
+        detachedFd: Int,
+        sizeBytes: Long,
+    ): Int
+    @JvmStatic private external fun nativeSafUnregisterFd(uriKey: String): Int
+    @JvmStatic private external fun nativeSafResolveHandle(uriKey: String): Long
+    @JvmStatic private external fun nativeInputPushMotion(
+        playerIdx: Int,
+        deviceId: Int,
+        lx: Float,
+        ly: Float,
+        rx: Float,
+        ry: Float,
+        ltrigger: Float,
+        rtrigger: Float,
+        brake: Float,
+        gas: Float,
+        hatX: Float,
+        hatY: Float,
+    ): Int
+    @JvmStatic private external fun nativeInputPushKey(
+        playerIdx: Int,
+        keyCode: Int,
+        pressed: Boolean,
+    ): Int
+    @JvmStatic private external fun nativeTelSnapshotHud(): String
+    @JvmStatic private external fun nativeTelExport(outPath: String, format: Int): Int
 }

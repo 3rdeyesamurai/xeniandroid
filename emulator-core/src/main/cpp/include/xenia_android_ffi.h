@@ -30,11 +30,175 @@ typedef enum XeStatus {
   XE_STATUS_INTERNAL_ERROR = -99,
 } XeStatus;
 
+typedef struct XeFrameMetrics {
+  uint64_t frame_index;
+  uint64_t frame_time_ns;
+  uint64_t cpu_work_ns;
+  uint64_t gpu_work_ns;
+  uint32_t draw_calls;
+  uint32_t gmem_loads;
+  uint32_t gmem_stores;
+  uint32_t fbo_switches;
+  uint32_t shader_compile_stalls;
+  uint64_t jit_cache_used_bytes;
+  uint64_t jit_cache_cap_bytes;
+} XeFrameMetrics;
+
+typedef struct XeFramePacingTarget {
+  uint32_t target_fps;
+  uint32_t max_worker_threads;
+  uint8_t thermal_tier;
+  uint8_t hud_downsample;
+  uint8_t _pad[2];
+} XeFramePacingTarget;
+
+typedef struct XeSurfaceUpdate {
+  uintptr_t native_window_ptr;
+  uint32_t width_px;
+  uint32_t height_px;
+  uint8_t posture;
+  uint8_t flex_split_enabled;
+  uint8_t _pad[2];
+} XeSurfaceUpdate;
+
+typedef struct XeWxMapping {
+  int32_t memfd;
+  int32_t _pad;
+  uint8_t* rw_base;
+  const uint8_t* rx_base;
+  size_t size_bytes;
+} XeWxMapping;
+
+typedef struct XeDirtyRange {
+  uint64_t guest_offset;
+  uint64_t length_bytes;
+} XeDirtyRange;
+
+typedef int32_t (*XeCppFaultHandler)(
+    int32_t sig, void* fault_addr, void* ucontext, uint8_t* is_write_out);
+
+typedef struct XeAudioConfig {
+  uint32_t sample_rate_hz;
+  uint32_t channels;
+  uint32_t ring_capacity_frames;
+  uint32_t pump_period_num_us;
+  uint32_t pump_period_den_us;
+} XeAudioConfig;
+
+typedef struct XeAudioStats {
+  uint64_t underrun_count;
+  uint64_t rebuild_count;
+  uint8_t is_exclusive;
+  uint8_t is_low_latency;
+  uint8_t _pad[6];
+} XeAudioStats;
+
+typedef struct XeTitleMeta {
+  uint32_t title_id;
+  uint8_t format;
+  uint8_t unreadable;
+  uint8_t _pad[2];
+  uint64_t size_bytes;
+  uint8_t title_utf8[128];
+  uint8_t error_utf8[128];
+} XeTitleMeta;
+
+typedef struct XeRawMotionAxes {
+  int32_t device_id;
+  float left_x;
+  float left_y;
+  float right_x;
+  float right_y;
+  float ltrigger;
+  float rtrigger;
+  float brake;
+  float gas;
+  float hat_x;
+  float hat_y;
+} XeRawMotionAxes;
+
+typedef struct XeGamepadState {
+  uint32_t buttons_mask;
+  uint8_t left_trigger;
+  uint8_t right_trigger;
+  uint8_t _pad[2];
+  int16_t thumb_lx;
+  int16_t thumb_ly;
+  int16_t thumb_rx;
+  int16_t thumb_ry;
+} XeGamepadState;
+
+// Core runtime & lifecycle
 const char* xe_hello_from_rust(void);
+int32_t xe_rt_init(const uint8_t* app_dir, size_t app_dir_len,
+                   const uint8_t* cache_dir, size_t cache_dir_len,
+                   const uint8_t* driver_id, size_t driver_id_len,
+                   uint8_t tu_debug_sysmem);
+int32_t xe_rt_shutdown(void);
+int32_t xe_rt_launch_title(const uint8_t* uri, size_t uri_len,
+                           const uint8_t* override_toml, size_t override_len);
+int32_t xe_rt_stop_title(void);
+int32_t xe_rt_update_surface(const XeSurfaceUpdate* update);
+int32_t xe_rt_set_thermal_mode(uint8_t enabled);
+int32_t xe_rt_export_diagnostic_zip(const uint8_t* path, size_t path_len);
+int32_t xe_rt_on_frame_presented(const XeFrameMetrics* metrics,
+                                 XeFramePacingTarget* out_target);
+
+// Page size, memfd, exception bridge & writewatch
 size_t xe_page_size_bytes(void);
 size_t xe_page_align_up(size_t value);
+int32_t xe_mem_create_guest_memfd(uint64_t size_bytes, int32_t* out_fd);
+int32_t xe_mem_map_wx_jit(size_t size_bytes, uintptr_t preferred_rx_addr,
+                          XeWxMapping* out_mapping, int32_t* out_errno);
+int32_t xe_mem_unmap_wx_jit(XeWxMapping* mapping);
+int32_t xe_exc_install_thread_altstack(void);
+int32_t xe_exc_install_trampoline(uintptr_t guest_base, size_t guest_len,
+                                  XeCppFaultHandler cpp_handler);
+int32_t xe_exc_bind_writewatch(size_t writewatch_handle);
+int32_t xe_exc_uninstall_trampoline(void);
+int32_t xe_ww_create(uint64_t region_bytes, size_t* out_handle);
+int32_t xe_ww_destroy(size_t handle);
+int32_t xe_ww_mark_dirty(size_t handle, uint64_t guest_offset);
+int32_t xe_ww_drain_ranges(size_t handle, XeDirtyRange* out_ranges,
+                           size_t max_ranges, size_t* out_count);
+
+// SAF VFS & XEX/ISO reader
+int32_t xe_saf_register_fd(const uint8_t* uri, size_t uri_len,
+                           int32_t detached_fd, uint64_t size_bytes);
+int32_t xe_saf_unregister_fd(const uint8_t* uri, size_t uri_len);
+int32_t xe_saf_resolve_handle(const uint8_t* uri, size_t uri_len,
+                              uint64_t* out_handle);
+int32_t xe_saf_pread(uint64_t fd_handle, uint64_t offset, uint8_t* dst,
+                     size_t len, size_t* out_bytes_read);
+int32_t xe_reader_probe(uint64_t fd_handle, XeTitleMeta* out_meta);
+int32_t xe_reader_open(uint64_t fd_handle, size_t prefetch_bytes,
+                       size_t* out_reader_handle);
+int32_t xe_reader_read_at(size_t reader_handle, uint64_t offset, uint8_t* dst,
+                          size_t len, size_t* out_bytes_read);
+int32_t xe_reader_close(size_t reader_handle);
+
+// Audio, input, ADPF & telemetry
+int32_t xe_audio_init(const XeAudioConfig* cfg);
+int32_t xe_audio_shutdown(void);
+int32_t xe_audio_submit_f32(const float* interleaved_pcm, uint32_t frame_count,
+                            uint32_t* out_written_frames);
+int32_t xe_audio_set_volume(float volume);
+int32_t xe_audio_get_stats(XeAudioStats* out_stats);
+int32_t xe_input_push_motion(uint32_t player_idx, const XeRawMotionAxes* raw);
+int32_t xe_input_push_key(uint32_t player_idx, int32_t key_code,
+                          uint8_t pressed);
+int32_t xe_input_poll_state(uint32_t player_idx, XeGamepadState* out_state);
+int32_t xe_adpf_init(uint32_t target_fps, uint8_t thermal_mode_enabled);
+int32_t xe_adpf_set_thermal_mode(uint8_t enabled);
+int32_t xe_adpf_step(uint64_t actual_work_ns, uint64_t now_monotonic_ns,
+                     XeFramePacingTarget* out_target);
+int32_t xe_adpf_shutdown(void);
 size_t xe_telemetry_header_size(void);
 size_t xe_telemetry_slot_size(void);
+int32_t xe_tel_push_record(const uint8_t* record_64b);
+int32_t xe_tel_snapshot_hud(uint8_t* out_json_buf, size_t buf_cap,
+                            size_t* out_len);
+int32_t xe_tel_export(const uint8_t* out_path, size_t path_len, uint8_t format);
 
 #ifdef __cplusplus
 }
