@@ -28,7 +28,7 @@
 | **`xbyak_aarch64`** | `59c6a7e7368cd2dbb07c46abe83239ace4d58849` (v1.1.3-12) | Submodule inside `xenia-edge`. |
 | **`libadrenotools`** | Vendored `bylaws/libadrenotools @ 8fae8ce254dfc1344527e05301e43f37dea2df80` + `liblinkernsbypass @ aa3975893d83ef1bc84c321ec60c65fbf1287887` | Isolated linker namespace Turnip loading (`ADR-0004`). |
 | **Google Oboe** | Pinned release `1.9.3` | Exclusive LowLatency AAudio wrapper (`FR-AUD-1`). |
-| **Mesa Turnip A8xx** | Mesa commit **>= `901c006e67bd5e467071c3643a95a618215b1020`** (Mesa 26.3.2+, MRs **39874, 44838, 46551**) | Bundled ZIP SHA-256 status: `PENDING_M0_ARTIFACT_PIN`. |
+| **Mesa Turnip A8xx** | Mesa commit **>= `901c006e67bd5e467071c3643a95a618215b1020`** (Mesa 26.3.2+, MRs **39874, 44838, 46551**) | Bundled ZIP SHA-256 status: **pinned** (`27e400a39cae06ac22695d74b837449868f712c679662c5793776bd575eca3bd`, `turnip-a8xx-v26.0.0-rc08`, entry library `vulkan.ad08xx.so`; see `app/src/main/assets/drivers/driver-manifest.json`). |
 
 ---
 
