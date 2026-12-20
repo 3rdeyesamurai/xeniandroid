@@ -112,11 +112,20 @@ if command -v aapt2 >/dev/null && [ -f "$JAR" ]; then
 else echo "WARN aapt2/android.jar missing: NFR-14 tests not run"; FAILS=$((FAILS+1)); fi
 python3 - <<'PY'
 import zipfile
-for name, body in (('dex_clean.apk', b'dex\n035\0Landroid/media/AAudio;\0'), ('dex_audiotrack.apk', b'dex\n035\0Landroid/media/AudioTrack;\0')):
+for name, body in (('dex_clean.apk', b'dex\n035\0Landroid/media/AAudio;\0'),
+                  ('dex_audiotrack.apk', b'dex\n035\0Landroid/media/AudioTrack;\0'),
+                  # regression: Compose Key.MediaAudioTrack contains 'AudioTrack' but is not android.media.AudioTrack
+                  ('dex_mediaaudiotrack.apk', b'dex\n035\0Landroidx/compose/ui/input/key/Key;\0MediaAudioTrack\0'
+                                              b'access$getMediaAudioTrack$cp\0getMediaAudioTrack-EK5gGoQ\0'),
+                  ('dex_audiotrack_nested.apk', b'dex\n035\0Landroid/media/AudioTrack$Builder;\0'),
+                  ('dex_audiotrack_dotted.apk', b'dex\n035\0android.media.AudioTrack\0')):
     z = zipfile.ZipFile(name, 'w'); z.writestr('classes.dex', body); z.close()
 PY
 expect "C9 dex without AudioTrack passes"       0 "$CI_DIR/check-no-audiotrack.sh" dex_clean.apk
 expect "C9 dex with AudioTrack rejected"        1 "$CI_DIR/check-no-audiotrack.sh" dex_audiotrack.apk
+expect "C9 dex with Compose MediaAudioTrack passes" 0 "$CI_DIR/check-no-audiotrack.sh" dex_mediaaudiotrack.apk
+expect "C9 dex with AudioTrack\$Builder rejected" 1 "$CI_DIR/check-no-audiotrack.sh" dex_audiotrack_nested.apk
+expect "C9 dex with dotted android.media.AudioTrack rejected" 1 "$CI_DIR/check-no-audiotrack.sh" dex_audiotrack_dotted.apk
 
 echo; echo "selftest: $((N)) expectations, $FAILS failure(s)"
 [ "$FAILS" -eq 0 ]
