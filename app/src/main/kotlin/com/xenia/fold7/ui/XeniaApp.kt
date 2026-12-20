@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
@@ -15,6 +16,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.painterResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
@@ -79,7 +81,7 @@ fun XeniaApp(container: AppContainer, callbacks: ShellCallbacks, driverExpectedS
                 if (compact) {
                     NavigationBar {
                         AppDestination.entries.forEach { d ->
-                            NavigationBarItem(selected = d == current, onClick = { navigate(d) }, icon = { Text(d.glyph) }, label = { Text(d.label) }, alwaysShowLabel = true)
+                            NavigationBarItem(selected = d == current, onClick = { navigate(d) }, icon = { Icon(painterResource(d.iconRes), contentDescription = null) }, label = { Text(d.label) }, alwaysShowLabel = true)
                         }
                     }
                 }
@@ -89,7 +91,7 @@ fun XeniaApp(container: AppContainer, callbacks: ShellCallbacks, driverExpectedS
                 if (!compact) {
                     NavigationRail {
                         AppDestination.entries.forEach { d ->
-                            NavigationRailItem(selected = d == current, onClick = { navigate(d) }, icon = { Text(d.glyph) }, label = { Text(d.label) }, alwaysShowLabel = true)
+                            NavigationRailItem(selected = d == current, onClick = { navigate(d) }, icon = { Icon(painterResource(d.iconRes), contentDescription = null) }, label = { Text(d.label) }, alwaysShowLabel = true)
                         }
                     }
                 }
@@ -125,7 +127,7 @@ fun XeniaApp(container: AppContainer, callbacks: ShellCallbacks, driverExpectedS
                                 onPauseOnDisconnect = mapper::setPauseOnDisconnect,
                             )
                         }
-                        composable(AppDestination.Performance.route) {
+                        composable(AppDestination.Thermal.route) {
                             PerformanceScreen(
                                 thermal = thermalState,
                                 hudEnabled = hudState.enabled,

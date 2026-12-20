@@ -37,8 +37,8 @@ fun PerformanceScreen(
         modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(t.spacing.md.dp),
         verticalArrangement = Arrangement.spacedBy(t.spacing.md.dp),
     ) {
-        Text("Performance", style = MaterialTheme.typography.headlineMedium, color = MaterialTheme.colorScheme.onBackground)
-        SectionCard("Thermal") {
+        Text("Thermal", style = MaterialTheme.typography.headlineMedium, color = MaterialTheme.colorScheme.onBackground)
+        SectionCard("Thermal governor") {
             LabeledSwitch(
                 label = "Thermal Mode",
                 description = if (thermal.thermalModeEnabled) {
