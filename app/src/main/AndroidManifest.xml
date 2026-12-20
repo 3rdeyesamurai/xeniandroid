@@ -2,7 +2,10 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <!-- NFR-14 / FR-LIB-5: no INTERNET and no MANAGE_EXTERNAL_STORAGE. Storage is SAF-scoped only. -->
     <application
+        android:name=".XeniaApplication"
         android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:icon="@drawable/ic_launcher"
         android:label="Xenia Fold 7"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
