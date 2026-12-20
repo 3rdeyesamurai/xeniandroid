@@ -1,0 +1,15 @@
+# Provisional Per-Game Template — Forza Motorsport 4 (Title ID: 4D530910)
+# Per OQ-14 / G2-3: provisional template until user confirms exact Forza variant from their library.
+
+[Profile]
+title_id = "4D530910"
+title_name = "Forza Motorsport 4 (Provisional Template)"
+provisional = true
+notes = "Provisional template per OQ-14 (confirm FM4 vs Forza Horizon Title ID from user library). Analog trigger merge AXIS_GAS/BRAKE active in input_mapper; unverified on device."
+
+[GPU]
+vulkan_mid_frame_submission_draws = 1300
+
+[Android]
+target_fps = 30
+tu_debug_sysmem = false

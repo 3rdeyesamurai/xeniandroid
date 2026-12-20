@@ -1,0 +1,36 @@
+# Base Configuration — Xenia Fold 7 APK (xenia-canary.config.toml)
+# Upstream: has207/xenia-edge @ 8f8d7a3c70a388715e58161fdddbc98f921d0b8a
+# Precedence: user override > per-game profile > this base config.
+#
+# Note on Vulkan FBO path (UPSTREAM-AUDIT.md §2, system-design.md):
+# xenia-edge removed the legacy xenia-canary `render_target_path_vulkan = "fbo"` cvar;
+# FBO + VK_KHR_dynamic_rendering (`vulkan_dynamic_rendering = true`) is the sole Vulkan path.
+
+[CPU]
+writable_executable_memory = false  # Patch P3: strict W^X dual-mapped RW/RX JIT on Android
+clock_no_scaling = true             # Patch P9: inline CNTVCT_EL0 guarded on CNTFRQ_EL0 == 19.2 MHz
+clock_source_raw = true
+inline_loadclock = false            # Enable only after on-device Oryon benchmark verification
+context_promote_vec128 = true       # Default on in xenia-edge
+
+[GPU]
+gpu = "vulkan"
+draw_resolution_scale_x = 1         # 1x scale keeps 10 MiB eDRAM inside Adreno 830 12 MiB GMEM
+draw_resolution_scale_y = 1
+vulkan_dynamic_rendering = true     # FBO-only path in xenia-edge
+vulkan_mid_frame_submission_draws = 1300  # Patch P7 cvar (balances GMEM tile breaks vs latency)
+shared_memory_zero_copy = false     # Patch P9: Turnip lacks VK_EXT_external_memory_host
+enable_host_buffer = false          # Patch P9: disabled for Turnip bring-up
+vsync = true
+
+[APU]
+apu = "android"                     # Patch P8: native AAudio/Oboe Exclusive SPSC ring
+mute = false
+
+[Android]
+target_fps = 30
+thermal_mode = false
+tu_debug_sysmem = false             # Fallback toggle if A830 GMEM glitches occur
+pipeline_cache_max_mib = 4096       # Adaptive cap = min(4 GiB, free_space - 2 GiB)
+flex_split_enabled = true
+hud_enabled = false

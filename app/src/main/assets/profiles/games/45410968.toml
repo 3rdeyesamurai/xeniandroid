@@ -1,0 +1,16 @@
+# Provisional Per-Game Template — Crysis (Title ID: 45410968)
+# Per OQ-14 / G2-3: provisional template until user confirms exact Crysis variant from their library.
+
+[Profile]
+title_id = "45410968"
+title_name = "Crysis (Provisional Template)"
+provisional = true
+notes = "Provisional template per OQ-14 (confirm Crysis 1/2/3 Title ID from user library). Shader-heavy workload; thermal_mode recommended for sustained runs; unverified on device."
+
+[GPU]
+vulkan_mid_frame_submission_draws = 1300
+
+[Android]
+target_fps = 30
+thermal_mode = true
+tu_debug_sysmem = false
