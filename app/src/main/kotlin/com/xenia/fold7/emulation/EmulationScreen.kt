@@ -5,8 +5,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
@@ -18,8 +16,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
-import com.xenia.fold7.fold.GameLayout
-import com.xenia.fold7.fold.PostureUiState
 import com.xenia.fold7.fold.ViewportFit
 import com.xenia.fold7.nativebridge.FoldPosture
 import com.xenia.fold7.telemetry.HudOverlay
@@ -33,7 +29,6 @@ import com.xenia.fold7.ui.theme.LocalDesignTokens
  */
 @Composable
 fun EmulationScreen(
-    posture: PostureUiState,
     hud: HudUiState,
     hudEnabled: Boolean,
     onSurfaceAttached: (Boolean) -> Unit,
@@ -43,29 +38,20 @@ fun EmulationScreen(
         onSurfaceAttached(true)
         onDispose { onSurfaceAttached(false) }
     }
-    when (val layout = posture.layout) {
-        GameLayout.FullScreen -> Box(modifier.fillMaxSize().background(Color.Black)) {
-            GameViewport(Modifier.fillMaxSize())
-            if (hudEnabled) HudOverlay(hud, Modifier.align(Alignment.TopStart).padding(LocalDesignTokens.current.spacing.sm.dp))
-        }
-        is GameLayout.FlexSplit -> {
-            val density = LocalDensity.current
-            Column(modifier.fillMaxSize().background(Color.Black)) {
-                Box(Modifier.fillMaxWidth().height(with(density) { layout.game.heightPx.toDp() })) {
-                    GameViewport(Modifier.fillMaxSize())
-                }
-                Box(
-                    Modifier.fillMaxWidth().weight(1f).background(MaterialTheme.colorScheme.background)
-                        .padding(LocalDesignTokens.current.spacing.md.dp),
-                ) {
-                    Column {
-                        Text("Controls and HUD (Flex)", color = MaterialTheme.colorScheme.onBackground)
-                        Text("On-screen controls arrive with the input milestone.", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        if (hudEnabled) HudOverlay(hud, Modifier.padding(top = LocalDesignTokens.current.spacing.sm.dp))
-                    }
-                }
-            }
-        }
+    // Full screen: the game fills the window. Flex split: the shell hands this destination only the band above the hinge
+    // (XeniaApp.FlexShell), so the game and HUD stay in the top viewport line of sight and the controls live below the band.
+    Box(modifier.fillMaxSize().background(Color.Black)) {
+        GameViewport(Modifier.fillMaxSize())
+        if (hudEnabled) HudOverlay(hud, Modifier.align(Alignment.TopStart).padding(LocalDesignTokens.current.spacing.sm.dp))
+    }
+}
+
+/** Controls pane for the lower band in Flex; on-screen controls arrive with the input milestone (FR-INP-6, P2). */
+@Composable
+fun FlexControlsPane(modifier: Modifier = Modifier) {
+    Column(modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).padding(LocalDesignTokens.current.spacing.md.dp)) {
+        Text("Controls (Flex)", color = MaterialTheme.colorScheme.onBackground)
+        Text("On-screen controls arrive with the input milestone.", color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 

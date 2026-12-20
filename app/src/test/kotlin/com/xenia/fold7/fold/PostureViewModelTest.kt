@@ -25,7 +25,7 @@ class PostureViewModelTest {
     @Test
     fun noRuntimeCallsWhileNoSurfaceIsAttached() {
         val v = vm()
-        v.onWindowChanged(flexWindow, 2184, 2000)
+        v.onWindowChanged(flexWindow, 2184, 2000, density = 1f)
         assertTrue(runtime.surfaceUpdates.isEmpty())
         assertEquals(FoldPosture.HalfOpenedFlex, v.state.value.posture)
     }
@@ -33,7 +33,7 @@ class PostureViewModelTest {
     @Test
     fun attachingASurfacePushesCurrentGeometry() {
         val v = vm()
-        v.onWindowChanged(flatWindow, 2184, 1968)
+        v.onWindowChanged(flatWindow, 2184, 1968, density = 1f)
         v.setSurfaceAttached(true)
         assertEquals(listOf(SurfaceUpdate(2184, 1968, FoldPosture.UnfoldedFlat, true)), runtime.surfaceUpdates)
     }
@@ -42,10 +42,10 @@ class PostureViewModelTest {
     fun postureChangesWhileAttachedPushOneUpdateEach_withoutDuplicates() {
         val v = vm()
         v.setSurfaceAttached(true)
-        v.onWindowChanged(flatWindow, 2184, 1968)
-        v.onWindowChanged(flatWindow, 2184, 1968) // identical: deduplicated
-        v.onWindowChanged(flexWindow, 2184, 1968)
-        v.onWindowChanged(coverWindow, 1080, 2520)
+        v.onWindowChanged(flatWindow, 2184, 1968, density = 1f)
+        v.onWindowChanged(flatWindow, 2184, 1968, density = 1f) // identical: deduplicated
+        v.onWindowChanged(flexWindow, 2184, 1968, density = 1f)
+        v.onWindowChanged(coverWindow, 1080, 2520, density = 1f)
         assertEquals(
             listOf(FoldPosture.UnfoldedFlat, FoldPosture.HalfOpenedFlex, FoldPosture.Cover),
             runtime.surfaceUpdates.map { it.posture },
@@ -55,7 +55,7 @@ class PostureViewModelTest {
     @Test
     fun flexSplitToggleChangesLayoutAndPersists() {
         val v = vm()
-        v.onWindowChanged(flexWindow, 2184, 2000)
+        v.onWindowChanged(flexWindow, 2184, 2000, density = 1f)
         assertTrue(v.state.value.layout is GameLayout.FlexSplit)
         v.setFlexSplitEnabled(false)
         assertEquals(GameLayout.FullScreen, v.state.value.layout)
@@ -66,7 +66,7 @@ class PostureViewModelTest {
     @Test
     fun detachResetsDedupeSoReattachResendsGeometry() {
         val v = vm()
-        v.onWindowChanged(flatWindow, 2184, 1968)
+        v.onWindowChanged(flatWindow, 2184, 1968, density = 1f)
         v.setSurfaceAttached(true)
         v.setSurfaceAttached(false)
         v.setSurfaceAttached(true)
@@ -77,7 +77,7 @@ class PostureViewModelTest {
     fun zeroSizedWindowNeverReachesNative() {
         val v = vm()
         v.setSurfaceAttached(true)
-        v.onWindowChanged(flatWindow, 0, 0)
+        v.onWindowChanged(flatWindow, 0, 0, density = 1f)
         assertTrue(runtime.surfaceUpdates.isEmpty())
     }
 }

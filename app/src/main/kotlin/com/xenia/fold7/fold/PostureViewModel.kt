@@ -32,16 +32,19 @@ class PostureViewModel(
     private var surfaceAttached = false
     private var lastSent: SurfaceUpdate? = null
     private var lastHinge: HingeSnapshot? = null
+    private var metrics = HingeMetrics.forDensity(1f)
 
-    fun onWindowChanged(window: WindowSnapshot, widthPx: Int, heightPx: Int) {
+    /** @param density display density; converts the 32 dp safe band and 8 dp clearance to pixels. */
+    fun onWindowChanged(window: WindowSnapshot, widthPx: Int, heightPx: Int, density: Float) {
         lastHinge = window.hinge
+        metrics = HingeMetrics.forDensity(density)
         val posture = PostureMapper.map(window)
         _state.update {
             it.copy(
                 posture = posture,
                 windowWidthPx = widthPx,
                 windowHeightPx = heightPx,
-                layout = GameLayoutPlanner.plan(posture, it.flexSplitEnabled, window.hinge, heightPx),
+                layout = GameLayoutPlanner.plan(posture, it.flexSplitEnabled, window.hinge, heightPx, metrics),
             )
         }
         pushSurfaceUpdate()
@@ -52,7 +55,7 @@ class PostureViewModel(
         _state.update {
             it.copy(
                 flexSplitEnabled = enabled,
-                layout = GameLayoutPlanner.plan(it.posture, enabled, lastHinge, it.windowHeightPx),
+                layout = GameLayoutPlanner.plan(it.posture, enabled, lastHinge, it.windowHeightPx, metrics),
             )
         }
         pushSurfaceUpdate()

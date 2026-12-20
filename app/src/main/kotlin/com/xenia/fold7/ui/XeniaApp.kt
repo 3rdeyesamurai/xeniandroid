@@ -1,9 +1,20 @@
 package com.xenia.fold7.ui
 
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -16,6 +27,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -27,6 +40,8 @@ import com.xenia.fold7.AppContainer
 import com.xenia.fold7.drivers.DriverManagerScreen
 import com.xenia.fold7.drivers.DriverManagerViewModel
 import com.xenia.fold7.emulation.EmulationScreen
+import com.xenia.fold7.emulation.FlexControlsPane
+import com.xenia.fold7.fold.GameLayout
 import com.xenia.fold7.fold.PostureViewModel
 import com.xenia.fold7.input.ControllerMapperViewModel
 import com.xenia.fold7.input.ControllerScreen
@@ -74,75 +89,123 @@ fun XeniaApp(container: AppContainer, callbacks: ShellCallbacks, driverExpectedS
             restoreState = true
         }
     }
+    val destinations: @Composable () -> Unit = {
+        NavHost(nav, startDestination = AppDestination.Library.route) {
+            composable(AppDestination.Library.route) {
+                LibraryScreen(libraryState, callbacks.onPickGameFolder, library::removeFolder, library::rescan, library::prepareTitle, library::consumeMessage)
+            }
+            composable(AppDestination.Play.route) {
+                EmulationScreen(hudState, hudState.enabled, posture::setSurfaceAttached)
+            }
+            composable(AppDestination.Drivers.route) {
+                DriverManagerScreen(
+                    state = driverState,
+                    onImport = { sha -> driverExpectedSha(sha); callbacks.onPickDriverZip() },
+                    onUse = drivers::activate,
+                    onDelete = drivers::delete,
+                    onRollback = drivers::rollback,
+                    onSysmemChange = drivers::setSysmemFallback,
+                    onMessageShown = drivers::consumeMessage,
+                )
+            }
+            composable(AppDestination.Controller.route) {
+                ControllerScreen(
+                    state = mapperState,
+                    onRemap = mapper::startListening,
+                    onCancel = mapper::cancelListening,
+                    onKeyCaptured = mapper::onKeyCaptured,
+                    onSwap = mapper::resolveConflictBySwapping,
+                    onResetButton = mapper::resetButton,
+                    onResetAll = mapper::resetAll,
+                    onDeadzones = mapper::setDeadzones,
+                    onPauseOnDisconnect = mapper::setPauseOnDisconnect,
+                )
+            }
+            composable(AppDestination.Thermal.route) {
+                PerformanceScreen(
+                    thermal = thermalState,
+                    hudEnabled = hudState.enabled,
+                    flexSplitEnabled = postureState.flexSplitEnabled,
+                    onThermalMode = thermal::setThermalMode,
+                    onDismissGuidance = thermal::dismissGuidance,
+                    onReenableGuidance = thermal::reenableGuidance,
+                    onHudChange = hud::setEnabled,
+                    onFlexSplitChange = posture::setFlexSplitEnabled,
+                    nativeRuntime = nativeState,
+                )
+            }
+        }
+    }
 
     Surface(Modifier.fillMaxSize()) {
-        Scaffold(
-            bottomBar = {
-                if (compact) {
-                    NavigationBar {
-                        AppDestination.entries.forEach { d ->
-                            NavigationBarItem(selected = d == current, onClick = { navigate(d) }, icon = { Icon(painterResource(d.iconRes), contentDescription = null) }, label = { Text(d.label) }, alwaysShowLabel = true)
-                        }
-                    }
-                }
-            },
-        ) { inner ->
-            Row(Modifier.fillMaxSize().padding(inner)) {
-                if (!compact) {
-                    NavigationRail {
-                        AppDestination.entries.forEach { d ->
-                            NavigationRailItem(selected = d == current, onClick = { navigate(d) }, icon = { Icon(painterResource(d.iconRes), contentDescription = null) }, label = { Text(d.label) }, alwaysShowLabel = true)
-                        }
-                    }
-                }
-                Box(Modifier.weight(1f)) {
-                    NavHost(nav, startDestination = AppDestination.Library.route) {
-                        composable(AppDestination.Library.route) {
-                            LibraryScreen(libraryState, callbacks.onPickGameFolder, library::removeFolder, library::rescan, library::prepareTitle, library::consumeMessage)
-                        }
-                        composable(AppDestination.Play.route) {
-                            EmulationScreen(postureState, hudState, hudState.enabled, posture::setSurfaceAttached)
-                        }
-                        composable(AppDestination.Drivers.route) {
-                            DriverManagerScreen(
-                                state = driverState,
-                                onImport = { sha -> driverExpectedSha(sha); callbacks.onPickDriverZip() },
-                                onUse = drivers::activate,
-                                onDelete = drivers::delete,
-                                onRollback = drivers::rollback,
-                                onSysmemChange = drivers::setSysmemFallback,
-                                onMessageShown = drivers::consumeMessage,
-                            )
-                        }
-                        composable(AppDestination.Controller.route) {
-                            ControllerScreen(
-                                state = mapperState,
-                                onRemap = mapper::startListening,
-                                onCancel = mapper::cancelListening,
-                                onKeyCaptured = mapper::onKeyCaptured,
-                                onSwap = mapper::resolveConflictBySwapping,
-                                onResetButton = mapper::resetButton,
-                                onResetAll = mapper::resetAll,
-                                onDeadzones = mapper::setDeadzones,
-                                onPauseOnDisconnect = mapper::setPauseOnDisconnect,
-                            )
-                        }
-                        composable(AppDestination.Thermal.route) {
-                            PerformanceScreen(
-                                thermal = thermalState,
-                                hudEnabled = hudState.enabled,
-                                flexSplitEnabled = postureState.flexSplitEnabled,
-                                onThermalMode = thermal::setThermalMode,
-                                onDismissGuidance = thermal::dismissGuidance,
-                                onReenableGuidance = thermal::reenableGuidance,
-                                onHudChange = hud::setEnabled,
-                                onFlexSplitChange = posture::setFlexSplitEnabled,
-                                nativeRuntime = nativeState,
-                            )
-                        }
-                    }
+        val flex = postureState.layout as? GameLayout.FlexSplit
+        if (flex != null) {
+            FlexShell(flex, current, navigate, destinations)
+        } else {
+            Scaffold(bottomBar = { if (compact) ShellNavigationBar(current, navigate) }) { inner ->
+                Row(Modifier.fillMaxSize().padding(inner)) {
+                    if (!compact) ShellNavigationRail(current, navigate)
+                    Box(Modifier.weight(1f)) { destinations() }
                 }
             }
+        }
+    }
+}
+
+/**
+ * Flex (tabletop) shell: content above the hinge, the synthesised 32 dp safe band plus 8 dp clearance (an empty spacer,
+ * so nothing focusable or readable can be there), and the controls and navigation bar below it (FR-FOLD-5, HANDOFF
+ * answer 4). The column starts at window y = 0, so the planner's window pixels apply directly.
+ */
+@Composable
+private fun FlexShell(
+    flex: GameLayout.FlexSplit,
+    current: AppDestination,
+    navigate: (AppDestination) -> Unit,
+    destinations: @Composable () -> Unit,
+) {
+    val density = LocalDensity.current
+    val top = WindowInsets.systemBars.union(WindowInsets.displayCutout).only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+    Column(Modifier.fillMaxSize()) {
+        Box(Modifier.fillMaxWidth().height(with(density) { flex.game.heightPx.toDp() }).clipToBounds().windowInsetsPadding(top)) {
+            destinations()
+        }
+        Spacer(Modifier.fillMaxWidth().height(with(density) { (flex.controls.topPx - flex.game.bottomPx).toDp() }))
+        Column(Modifier.weight(1f).fillMaxWidth()) {
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                if (current == AppDestination.Play) FlexControlsPane()
+            }
+            ShellNavigationBar(current, navigate)
+        }
+    }
+}
+
+@Composable
+private fun ShellNavigationBar(current: AppDestination, navigate: (AppDestination) -> Unit) {
+    NavigationBar {
+        AppDestination.entries.forEach { d ->
+            NavigationBarItem(
+                selected = d == current,
+                onClick = { navigate(d) },
+                icon = { Icon(painterResource(d.iconRes), contentDescription = null) },
+                label = { Text(d.label) },
+                alwaysShowLabel = true,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ShellNavigationRail(current: AppDestination, navigate: (AppDestination) -> Unit) {
+    NavigationRail {
+        AppDestination.entries.forEach { d ->
+            NavigationRailItem(
+                selected = d == current,
+                onClick = { navigate(d) },
+                icon = { Icon(painterResource(d.iconRes), contentDescription = null) },
+                label = { Text(d.label) },
+                alwaysShowLabel = true,
+            )
         }
     }
 }

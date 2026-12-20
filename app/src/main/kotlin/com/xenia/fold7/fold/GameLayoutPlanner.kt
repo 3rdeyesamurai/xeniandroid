@@ -12,21 +12,51 @@ sealed interface GameLayout {
     /** Game takes the whole window (letterboxed by [ViewportFit]); HUD/controls overlay it. */
     data object FullScreen : GameLayout
 
-    /** Tabletop: game in the upper [game] band, on-screen controls and HUD in the lower [controls] band. */
+    /** Tabletop: game and HUD in the upper [game] band, controls in the lower [controls] band; the gap between is the safe band. */
     data class FlexSplit(val game: Band, val controls: Band) : GameLayout
+}
+
+/** Hinge-safety sizes in pixels for the current display density (design/HANDOFF answer 4). */
+data class HingeMetrics(val minBandPx: Int, val clearancePx: Int) {
+    companion object {
+        /** Samsung reports occlusion NONE with a zero-height bounds line, so a 32 dp band is synthesised around the fold. */
+        const val SAFE_BAND_DP = 32f
+        /** No control may sit closer than 8 dp to the safe band. */
+        const val CONTROL_CLEARANCE_DP = 8f
+
+        fun forDensity(density: Float) = HingeMetrics(
+            minBandPx = kotlin.math.round(SAFE_BAND_DP * density).toInt(),
+            clearancePx = kotlin.math.round(CONTROL_CLEARANCE_DP * density).toInt(),
+        )
+    }
 }
 
 object GameLayoutPlanner {
     /**
      * @param flexSplitEnabled user toggle (AC-FOLD-2.2); when off the game stays full-screen even half-opened.
-     * @param hinge folding feature in window pixels, used to split exactly at the fold line.
-     * @param windowHeightPx full window height; fallback split is the middle of the window.
+     * @param hinge folding feature in window pixels, used to centre the safe band on the fold line.
+     * @param windowHeightPx full window height; fallback fold centre is the middle of the window.
+     * @param metrics safe-band height and control clearance in pixels. The band is centred on the fold and is at least
+     *   [HingeMetrics.minBandPx] tall; a taller reported hinge wins. The game band ends where the safe band starts, the
+     *   controls band starts [HingeMetrics.clearancePx] below it, so nothing focusable can sit in or next to the fold.
      */
-    fun plan(posture: FoldPosture, flexSplitEnabled: Boolean, hinge: HingeSnapshot?, windowHeightPx: Int): GameLayout {
+    fun plan(
+        posture: FoldPosture,
+        flexSplitEnabled: Boolean,
+        hinge: HingeSnapshot?,
+        windowHeightPx: Int,
+        metrics: HingeMetrics,
+    ): GameLayout {
         if (posture != FoldPosture.HalfOpenedFlex || !flexSplitEnabled || windowHeightPx <= 0) return GameLayout.FullScreen
-        val splitTop = hinge?.bounds?.top?.coerceIn(0, windowHeightPx) ?: (windowHeightPx / 2)
-        val splitBottom = hinge?.bounds?.bottom?.coerceIn(splitTop, windowHeightPx) ?: splitTop
-        return GameLayout.FlexSplit(game = Band(0, splitTop), controls = Band(splitBottom, windowHeightPx))
+        val b = hinge?.bounds
+        val centre = if (b != null) (b.top + b.bottom) / 2 else windowHeightPx / 2
+        val half = maxOf(((b?.bottom ?: 0) - (b?.top ?: 0)) / 2, metrics.minBandPx / 2)
+        val bandTop = (centre - half).coerceIn(0, windowHeightPx)
+        val bandBottom = (centre + half).coerceIn(bandTop, windowHeightPx)
+        return GameLayout.FlexSplit(
+            game = Band(0, bandTop),
+            controls = Band((bandBottom + metrics.clearancePx).coerceAtMost(windowHeightPx), windowHeightPx),
+        )
     }
 }
 

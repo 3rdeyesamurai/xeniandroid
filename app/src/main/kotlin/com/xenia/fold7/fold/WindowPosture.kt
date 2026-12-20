@@ -6,6 +6,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.window.layout.FoldingFeature
 import androidx.window.layout.WindowInfoTracker
 import androidx.window.layout.WindowLayoutInfo
@@ -25,6 +26,7 @@ fun PostureEffect(activity: Activity, posture: PostureViewModel) {
         WindowInfoTracker.getOrCreate(activity).windowLayoutInfo(activity).collect { value = it }
     }
     val config = LocalConfiguration.current
+    val density = LocalDensity.current.density
     LaunchedEffect(layoutInfo, config) {
         val bounds = WindowMetricsCalculator.getOrCreate().computeCurrentWindowMetrics(activity).bounds
         val hinge = layoutInfo?.displayFeatures.orEmpty().filterIsInstance<FoldingFeature>().firstOrNull()?.toHingeSnapshot()
@@ -32,6 +34,7 @@ fun PostureEffect(activity: Activity, posture: PostureViewModel) {
             WindowSnapshot(config.screenWidthDp.toFloat(), config.screenHeightDp.toFloat(), hinge),
             widthPx = bounds.width(),
             heightPx = bounds.height(),
+            density = density,
         )
     }
 }
