@@ -1,0 +1,22 @@
+diff --git a/third_party/CMakeLists.txt b/third_party/CMakeLists.txt
+index f89229e..1fc5207 100644
+--- a/third_party/CMakeLists.txt
++++ b/third_party/CMakeLists.txt
+@@ -951,6 +951,8 @@ if(MSVC)
+   endforeach()
+ endif()
+ 
++endif() # NOT ANDROID (SDL3)
++
+ # ==============================================================================
+ # FFmpeg — upstream source lives in the FFmpeg submodule; xenia's static
+ # config.h / asm configuration overlay lives in ffmpeg-xenia alongside it.
+@@ -1276,8 +1278,6 @@ endif()
+ target_link_libraries(libswresample PRIVATE libavutil)
+ ffmpeg_common(libswresample)
+ 
+-endif() # NOT ANDROID (SDL3 + FFmpeg)
+-
+ # ==============================================================================
+ # wxWidgets
+ # ==============================================================================

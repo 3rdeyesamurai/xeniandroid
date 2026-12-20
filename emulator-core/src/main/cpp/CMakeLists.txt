@@ -34,7 +34,8 @@ target_include_directories(xenia_android_core PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
-# GATE-C6: Never link libvulkan.so; Vulkan is loaded exclusively via turnip_loader.
+# GATE-C6: libvulkan.so is never a DT_NEEDED entry; the runtime opens the Vulkan
+# loader with dlopen (turnip_loader).
 # GATE-C9: Audio uses NDK libaaudio.so exclusively (zero AudioTrack).
 target_link_libraries(xenia_android_core PRIVATE
   xenia_android_runtime
@@ -42,3 +43,13 @@ target_link_libraries(xenia_android_core PRIVATE
   android
   log
 )
+
+# Emulator host (ADR-0011): the patched Xenia core when XENIA_UPSTREAM_DIR is
+# set, otherwise a stub that reports XE_STATUS_CORE_NOT_LINKED.
+set(XENIA_UPSTREAM_DIR "" CACHE PATH "Patched xenia-edge source tree; empty builds without the Xenia core")
+set(XENIA_UPSTREAM_BUILD_DIR "" CACHE PATH "Build tree holding the upstream static libraries")
+if(XENIA_UPSTREAM_DIR)
+  include(cmake/xenia-upstream.cmake)
+else()
+  target_sources(xenia_android_core PRIVATE host/host_stub.cc)
+endif()

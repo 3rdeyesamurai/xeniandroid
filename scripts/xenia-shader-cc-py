@@ -50,18 +50,37 @@ def write_spirv_header(out_path: Path, ident: str, spv_bytes: bytes) -> None:
         lines.append(f"    {chunk}")
     lines.append("};")
     lines.append("")
-    out_path.write_text("\n".join(lines), encoding="utf-8")
+    # newline="\n": identical bytes on every host (reproducible builds).
+    out_path.write_text("\n".join(lines), encoding="utf-8", newline="\n")
+
+
+def ndk_glslc(ndk: str) -> str:
+    """Path of the NDK's bundled glslc for the build host."""
+    host = {"win32": "windows-x86_64", "darwin": "darwin-x86_64"}.get(sys.platform, "linux-x86_64")
+    exe = "glslc.exe" if sys.platform == "win32" else "glslc"
+    return str(Path(ndk) / "shader-tools" / host / exe)
+
+
+def split_depfile(content: str) -> "tuple[str, str] | None":
+    """Split a Make depfile into (target, rest-after-colon).
+
+    The separator is the first colon followed by whitespace or end of text, so
+    a Windows drive letter ("C:\\out.spv: C:\\in.slang") is not mistaken for it.
+    """
+    m = re.search(r":(?=\s|$)", content)
+    if m is None:
+        return None
+    return content[: m.start()], content[m.end() :]
 
 
 def retarget_depfile(dep_path: Path, target: Path) -> None:
     if not dep_path.exists():
         return
-    content = dep_path.read_text(encoding="utf-8", errors="replace")
-    idx = content.find(":")
-    if idx == -1:
+    parts = split_depfile(dep_path.read_text(encoding="utf-8", errors="replace"))
+    if parts is None:
         return
-    rest = content[idx + 1 :]
-    dep_path.write_text(f"{target}:{rest}", encoding="utf-8")
+    # Forward slashes keep the target readable by Ninja's depfile parser on Windows.
+    dep_path.write_text(f"{target.as_posix()}:{parts[1]}", encoding="utf-8", newline="\n")
 
 
 def main() -> int:
@@ -122,7 +141,10 @@ def main() -> int:
                 retarget_depfile(depfile, out_path)
         else:
             ndk = os.environ.get("ANDROID_NDK_ROOT", "")
-            glslc = str(Path(ndk) / "shader-tools/linux-x86_64/glslc")
+            if not ndk:
+                sys.stderr.write("ANDROID_NDK_ROOT is not set\n")
+                return 1
+            glslc = ndk_glslc(ndk)
             cmd = [
                 glslc,
                 f"-fshader-stage={glslc_stage}",
@@ -132,7 +154,7 @@ def main() -> int:
                 "-o", str(spv_path),
             ]
             if depfile is not None:
-                cmd += ["-MD", "-MT", str(out_path), "-MF", str(depfile)]
+                cmd += ["-MD", "-MT", out_path.as_posix(), "-MF", str(depfile)]
             cmd.append(str(in_path))
             r = subprocess.run(cmd)
             if r.returncode != 0:

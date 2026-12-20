@@ -9,6 +9,9 @@ extern "C" {
 
 // Unified panic-free status codes (docs/architecture/contracts/ffi/README.md).
 typedef enum XeStatus {
+  // Not an error: the title stopped but the process must restart before the
+  // next launch.
+  XE_STATUS_RESTART_REQUIRED = 1,
   XE_STATUS_OK = 0,
   XE_STATUS_INVALID_ARG = -1,
   XE_STATUS_NOT_INITIALIZED = -2,
@@ -27,6 +30,7 @@ typedef enum XeStatus {
   XE_STATUS_RING_EMPTY = -15,
   XE_STATUS_AUDIO_STREAM_DISCONNECTED = -16,
   XE_STATUS_UNSUPPORTED_PLATFORM_API = -17,
+  XE_STATUS_CORE_NOT_LINKED = -18,
   XE_STATUS_INTERNAL_ERROR = -99,
 } XeStatus;
 
@@ -138,6 +142,9 @@ int32_t xe_rt_shutdown(void);
 int32_t xe_rt_launch_title(const uint8_t* uri, size_t uri_len,
                            const uint8_t* override_toml, size_t override_len);
 int32_t xe_rt_stop_title(void);
+int32_t xe_rt_set_paused(uint8_t paused);
+// (linked ? 0x100 : 0) | XeHostState (xenia_host.h); never negative.
+int32_t xe_rt_core_status(void);
 int32_t xe_rt_update_surface(const XeSurfaceUpdate* update);
 int32_t xe_rt_set_thermal_mode(uint8_t enabled);
 int32_t xe_rt_export_diagnostic_zip(const uint8_t* path, size_t path_len);
@@ -206,6 +213,10 @@ int32_t xe_audio_mark_disconnected(void);
 int32_t xe_audio_mark_rebuilt(uint8_t is_exclusive, uint8_t is_low_latency);
 int32_t xe_audio_set_volume(float volume);
 int32_t xe_audio_get_stats(XeAudioStats* out_stats);
+// Monotonic frame counters since xe_audio_init: frames accepted by
+// xe_audio_submit_f32 and frames rendered to the output stream.
+int32_t xe_audio_get_position(uint64_t* out_submitted_frames,
+                              uint64_t* out_rendered_frames);
 int32_t xe_aaudio_start(uint32_t sample_rate_hz, uint32_t channels);
 int32_t xe_aaudio_stop(void);
 
@@ -216,6 +227,10 @@ int32_t xe_input_set_mapping(uint32_t player_idx, int32_t android_keycode,
                              uint32_t xinput_button_mask);
 int32_t xe_input_set_deadzone(uint32_t player_idx, float deadzone);
 int32_t xe_input_poll_state(uint32_t player_idx, XeGamepadState* out_state);
+// Marks a player slot connected or disconnected; disconnecting clears its
+// state. Bit i of the mask is set while player i is connected.
+int32_t xe_input_set_connected(uint32_t player_idx, uint8_t connected);
+uint32_t xe_input_connected_mask(void);
 
 int32_t xe_adpf_init(uint32_t target_fps, uint8_t thermal_mode_enabled);
 int32_t xe_adpf_set_thermal_mode(uint8_t enabled);
