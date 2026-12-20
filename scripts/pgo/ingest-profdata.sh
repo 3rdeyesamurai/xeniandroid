@@ -7,6 +7,12 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 PIPELINE_DIR="${REPO_ROOT}/tools/data-pipeline"
+XENIA_TOOLCHAINS="${XENIA_TOOLCHAINS:-/workspace/toolchains}"
+
+if [ -f "${XENIA_TOOLCHAINS}/env.sh" ]; then
+  # shellcheck disable=SC1091
+  . "${XENIA_TOOLCHAINS}/env.sh"
+fi
 
 if ! command -v uv >/dev/null 2>&1; then
   echo "error: 'uv' is required to run xenia-pgo (see tools/data-pipeline/pyproject.toml)" >&2

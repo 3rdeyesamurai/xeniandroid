@@ -6,6 +6,8 @@ import copy
 import json
 from pathlib import Path
 
+import pytest
+
 from xenia_data.telemetry.cli import main as telemetry_main
 from xenia_data.telemetry.validator import validate_telemetry_document, validate_telemetry_file
 
@@ -49,3 +51,22 @@ def test_semantic_summary_mismatch_caught() -> None:
 def test_cli_validate_command() -> None:
     rc = telemetry_main(["validate", str(SAMPLE_EXPORT)])
     assert rc == 0
+
+
+@pytest.mark.parametrize("bad_flags", [-1, 256, 999, "7", None])
+def test_schema_rejects_invalid_flags(bad_flags: object) -> None:
+    doc = json.loads(SAMPLE_EXPORT.read_text(encoding="utf-8"))
+    bad = copy.deepcopy(doc)
+    bad["records"][0]["flags"] = bad_flags
+    res = validate_telemetry_document(bad)
+    assert not res.valid
+    assert any("flags" in e for e in res.errors), res.errors
+
+
+def test_schema_rejects_missing_flags() -> None:
+    doc = json.loads(SAMPLE_EXPORT.read_text(encoding="utf-8"))
+    bad = copy.deepcopy(doc)
+    del bad["records"][0]["flags"]
+    res = validate_telemetry_document(bad)
+    assert not res.valid
+    assert any("flags" in e for e in res.errors), res.errors

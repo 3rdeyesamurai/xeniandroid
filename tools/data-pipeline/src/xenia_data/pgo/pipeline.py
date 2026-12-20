@@ -141,7 +141,9 @@ def _candidate_cpp_paths() -> list[tuple[Path, str]]:
                 )
             )
     # Known local box & standard Android SDK NDK r29 locations
+    xenia_tc = Path(os.environ.get("XENIA_TOOLCHAINS", "/workspace/toolchains"))
     known_ndk_roots = [
+        xenia_tc / "android-sdk/ndk/29.0.14206865",
         Path("/workspace/devops-scratch/xenia-fold7/ndk-r29/android-ndk-r29"),
         Path.home() / "Android/Sdk/ndk/29.0.14206865",
         Path("/opt/android-ndk-r29"),
@@ -168,9 +170,22 @@ def _candidate_rust_paths() -> list[tuple[Path, str]]:
             for match in sorted(sysroot.glob("lib/rustlib/*/bin/llvm-profdata")):
                 candidates.append((match, "rustc-sysroot"))
 
-    rustup_home = Path(os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup")))
-    for match in sorted(rustup_home.glob("toolchains/*/lib/rustlib/*/bin/llvm-profdata")):
-        candidates.append((match, "rustup-llvm-tools"))
+    xenia_tc = Path(os.environ.get("XENIA_TOOLCHAINS", "/workspace/toolchains"))
+    rustup_roots: list[tuple[Path, str]] = []
+    if "RUSTUP_HOME" in os.environ:
+        rustup_roots.append((Path(os.environ["RUSTUP_HOME"]), "env:RUSTUP_HOME"))
+    rustup_roots.append((xenia_tc / "rustup", f"toolchains:{xenia_tc}"))
+    rustup_roots.append((Path.home() / ".rustup", "rustup-home"))
+    seen: set[Path] = set()
+    for root, src in rustup_roots:
+        for pat in (
+            "toolchains/1.94.1-*/lib/rustlib/*/bin/llvm-profdata",
+            "toolchains/*/lib/rustlib/*/bin/llvm-profdata",
+        ):
+            for match in sorted(root.glob(pat)):
+                if match not in seen:
+                    seen.add(match)
+                    candidates.append((match, src))
     return candidates
 
 

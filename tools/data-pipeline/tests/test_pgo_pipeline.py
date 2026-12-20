@@ -21,8 +21,12 @@ from xenia_data.pgo.pipeline import (
 )
 
 LIVE_NDK_PROFDATA = Path(
-    "/workspace/devops-scratch/xenia-fold7/ndk-r29/android-ndk-r29/"
+    "/workspace/toolchains/android-sdk/ndk/29.0.14206865/"
     "toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-profdata"
+)
+LIVE_RUST_PROFDATA = Path(
+    "/workspace/toolchains/rustup/toolchains/1.94.1-x86_64-unknown-linux-gnu/"
+    "lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-profdata"
 )
 
 
@@ -249,3 +253,36 @@ def test_live_ndk_r29_llvm_profdata_merge_and_show(tmp_path: Path) -> None:
         Path(__file__).resolve().parents[3] / "scripts" / "pgo" / "ingest-profdata.sh",
         os.X_OK,
     )
+
+
+@pytest.mark.skipif(
+    not LIVE_RUST_PROFDATA.is_file(),
+    reason="Provisioned Rust 1.94.1 llvm-profdata not present",
+)
+def test_live_rust_1_94_1_llvm_profdata_merge_and_show(tmp_path: Path) -> None:
+    """Real end-to-end integration test against Rust 1.94.1 llvm-tools (LLVM 21.1.8)."""
+    detected = detect_llvm_profdata(PgoLanguage.RUST)
+    assert detected.llvm_version == "21.1.8"
+    assert detected.path.is_file()
+
+    in_dir = tmp_path / "rust_proftext"
+    in_dir.mkdir()
+    (in_dir / "rust_trace.proftext").write_text(
+        "# IR level Instrumentation Flag\n:ir\nxe_adpf_step\n# Func Hash:\n11223344\n"
+        "# Num Counters:\n1\n# Counter Values:\n3200\n",
+        encoding="utf-8",
+    )
+    out_prof = tmp_path / "merged_rust.profdata"
+    res = ingest_pgo_profiles(
+        language=PgoLanguage.RUST,
+        input_dir=in_dir,
+        output_path=out_prof,
+        expected_llvm_version="21.1.8",
+        allow_proftext=True,
+        expected_symbols=["xe_adpf_step"],
+    )
+    assert res.llvm_version == "21.1.8"
+    assert out_prof.is_file() and out_prof.stat().st_size > 0
+    assert res.summary is not None
+    assert res.summary["total_functions"] == 1
+    assert res.summary["max_function_count"] == 3200

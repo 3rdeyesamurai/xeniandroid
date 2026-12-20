@@ -322,7 +322,7 @@ class TelemetrySlot:
         return slot
 
     def to_schema_record(self) -> dict[str, Any]:
-        """Convert to a record dict matching telemetry_ring.schema.json (no extra keys)."""
+        """Convert to a record dict matching telemetry_ring.schema.json (including flags)."""
         return {
             "timestamp_ns": self.timestamp_ns,
             "frame_index": self.frame_index,
@@ -341,6 +341,7 @@ class TelemetrySlot:
             "io_read_stalls_delta": self.io_read_stalls_delta,
             "jit_cache_used_kib": self.jit_cache_used_kib,
             "pipeline_cache_hit_permille": self.pipeline_cache_hit_permille,
+            "flags": self.flags,
         }
 
 

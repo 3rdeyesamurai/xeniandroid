@@ -40,7 +40,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16384,
-      "pipeline_cache_hit_permille": 985
+      "pipeline_cache_hit_permille": 985,
+      "flags": 4
     },
     {
       "timestamp_ns": 1016517000,
@@ -59,7 +60,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16384,
-      "pipeline_cache_hit_permille": 986
+      "pipeline_cache_hit_permille": 986,
+      "flags": 4
     },
     {
       "timestamp_ns": 1033071000,
@@ -78,7 +80,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16384,
-      "pipeline_cache_hit_permille": 987
+      "pipeline_cache_hit_permille": 987,
+      "flags": 4
     },
     {
       "timestamp_ns": 1049662000,
@@ -97,7 +100,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16384,
-      "pipeline_cache_hit_permille": 988
+      "pipeline_cache_hit_permille": 988,
+      "flags": 4
     },
     {
       "timestamp_ns": 1066290000,
@@ -116,7 +120,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16384,
-      "pipeline_cache_hit_permille": 989
+      "pipeline_cache_hit_permille": 989,
+      "flags": 4
     },
     {
       "timestamp_ns": 1082955000,
@@ -135,7 +140,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16384,
-      "pipeline_cache_hit_permille": 990
+      "pipeline_cache_hit_permille": 990,
+      "flags": 4
     },
     {
       "timestamp_ns": 1099657000,
@@ -154,7 +160,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16384,
-      "pipeline_cache_hit_permille": 991
+      "pipeline_cache_hit_permille": 991,
+      "flags": 4
     },
     {
       "timestamp_ns": 1116396000,
@@ -173,7 +180,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16384,
-      "pipeline_cache_hit_permille": 992
+      "pipeline_cache_hit_permille": 992,
+      "flags": 4
     },
     {
       "timestamp_ns": 1133172000,
@@ -192,7 +200,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16384,
-      "pipeline_cache_hit_permille": 993
+      "pipeline_cache_hit_permille": 993,
+      "flags": 4
     },
     {
       "timestamp_ns": 1149985000,
@@ -211,7 +220,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16384,
-      "pipeline_cache_hit_permille": 994
+      "pipeline_cache_hit_permille": 994,
+      "flags": 4
     },
     {
       "timestamp_ns": 1166835000,
@@ -230,7 +240,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16384,
-      "pipeline_cache_hit_permille": 985
+      "pipeline_cache_hit_permille": 985,
+      "flags": 4
     },
     {
       "timestamp_ns": 1183722000,
@@ -249,7 +260,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16384,
-      "pipeline_cache_hit_permille": 986
+      "pipeline_cache_hit_permille": 986,
+      "flags": 4
     },
     {
       "timestamp_ns": 1200246000,
@@ -268,7 +280,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16384,
-      "pipeline_cache_hit_permille": 987
+      "pipeline_cache_hit_permille": 987,
+      "flags": 4
     },
     {
       "timestamp_ns": 1216807000,
@@ -287,7 +300,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16384,
-      "pipeline_cache_hit_permille": 988
+      "pipeline_cache_hit_permille": 988,
+      "flags": 4
     },
     {
       "timestamp_ns": 1233405000,
@@ -306,7 +320,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16384,
-      "pipeline_cache_hit_permille": 989
+      "pipeline_cache_hit_permille": 989,
+      "flags": 4
     },
     {
       "timestamp_ns": 1250040000,
@@ -325,7 +340,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16384,
-      "pipeline_cache_hit_permille": 990
+      "pipeline_cache_hit_permille": 990,
+      "flags": 4
     },
     {
       "timestamp_ns": 1266712000,
@@ -344,7 +360,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16384,
-      "pipeline_cache_hit_permille": 991
+      "pipeline_cache_hit_permille": 991,
+      "flags": 4
     },
     {
       "timestamp_ns": 1283421000,
@@ -363,7 +380,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16384,
-      "pipeline_cache_hit_permille": 992
+      "pipeline_cache_hit_permille": 992,
+      "flags": 4
     },
     {
       "timestamp_ns": 1300167000,
@@ -382,7 +400,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16384,
-      "pipeline_cache_hit_permille": 993
+      "pipeline_cache_hit_permille": 993,
+      "flags": 4
     },
     {
       "timestamp_ns": 1316950000,
@@ -401,7 +420,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16384,
-      "pipeline_cache_hit_permille": 994
+      "pipeline_cache_hit_permille": 994,
+      "flags": 4
     },
     {
       "timestamp_ns": 1333770000,
@@ -420,7 +440,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16448,
-      "pipeline_cache_hit_permille": 985
+      "pipeline_cache_hit_permille": 985,
+      "flags": 4
     },
     {
       "timestamp_ns": 1350627000,
@@ -439,7 +460,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16448,
-      "pipeline_cache_hit_permille": 986
+      "pipeline_cache_hit_permille": 986,
+      "flags": 4
     },
     {
       "timestamp_ns": 1367521000,
@@ -458,7 +480,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16448,
-      "pipeline_cache_hit_permille": 987
+      "pipeline_cache_hit_permille": 987,
+      "flags": 4
     },
     {
       "timestamp_ns": 1384052000,
@@ -477,7 +500,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16448,
-      "pipeline_cache_hit_permille": 988
+      "pipeline_cache_hit_permille": 988,
+      "flags": 4
     },
     {
       "timestamp_ns": 1400620000,
@@ -496,7 +520,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16448,
-      "pipeline_cache_hit_permille": 989
+      "pipeline_cache_hit_permille": 989,
+      "flags": 4
     },
     {
       "timestamp_ns": 1417225000,
@@ -515,7 +540,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16448,
-      "pipeline_cache_hit_permille": 990
+      "pipeline_cache_hit_permille": 990,
+      "flags": 4
     },
     {
       "timestamp_ns": 1433867000,
@@ -534,7 +560,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16448,
-      "pipeline_cache_hit_permille": 991
+      "pipeline_cache_hit_permille": 991,
+      "flags": 4
     },
     {
       "timestamp_ns": 1450546000,
@@ -553,7 +580,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16448,
-      "pipeline_cache_hit_permille": 992
+      "pipeline_cache_hit_permille": 992,
+      "flags": 4
     },
     {
       "timestamp_ns": 1467262000,
@@ -572,7 +600,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16448,
-      "pipeline_cache_hit_permille": 993
+      "pipeline_cache_hit_permille": 993,
+      "flags": 4
     },
     {
       "timestamp_ns": 1484015000,
@@ -591,7 +620,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16448,
-      "pipeline_cache_hit_permille": 994
+      "pipeline_cache_hit_permille": 994,
+      "flags": 4
     },
     {
       "timestamp_ns": 1500805000,
@@ -610,7 +640,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16448,
-      "pipeline_cache_hit_permille": 985
+      "pipeline_cache_hit_permille": 985,
+      "flags": 4
     },
     {
       "timestamp_ns": 1517632000,
@@ -629,7 +660,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16448,
-      "pipeline_cache_hit_permille": 986
+      "pipeline_cache_hit_permille": 986,
+      "flags": 4
     },
     {
       "timestamp_ns": 1534496000,
@@ -648,7 +680,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16448,
-      "pipeline_cache_hit_permille": 987
+      "pipeline_cache_hit_permille": 987,
+      "flags": 4
     },
     {
       "timestamp_ns": 1551397000,
@@ -667,7 +700,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16448,
-      "pipeline_cache_hit_permille": 988
+      "pipeline_cache_hit_permille": 988,
+      "flags": 4
     },
     {
       "timestamp_ns": 1567935000,
@@ -686,7 +720,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16448,
-      "pipeline_cache_hit_permille": 989
+      "pipeline_cache_hit_permille": 989,
+      "flags": 4
     },
     {
       "timestamp_ns": 1584510000,
@@ -705,7 +740,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16448,
-      "pipeline_cache_hit_permille": 990
+      "pipeline_cache_hit_permille": 990,
+      "flags": 4
     },
     {
       "timestamp_ns": 1601122000,
@@ -724,7 +760,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16448,
-      "pipeline_cache_hit_permille": 991
+      "pipeline_cache_hit_permille": 991,
+      "flags": 4
     },
     {
       "timestamp_ns": 1617771000,
@@ -743,7 +780,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16448,
-      "pipeline_cache_hit_permille": 992
+      "pipeline_cache_hit_permille": 992,
+      "flags": 4
     },
     {
       "timestamp_ns": 1634457000,
@@ -762,7 +800,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16448,
-      "pipeline_cache_hit_permille": 993
+      "pipeline_cache_hit_permille": 993,
+      "flags": 4
     },
     {
       "timestamp_ns": 1651180000,
@@ -781,7 +820,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16448,
-      "pipeline_cache_hit_permille": 994
+      "pipeline_cache_hit_permille": 994,
+      "flags": 4
     },
     {
       "timestamp_ns": 1667940000,
@@ -800,7 +840,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16512,
-      "pipeline_cache_hit_permille": 985
+      "pipeline_cache_hit_permille": 985,
+      "flags": 4
     },
     {
       "timestamp_ns": 1684737000,
@@ -819,7 +860,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16512,
-      "pipeline_cache_hit_permille": 986
+      "pipeline_cache_hit_permille": 986,
+      "flags": 4
     },
     {
       "timestamp_ns": 1701571000,
@@ -838,7 +880,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16512,
-      "pipeline_cache_hit_permille": 987
+      "pipeline_cache_hit_permille": 987,
+      "flags": 4
     },
     {
       "timestamp_ns": 1718442000,
@@ -857,7 +900,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16512,
-      "pipeline_cache_hit_permille": 988
+      "pipeline_cache_hit_permille": 988,
+      "flags": 4
     },
     {
       "timestamp_ns": 1735350000,
@@ -876,7 +920,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16512,
-      "pipeline_cache_hit_permille": 989
+      "pipeline_cache_hit_permille": 989,
+      "flags": 4
     },
     {
       "timestamp_ns": 1751895000,
@@ -895,7 +940,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16512,
-      "pipeline_cache_hit_permille": 990
+      "pipeline_cache_hit_permille": 990,
+      "flags": 4
     },
     {
       "timestamp_ns": 1768477000,
@@ -914,7 +960,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16512,
-      "pipeline_cache_hit_permille": 991
+      "pipeline_cache_hit_permille": 991,
+      "flags": 4
     },
     {
       "timestamp_ns": 1785096000,
@@ -933,7 +980,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16512,
-      "pipeline_cache_hit_permille": 992
+      "pipeline_cache_hit_permille": 992,
+      "flags": 4
     },
     {
       "timestamp_ns": 1801752000,
@@ -952,7 +1000,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16512,
-      "pipeline_cache_hit_permille": 993
+      "pipeline_cache_hit_permille": 993,
+      "flags": 4
     },
     {
       "timestamp_ns": 1818445000,
@@ -971,7 +1020,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16512,
-      "pipeline_cache_hit_permille": 994
+      "pipeline_cache_hit_permille": 994,
+      "flags": 4
     },
     {
       "timestamp_ns": 1835175000,
@@ -990,7 +1040,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16512,
-      "pipeline_cache_hit_permille": 985
+      "pipeline_cache_hit_permille": 985,
+      "flags": 4
     },
     {
       "timestamp_ns": 1851942000,
@@ -1009,7 +1060,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16512,
-      "pipeline_cache_hit_permille": 986
+      "pipeline_cache_hit_permille": 986,
+      "flags": 4
     },
     {
       "timestamp_ns": 1868746000,
@@ -1028,7 +1080,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16512,
-      "pipeline_cache_hit_permille": 987
+      "pipeline_cache_hit_permille": 987,
+      "flags": 4
     },
     {
       "timestamp_ns": 1885587000,
@@ -1047,7 +1100,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16512,
-      "pipeline_cache_hit_permille": 988
+      "pipeline_cache_hit_permille": 988,
+      "flags": 4
     },
     {
       "timestamp_ns": 1902465000,
@@ -1066,7 +1120,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16512,
-      "pipeline_cache_hit_permille": 989
+      "pipeline_cache_hit_permille": 989,
+      "flags": 4
     },
     {
       "timestamp_ns": 1919380000,
@@ -1085,7 +1140,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16512,
-      "pipeline_cache_hit_permille": 990
+      "pipeline_cache_hit_permille": 990,
+      "flags": 4
     },
     {
       "timestamp_ns": 1935932000,
@@ -1104,7 +1160,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16512,
-      "pipeline_cache_hit_permille": 991
+      "pipeline_cache_hit_permille": 991,
+      "flags": 4
     },
     {
       "timestamp_ns": 1952521000,
@@ -1123,7 +1180,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16512,
-      "pipeline_cache_hit_permille": 992
+      "pipeline_cache_hit_permille": 992,
+      "flags": 4
     },
     {
       "timestamp_ns": 1969147000,
@@ -1142,7 +1200,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16512,
-      "pipeline_cache_hit_permille": 993
+      "pipeline_cache_hit_permille": 993,
+      "flags": 4
     },
     {
       "timestamp_ns": 1985810000,
@@ -1161,7 +1220,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16512,
-      "pipeline_cache_hit_permille": 994
+      "pipeline_cache_hit_permille": 994,
+      "flags": 4
     },
     {
       "timestamp_ns": 2002510000,
@@ -1180,7 +1240,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16576,
-      "pipeline_cache_hit_permille": 985
+      "pipeline_cache_hit_permille": 985,
+      "flags": 4
     },
     {
       "timestamp_ns": 2019247000,
@@ -1199,7 +1260,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16576,
-      "pipeline_cache_hit_permille": 986
+      "pipeline_cache_hit_permille": 986,
+      "flags": 4
     },
     {
       "timestamp_ns": 2036021000,
@@ -1218,7 +1280,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16576,
-      "pipeline_cache_hit_permille": 987
+      "pipeline_cache_hit_permille": 987,
+      "flags": 4
     },
     {
       "timestamp_ns": 2052832000,
@@ -1237,7 +1300,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16576,
-      "pipeline_cache_hit_permille": 988
+      "pipeline_cache_hit_permille": 988,
+      "flags": 4
     },
     {
       "timestamp_ns": 2069680000,
@@ -1256,7 +1320,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16576,
-      "pipeline_cache_hit_permille": 989
+      "pipeline_cache_hit_permille": 989,
+      "flags": 4
     },
     {
       "timestamp_ns": 2086565000,
@@ -1275,7 +1340,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16576,
-      "pipeline_cache_hit_permille": 990
+      "pipeline_cache_hit_permille": 990,
+      "flags": 4
     },
     {
       "timestamp_ns": 2103087000,
@@ -1294,7 +1360,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16576,
-      "pipeline_cache_hit_permille": 991
+      "pipeline_cache_hit_permille": 991,
+      "flags": 4
     },
     {
       "timestamp_ns": 2119646000,
@@ -1313,7 +1380,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16576,
-      "pipeline_cache_hit_permille": 992
+      "pipeline_cache_hit_permille": 992,
+      "flags": 4
     },
     {
       "timestamp_ns": 2136242000,
@@ -1332,7 +1400,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16576,
-      "pipeline_cache_hit_permille": 993
+      "pipeline_cache_hit_permille": 993,
+      "flags": 4
     },
     {
       "timestamp_ns": 2152875000,
@@ -1351,7 +1420,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16576,
-      "pipeline_cache_hit_permille": 994
+      "pipeline_cache_hit_permille": 994,
+      "flags": 4
     },
     {
       "timestamp_ns": 2169545000,
@@ -1370,7 +1440,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16576,
-      "pipeline_cache_hit_permille": 985
+      "pipeline_cache_hit_permille": 985,
+      "flags": 4
     },
     {
       "timestamp_ns": 2186252000,
@@ -1389,7 +1460,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16576,
-      "pipeline_cache_hit_permille": 986
+      "pipeline_cache_hit_permille": 986,
+      "flags": 4
     },
     {
       "timestamp_ns": 2202996000,
@@ -1408,7 +1480,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16576,
-      "pipeline_cache_hit_permille": 987
+      "pipeline_cache_hit_permille": 987,
+      "flags": 4
     },
     {
       "timestamp_ns": 2219777000,
@@ -1427,7 +1500,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16576,
-      "pipeline_cache_hit_permille": 988
+      "pipeline_cache_hit_permille": 988,
+      "flags": 4
     },
     {
       "timestamp_ns": 2236595000,
@@ -1446,7 +1520,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16576,
-      "pipeline_cache_hit_permille": 989
+      "pipeline_cache_hit_permille": 989,
+      "flags": 4
     },
     {
       "timestamp_ns": 2253450000,
@@ -1465,7 +1540,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16576,
-      "pipeline_cache_hit_permille": 990
+      "pipeline_cache_hit_permille": 990,
+      "flags": 4
     },
     {
       "timestamp_ns": 2270342000,
@@ -1484,7 +1560,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16576,
-      "pipeline_cache_hit_permille": 991
+      "pipeline_cache_hit_permille": 991,
+      "flags": 4
     },
     {
       "timestamp_ns": 2286871000,
@@ -1503,7 +1580,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16576,
-      "pipeline_cache_hit_permille": 992
+      "pipeline_cache_hit_permille": 992,
+      "flags": 4
     },
     {
       "timestamp_ns": 2303437000,
@@ -1522,7 +1600,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16576,
-      "pipeline_cache_hit_permille": 993
+      "pipeline_cache_hit_permille": 993,
+      "flags": 4
     },
     {
       "timestamp_ns": 2320040000,
@@ -1541,7 +1620,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16576,
-      "pipeline_cache_hit_permille": 994
+      "pipeline_cache_hit_permille": 994,
+      "flags": 4
     },
     {
       "timestamp_ns": 2336680000,
@@ -1560,7 +1640,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16640,
-      "pipeline_cache_hit_permille": 985
+      "pipeline_cache_hit_permille": 985,
+      "flags": 4
     },
     {
       "timestamp_ns": 2353357000,
@@ -1579,7 +1660,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16640,
-      "pipeline_cache_hit_permille": 986
+      "pipeline_cache_hit_permille": 986,
+      "flags": 4
     },
     {
       "timestamp_ns": 2370071000,
@@ -1598,7 +1680,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16640,
-      "pipeline_cache_hit_permille": 987
+      "pipeline_cache_hit_permille": 987,
+      "flags": 4
     },
     {
       "timestamp_ns": 2386822000,
@@ -1617,7 +1700,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16640,
-      "pipeline_cache_hit_permille": 988
+      "pipeline_cache_hit_permille": 988,
+      "flags": 4
     },
     {
       "timestamp_ns": 2403610000,
@@ -1636,7 +1720,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16640,
-      "pipeline_cache_hit_permille": 989
+      "pipeline_cache_hit_permille": 989,
+      "flags": 4
     },
     {
       "timestamp_ns": 2420435000,
@@ -1655,7 +1740,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16640,
-      "pipeline_cache_hit_permille": 990
+      "pipeline_cache_hit_permille": 990,
+      "flags": 4
     },
     {
       "timestamp_ns": 2437297000,
@@ -1674,7 +1760,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16640,
-      "pipeline_cache_hit_permille": 991
+      "pipeline_cache_hit_permille": 991,
+      "flags": 4
     },
     {
       "timestamp_ns": 2454196000,
@@ -1693,7 +1780,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16640,
-      "pipeline_cache_hit_permille": 992
+      "pipeline_cache_hit_permille": 992,
+      "flags": 4
     },
     {
       "timestamp_ns": 2470732000,
@@ -1712,7 +1800,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16640,
-      "pipeline_cache_hit_permille": 993
+      "pipeline_cache_hit_permille": 993,
+      "flags": 4
     },
     {
       "timestamp_ns": 2487305000,
@@ -1731,7 +1820,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16640,
-      "pipeline_cache_hit_permille": 994
+      "pipeline_cache_hit_permille": 994,
+      "flags": 4
     },
     {
       "timestamp_ns": 2503915000,
@@ -1750,7 +1840,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16640,
-      "pipeline_cache_hit_permille": 985
+      "pipeline_cache_hit_permille": 985,
+      "flags": 4
     },
     {
       "timestamp_ns": 2520562000,
@@ -1769,7 +1860,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16640,
-      "pipeline_cache_hit_permille": 986
+      "pipeline_cache_hit_permille": 986,
+      "flags": 4
     },
     {
       "timestamp_ns": 2537246000,
@@ -1788,7 +1880,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16640,
-      "pipeline_cache_hit_permille": 987
+      "pipeline_cache_hit_permille": 987,
+      "flags": 4
     },
     {
       "timestamp_ns": 2553967000,
@@ -1807,7 +1900,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16640,
-      "pipeline_cache_hit_permille": 988
+      "pipeline_cache_hit_permille": 988,
+      "flags": 4
     },
     {
       "timestamp_ns": 2570725000,
@@ -1826,7 +1920,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16640,
-      "pipeline_cache_hit_permille": 989
+      "pipeline_cache_hit_permille": 989,
+      "flags": 4
     },
     {
       "timestamp_ns": 2587520000,
@@ -1845,7 +1940,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16640,
-      "pipeline_cache_hit_permille": 990
+      "pipeline_cache_hit_permille": 990,
+      "flags": 4
     },
     {
       "timestamp_ns": 2604352000,
@@ -1864,7 +1960,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16640,
-      "pipeline_cache_hit_permille": 991
+      "pipeline_cache_hit_permille": 991,
+      "flags": 4
     },
     {
       "timestamp_ns": 2621221000,
@@ -1883,7 +1980,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16640,
-      "pipeline_cache_hit_permille": 992
+      "pipeline_cache_hit_permille": 992,
+      "flags": 4
     },
     {
       "timestamp_ns": 2638127000,
@@ -1902,7 +2000,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16640,
-      "pipeline_cache_hit_permille": 993
+      "pipeline_cache_hit_permille": 993,
+      "flags": 4
     },
     {
       "timestamp_ns": 2654670000,
@@ -1921,7 +2020,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16640,
-      "pipeline_cache_hit_permille": 994
+      "pipeline_cache_hit_permille": 994,
+      "flags": 4
     },
     {
       "timestamp_ns": 2671250000,
@@ -1940,7 +2040,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16704,
-      "pipeline_cache_hit_permille": 985
+      "pipeline_cache_hit_permille": 985,
+      "flags": 4
     },
     {
       "timestamp_ns": 2687867000,
@@ -1959,7 +2060,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16704,
-      "pipeline_cache_hit_permille": 986
+      "pipeline_cache_hit_permille": 986,
+      "flags": 4
     },
     {
       "timestamp_ns": 2704521000,
@@ -1978,7 +2080,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16704,
-      "pipeline_cache_hit_permille": 987
+      "pipeline_cache_hit_permille": 987,
+      "flags": 4
     },
     {
       "timestamp_ns": 2721212000,
@@ -1997,7 +2100,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16704,
-      "pipeline_cache_hit_permille": 988
+      "pipeline_cache_hit_permille": 988,
+      "flags": 4
     },
     {
       "timestamp_ns": 2737940000,
@@ -2016,7 +2120,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16704,
-      "pipeline_cache_hit_permille": 989
+      "pipeline_cache_hit_permille": 989,
+      "flags": 4
     },
     {
       "timestamp_ns": 2754705000,
@@ -2035,7 +2140,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16704,
-      "pipeline_cache_hit_permille": 990
+      "pipeline_cache_hit_permille": 990,
+      "flags": 4
     },
     {
       "timestamp_ns": 2771507000,
@@ -2054,7 +2160,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16704,
-      "pipeline_cache_hit_permille": 991
+      "pipeline_cache_hit_permille": 991,
+      "flags": 4
     },
     {
       "timestamp_ns": 2788346000,
@@ -2073,7 +2180,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16704,
-      "pipeline_cache_hit_permille": 992
+      "pipeline_cache_hit_permille": 992,
+      "flags": 4
     },
     {
       "timestamp_ns": 2805222000,
@@ -2092,7 +2200,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16704,
-      "pipeline_cache_hit_permille": 993
+      "pipeline_cache_hit_permille": 993,
+      "flags": 4
     },
     {
       "timestamp_ns": 2822135000,
@@ -2111,7 +2220,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16704,
-      "pipeline_cache_hit_permille": 994
+      "pipeline_cache_hit_permille": 994,
+      "flags": 4
     },
     {
       "timestamp_ns": 2838685000,
@@ -2130,7 +2240,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16704,
-      "pipeline_cache_hit_permille": 985
+      "pipeline_cache_hit_permille": 985,
+      "flags": 4
     },
     {
       "timestamp_ns": 2855272000,
@@ -2149,7 +2260,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16704,
-      "pipeline_cache_hit_permille": 986
+      "pipeline_cache_hit_permille": 986,
+      "flags": 4
     },
     {
       "timestamp_ns": 2871896000,
@@ -2168,7 +2280,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16704,
-      "pipeline_cache_hit_permille": 987
+      "pipeline_cache_hit_permille": 987,
+      "flags": 4
     },
     {
       "timestamp_ns": 2888557000,
@@ -2187,7 +2300,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16704,
-      "pipeline_cache_hit_permille": 988
+      "pipeline_cache_hit_permille": 988,
+      "flags": 4
     },
     {
       "timestamp_ns": 2905255000,
@@ -2206,7 +2320,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16704,
-      "pipeline_cache_hit_permille": 989
+      "pipeline_cache_hit_permille": 989,
+      "flags": 4
     },
     {
       "timestamp_ns": 2921990000,
@@ -2225,7 +2340,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16704,
-      "pipeline_cache_hit_permille": 990
+      "pipeline_cache_hit_permille": 990,
+      "flags": 4
     },
     {
       "timestamp_ns": 2938762000,
@@ -2244,7 +2360,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16704,
-      "pipeline_cache_hit_permille": 991
+      "pipeline_cache_hit_permille": 991,
+      "flags": 4
     },
     {
       "timestamp_ns": 2955571000,
@@ -2263,7 +2380,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16704,
-      "pipeline_cache_hit_permille": 992
+      "pipeline_cache_hit_permille": 992,
+      "flags": 4
     },
     {
       "timestamp_ns": 2972417000,
@@ -2282,7 +2400,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16704,
-      "pipeline_cache_hit_permille": 993
+      "pipeline_cache_hit_permille": 993,
+      "flags": 4
     },
     {
       "timestamp_ns": 2989300000,
@@ -2301,7 +2420,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 16704,
-      "pipeline_cache_hit_permille": 994
+      "pipeline_cache_hit_permille": 994,
+      "flags": 4
     }
   ]
 }

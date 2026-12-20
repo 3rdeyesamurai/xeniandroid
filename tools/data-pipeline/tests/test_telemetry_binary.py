@@ -172,3 +172,35 @@ def test_json_jsonl_csv_exports_are_valid() -> None:
     csv_lines = csv_text.splitlines()
     assert csv_lines[0] == "# schema_version=1.0.0"
     assert len(csv_lines) == len(parsed.slots) + 2
+
+
+def test_flags_bitmask_round_trip_binary_to_json_and_validator() -> None:
+    expected_flags = FLAG_THERMAL_MODE | FLAG_SYSMEM_FALLBACK | FLAG_HUD_ON  # 0x07
+    slot = TelemetrySlot(
+        timestamp_ns=1_234_567_890,
+        frame_index=1,
+        frame_time_us=33333,
+        cpu_work_us=10000,
+        gpu_work_us=18000,
+        thermal_headroom_x1000=820,
+        thermal_tier=1,
+        record_kind=1,
+        gmem_loads=4,
+        gmem_stores=4,
+        fbo_switches=6,
+        shader_stalls=0,
+        audio_underruns_delta=0,
+        io_read_stalls_delta=0,
+        jit_cache_used_kib=20480,
+        pipeline_cache_hit_permille=950,
+        adpf_target_fps=30,
+        flags=expected_flags,
+    )
+    raw = encode_ring([slot], capacity_slots=16)
+    parsed = parse_ring_bytes(raw)
+    assert parsed.slots[0].flags == expected_flags
+
+    doc = export_json_document(parsed, session=SessionMetadata(title_id="544307D5"))
+    assert doc["records"][0]["flags"] == expected_flags
+    res = validate_telemetry_document(doc)
+    assert res.valid, res.errors
