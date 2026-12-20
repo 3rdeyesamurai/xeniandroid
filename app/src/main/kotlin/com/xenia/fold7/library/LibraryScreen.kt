@@ -31,6 +31,7 @@ fun LibraryScreen(
     onRemoveFolder: (String) -> Unit,
     onRescan: () -> Unit,
     onPrepare: (TitleEntry) -> Unit,
+    onLaunch: (TitleEntry) -> Unit,
     onMessageShown: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -64,7 +65,10 @@ fun LibraryScreen(
             items(state.titles, key = { it.documentUri }) { title ->
                 SectionCard(title.name) {
                     Text("${title.format.label} \u00b7 ${formatSize(title.sizeBytes)}", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Button(onClick = { onPrepare(title) }) { Text("Open file (no copy)") }
+                    Row(horizontalArrangement = Arrangement.spacedBy(t.spacing.sm.dp)) {
+                        Button(onClick = { onPrepare(title) }) { Text("Open file (no copy)") }
+                        OutlinedButton(onClick = { onLaunch(title) }) { Text("Launch") }
+                    }
                 }
             }
         }

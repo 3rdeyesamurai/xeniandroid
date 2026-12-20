@@ -16,6 +16,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import android.view.Surface
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import com.xenia.fold7.drivers.DriverBadgeKind
 import com.xenia.fold7.fold.ViewportFit
 import com.xenia.fold7.nativebridge.FoldPosture
@@ -35,6 +39,8 @@ fun EmulationScreen(
     onSurfaceAttached: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
     driverBadge: DriverBadgeKind? = null,
+    /** Receives the SurfaceView's `Surface` when it is created and null when it is destroyed (native releases the window). */
+    onSurface: (Surface?) -> Unit = {},
 ) {
     DisposableEffect(Unit) {
         onSurfaceAttached(true)
@@ -43,7 +49,7 @@ fun EmulationScreen(
     // Full screen: the game fills the window. Flex split: the shell hands this destination only the band above the hinge
     // (XeniaApp.FlexShell), so the game and HUD stay in the top viewport line of sight and the controls live below the band.
     Box(modifier.fillMaxSize().background(Color.Black)) {
-        GameViewport(Modifier.fillMaxSize())
+        GameViewport(Modifier.fillMaxSize(), onSurface)
         if (hudEnabled) HudOverlay(hud, Modifier.align(Alignment.TopStart).padding(LocalDesignTokens.current.spacing.sm.dp), driverBadge)
     }
 }
@@ -63,9 +69,9 @@ fun postureLabel(p: FoldPosture): String = when (p) {
     FoldPosture.HalfOpenedFlex -> "Half-opened (Flex)"
 }
 
-/** Letterboxed 16:9 placeholder where the Vulkan SurfaceView will sit. */
+/** Letterboxed 16:9 box holding the Vulkan `SurfaceView`; its `Surface` goes to native via [onSurface]. */
 @Composable
-private fun GameViewport(modifier: Modifier) {
+private fun GameViewport(modifier: Modifier, onSurface: (Surface?) -> Unit) {
     BoxWithConstraints(modifier, contentAlignment = Alignment.Center) {
         val density = LocalDensity.current
         val rect = ViewportFit.fit(
@@ -80,7 +86,22 @@ private fun GameViewport(modifier: Modifier) {
                 .background(Color(0xFF05070A)),
             contentAlignment = Alignment.Center,
         ) {
-            Text("Game surface placeholder (16:9)", color = Color(0xFFAAB5C3))
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { ctx ->
+                    SurfaceView(ctx).apply {
+                        holder.addCallback(
+                            object : SurfaceHolder.Callback {
+                                override fun surfaceCreated(h: SurfaceHolder) = onSurface(h.surface)
+
+                                override fun surfaceChanged(h: SurfaceHolder, format: Int, width: Int, height: Int) = onSurface(h.surface)
+
+                                override fun surfaceDestroyed(h: SurfaceHolder) = onSurface(null)
+                            },
+                        )
+                    }
+                },
+            )
         }
     }
 }

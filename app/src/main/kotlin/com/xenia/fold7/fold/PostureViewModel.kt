@@ -1,6 +1,7 @@
 package com.xenia.fold7.fold
 
 import androidx.lifecycle.ViewModel
+import android.view.Surface
 import com.xenia.fold7.core.KeyValueStore
 import com.xenia.fold7.nativebridge.FoldPosture
 import com.xenia.fold7.nativebridge.RuntimeBridge
@@ -30,6 +31,7 @@ class PostureViewModel(
     val state: StateFlow<PostureUiState> = _state.asStateFlow()
 
     private var surfaceAttached = false
+    private var surface: Surface? = null
     private var lastSent: SurfaceUpdate? = null
     private var lastHinge: HingeSnapshot? = null
     private var metrics = HingeMetrics.forDensity(1f)
@@ -64,7 +66,18 @@ class PostureViewModel(
     /** Called by the SurfaceView host when a game surface appears/disappears. */
     fun setSurfaceAttached(attached: Boolean) {
         surfaceAttached = attached
-        if (!attached) lastSent = null
+        if (!attached) {
+            // Native holds an ANativeWindow for the last non-null surface: release it before forgetting the update.
+            lastSent?.takeIf { it.surface != null }?.let { runtime.updateSurface(it.copy(surface = null)) }
+            surface = null
+            lastSent = null
+        }
+        pushSurfaceUpdate()
+    }
+
+    /** The SurfaceView's surface (null once destroyed). Sent with the next [SurfaceUpdate] while the game view is attached. */
+    fun setSurface(newSurface: Surface?) {
+        surface = newSurface
         pushSurfaceUpdate()
     }
 
@@ -72,7 +85,7 @@ class PostureViewModel(
         if (!surfaceAttached) return
         val s = _state.value
         if (s.windowWidthPx <= 0 || s.windowHeightPx <= 0) return
-        val update = SurfaceUpdate(s.windowWidthPx, s.windowHeightPx, s.posture, s.flexSplitEnabled)
+        val update = SurfaceUpdate(s.windowWidthPx, s.windowHeightPx, s.posture, s.flexSplitEnabled, surface)
         if (update == lastSent) return
         lastSent = update
         runtime.updateSurface(update)

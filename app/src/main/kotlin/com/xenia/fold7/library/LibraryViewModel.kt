@@ -2,6 +2,8 @@ package com.xenia.fold7.library
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.xenia.fold7.nativebridge.RuntimeBridge
+import com.xenia.fold7.nativebridge.XeStatus
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -25,6 +27,7 @@ class LibraryViewModel(
     private val lister: TreeLister,
     private val handoff: SafFdHandoff,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val runtime: RuntimeBridge? = null,
 ) : ViewModel() {
     private val _state = MutableStateFlow(LibraryUiState(folders = permissions.persistedTrees()))
     val state: StateFlow<LibraryUiState> = _state.asStateFlow()
@@ -66,6 +69,27 @@ class LibraryViewModel(
         viewModelScope.launch {
             val result = withContext(ioDispatcher) { handoff.handOff(title.documentUri) }
             _state.update { it.copy(lastHandoff = result, message = describe(title, result)) }
+        }
+    }
+
+    /** Hands the title to native (fd handoff), then starts it with `xe_rt_launch_title`. */
+    fun launchTitle(title: TitleEntry) {
+        val rt = runtime ?: return _state.update { it.copy(message = "Native runtime is not available in this build") }
+        viewModelScope.launch {
+            val (handed, status) = withContext(ioDispatcher) {
+                val h = handoff.handOff(title.documentUri)
+                h to if (h is HandoffResult.Registered) {
+                    try { rt.launchTitle(title.documentUri, "") } catch (e: LinkageError) { XeStatus.UNSUPPORTED_PLATFORM_API }
+                } else {
+                    null
+                }
+            }
+            val text = when {
+                handed !is HandoffResult.Registered -> describe(title, handed)
+                status == XeStatus.OK -> "Launched ${title.name}"
+                else -> "Could not launch ${title.name} (${status?.name})"
+            }
+            _state.update { it.copy(lastHandoff = handed, message = text) }
         }
     }
 

@@ -9,6 +9,10 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.Window
+import com.xenia.fold7.input.AxisReader
 import com.xenia.fold7.drivers.DriverManagerViewModel
 import com.xenia.fold7.fold.PostureEffect
 import com.xenia.fold7.fold.PostureViewModel
@@ -34,8 +38,39 @@ class MainActivity : ComponentActivity() {
         pendingExpectedSha = ""
     }
 
+    /**
+     * Gamepad capture without overriding Activity.dispatch* (androidx ComponentActivity marks those restricted): the window
+     * callback is wrapped so key and joystick events reach input_mapper first while a game surface is attached.
+     */
+    private fun installGamepadCapture() {
+        val original = window.callback
+        window.callback = object : Window.Callback by original {
+            override fun dispatchKeyEvent(event: KeyEvent): Boolean =
+                container.gamepadRouter.onKey(event.keyCode, event.action, event.source, event.repeatCount) ||
+                    original.dispatchKeyEvent(event)
+
+            override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+                val taken = container.gamepadRouter.onMotion(
+                    event.deviceId,
+                    event.source,
+                    event.actionMasked == MotionEvent.ACTION_MOVE,
+                    AxisReader { event.getAxisValue(it) },
+                )
+                return taken || original.dispatchGenericMotionEvent(event)
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        // Shut the runtime down only when the user is really leaving, not on rotation/fold recreation.
+        if (isFinishing) container.stopRuntimeAsync()
+        super.onDestroy()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        container.startRuntimeAsync()
+        installGamepadCapture()
         // Dark-only app: pin light system-bar icons regardless of the system theme (SystemBarStyle.auto would follow it).
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),

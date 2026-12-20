@@ -15,6 +15,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.xenia.fold7.nativebridge.NativeRuntimeDiagnostics
+import com.xenia.fold7.nativebridge.RuntimeLiveDiagnostics
 import com.xenia.fold7.ui.components.LabeledSwitch
 import com.xenia.fold7.ui.components.SectionCard
 import com.xenia.fold7.ui.theme.LocalDesignTokens
@@ -31,6 +32,8 @@ fun PerformanceScreen(
     onFlexSplitChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
     nativeRuntime: NativeRuntimeDiagnostics? = null,
+    nativeLive: RuntimeLiveDiagnostics = RuntimeLiveDiagnostics(),
+    onExportDiagnostics: () -> Unit = {},
 ) {
     val t = LocalDesignTokens.current
     Column(
@@ -78,13 +81,13 @@ fun PerformanceScreen(
                 onCheckedChange = onHudChange,
             )
         }
-        NativeRuntimeCard(nativeRuntime)
+        NativeRuntimeCard(nativeRuntime, nativeLive, onExportDiagnostics)
     }
 }
 
 /** Live Kotlin -> JNI -> Rust proof (M0). Every value is read from native code; nothing here is simulated. */
 @Composable
-private fun NativeRuntimeCard(diagnostics: NativeRuntimeDiagnostics?) {
+private fun NativeRuntimeCard(diagnostics: NativeRuntimeDiagnostics?, live: RuntimeLiveDiagnostics, onExport: () -> Unit) {
     val onSurface = MaterialTheme.colorScheme.onSurface
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     SectionCard("Native runtime") {
@@ -103,5 +106,10 @@ private fun NativeRuntimeCard(diagnostics: NativeRuntimeDiagnostics?) {
                 diagnostics.warnings.forEach { Text("Warning: $it", color = MaterialTheme.colorScheme.error) }
             }
         }
+        Text(live.runtimeState, color = onSurface)
+        Text(live.adpf, color = onSurface)
+        Text(live.audio, color = muted)
+        OutlinedButton(onClick = onExport) { Text("Export diagnostics ZIP") }
+        live.lastExport?.let { Text(it, color = muted) }
     }
 }

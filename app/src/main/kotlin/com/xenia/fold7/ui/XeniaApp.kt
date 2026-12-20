@@ -81,6 +81,7 @@ fun XeniaApp(container: AppContainer, callbacks: ShellCallbacks, driverExpectedS
     val mapperState by mapper.state.collectAsStateWithLifecycle()
     val hudState by hud.state.collectAsStateWithLifecycle()
     val nativeState by nativeDiagnostics.state.collectAsStateWithLifecycle()
+    val nativeLive by nativeDiagnostics.live.collectAsStateWithLifecycle()
 
     LaunchedEffect(Unit) { container.gamepads.gamepads().collect { mapper.onGamepadsChanged(it) } }
 
@@ -101,10 +102,18 @@ fun XeniaApp(container: AppContainer, callbacks: ShellCallbacks, driverExpectedS
     val destinations: @Composable () -> Unit = {
         NavHost(nav, startDestination = AppDestination.Library.route) {
             composable(AppDestination.Library.route) {
-                LibraryScreen(libraryState, callbacks.onPickGameFolder, library::removeFolder, library::rescan, library::prepareTitle, library::consumeMessage)
+                LibraryScreen(libraryState, callbacks.onPickGameFolder, library::removeFolder, library::rescan, library::prepareTitle, library::launchTitle, library::consumeMessage)
             }
             composable(AppDestination.Play.route) {
-                EmulationScreen(hudState, hudState.enabled, posture::setSurfaceAttached, driverBadge = driverState.registry.active?.let(DriverBadgeKind::of))
+                EmulationScreen(
+                    hudState,
+                    hudState.enabled,
+                    onSurfaceAttached = { attached ->
+                        posture.setSurfaceAttached(attached)
+                        container.gamepadRouter.enabled = attached
+                    },
+                    onSurface = posture::setSurface,
+                    driverBadge = driverState.registry.active?.let(DriverBadgeKind::of))
             }
             composable(AppDestination.Drivers.route) {
                 DriverManagerScreen(
@@ -143,6 +152,8 @@ fun XeniaApp(container: AppContainer, callbacks: ShellCallbacks, driverExpectedS
                     onHudChange = hud::setEnabled,
                     onFlexSplitChange = posture::setFlexSplitEnabled,
                     nativeRuntime = nativeState,
+                    nativeLive = nativeLive,
+                    onExportDiagnostics = nativeDiagnostics::exportDiagnostics,
                 )
             }
         }

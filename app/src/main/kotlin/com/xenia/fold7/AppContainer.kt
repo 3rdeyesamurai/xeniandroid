@@ -20,34 +20,83 @@ import com.xenia.fold7.library.ContentResolverTreeGateway
 import com.xenia.fold7.library.DocumentsContractLister
 import com.xenia.fold7.library.LibraryViewModel
 import com.xenia.fold7.library.SafFdHandoff
+import com.xenia.fold7.drivers.AssetBundledDriverAssets
+import com.xenia.fold7.input.GamepadEventRouter
 import com.xenia.fold7.nativebridge.NativeBridges
+import com.xenia.fold7.nativebridge.NativeBridgesFactory
 import com.xenia.fold7.nativebridge.NativeDiagnosticsViewModel
+import com.xenia.fold7.nativebridge.NativeRuntimeApi
+import com.xenia.fold7.nativebridge.NativeRuntimeLoader
 import com.xenia.fold7.nativebridge.NativeRuntimeProbe
+import com.xenia.fold7.nativebridge.RuntimeLifecycle
 import com.xenia.fold7.nativebridge.fake.FakeNativeBridges
+import com.xenia.fold7.telemetry.DeviceKind
 import com.xenia.fold7.telemetry.HudViewModel
 import com.xenia.fold7.telemetry.MockTelemetrySource
+import com.xenia.fold7.telemetry.NativeSessionInfo
+import com.xenia.fold7.telemetry.NativeTelemetrySource
 import com.xenia.fold7.telemetry.TelemetrySource
+import java.io.File
 import com.xenia.fold7.thermal.BatteryPowerStateSource
 import com.xenia.fold7.thermal.ThermalViewModel
 import java.io.InputStream
 
 /**
- * Manual dependency wiring. [bridges] stays on in-memory fakes until Backend's M1/M2 JNI endpoints (saf_vfs, turnip_loader,
- * input_mapper, telemetry_ring stream) exist; only the line that builds it changes then, plus [telemetrySource] switching to
- * `NativeTelemetrySource(bridges.telemetry)`.
- *
- * The one real native link today is :emulator-core's `NativeRuntime` (M0 hello/page-size/telemetry-layout calls). It is probed
- * through [nativeProbe], which degrades to "unavailable" where the `.so` cannot load (JVM unit tests), and is shown on the
- * Performance screen so the Kotlin -> JNI -> Rust link is visible on device.
+ * Manual dependency wiring. When `libxenia_android_core.so` loads, every bridge is backed by Backend's real M1-M4 JNI facade
+ * ([NativeBridgesFactory.real]) and the HUD reads the native telemetry ring; when it cannot load (JVM, wrong ABI) the whole
+ * set falls back to the in-memory fakes and the HUD to the labelled simulated stream, so the shell never crashes on a
+ * missing library. [nativeApi] is injectable for tests.
  */
 class AppContainer(
     private val context: Context,
-    val bridges: NativeBridges = FakeNativeBridges.create(),
-    val nativeProbe: NativeRuntimeProbe = NativeRuntimeProbe(),
+    private val nativeApi: NativeRuntimeApi? = NativeRuntimeLoader.load(),
 ) {
+    /** True when the real native library is in use (bridges, telemetry source and diagnostics are all real). */
+    val usesRealNative: Boolean = nativeApi != null
+
     val store: KeyValueStore = SharedPreferencesKeyValueStore(context)
+    val bridges: NativeBridges = nativeApi
+        ?.let { NativeBridgesFactory.real(it, File(context.filesDir, "drivers").absolutePath) }
+        ?: FakeNativeBridges.create()
+    val nativeProbe: NativeRuntimeProbe = NativeRuntimeProbe { nativeApi ?: throw UnsatisfiedLinkError("libxenia_android_core.so did not load") }
+    val runtimeLifecycle = RuntimeLifecycle(bridges.runtime, context.filesDir.absolutePath, context.cacheDir.absolutePath, store)
+    val gamepadRouter = GamepadEventRouter(bridges.inputEvents)
     val gamepads: GamepadSource = InputManagerGamepadSource(context)
-    val telemetrySource: TelemetrySource = MockTelemetrySource()
+
+    /** Native ring when linked (badge ON-DEVICE only for real frames on a physical device); otherwise the SIMULATED stream. */
+    val telemetrySource: TelemetrySource = if (nativeApi != null) {
+        NativeTelemetrySource(
+            bridges.telemetry,
+            sessionInfo = {
+                NativeSessionInfo(
+                    driverName = store.getString(DriverManagerViewModel.KEY_ACTIVE) ?: "none",
+                    driverStatus = "Unverified", // the HUD shows the driver registry's badge, which is authoritative
+                    hostPageSizeBytes = nativeApi.hostPageSizeBytes().toInt(),
+                    tuDebugSysmem = store.getBoolean(DriverManagerViewModel.KEY_SYSMEM, false),
+                )
+            },
+            physicalDevice = DeviceKind.isPhysicalDevice(Build.FINGERPRINT, Build.HARDWARE, Build.PRODUCT),
+        )
+    } else {
+        MockTelemetrySource()
+    }
+
+    private val lifecycleExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "xenia-runtime-lifecycle").apply { isDaemon = true } }
+
+    /** `xe_rt_init` off the main thread (idempotent). Ordered with [stopRuntimeAsync] on a single thread. */
+    fun startRuntimeAsync() {
+        lifecycleExecutor.execute { runtimeLifecycle.start() }
+    }
+
+    fun stopRuntimeAsync() {
+        lifecycleExecutor.execute { runtimeLifecycle.stop() }
+    }
+
+    private fun diagnosticZipPath(): String {
+        val dir = context.getExternalFilesDir("diagnostics") ?: File(context.filesDir, "diagnostics")
+        if (!dir.isDirectory && !dir.mkdirs()) return ""
+        return File(dir, "xenia-diagnostics-${System.currentTimeMillis()}.zip").absolutePath
+    }
 
     private val treeGateway = ContentResolverTreeGateway(context)
     private val handoff = SafFdHandoff(ContentResolverFdSource(context), bridges.saf)
@@ -56,19 +105,34 @@ class AppContainer(
     }
 
     val viewModelFactory: ViewModelProvider.Factory = viewModelFactory {
-        initializer { LibraryViewModel(treeGateway, DocumentsContractLister(context), handoff) }
-        initializer { DriverManagerViewModel(bridges.drivers, manifest, store, context.applicationInfo.nativeLibraryDir) }
+        initializer { LibraryViewModel(treeGateway, DocumentsContractLister(context), handoff, runtime = bridges.runtime) }
+        initializer {
+            DriverManagerViewModel(
+                bridges.drivers,
+                manifest,
+                store,
+                context.applicationInfo.nativeLibraryDir,
+                bundledAssets = AssetBundledDriverAssets(context),
+            )
+        }
         initializer { PostureViewModel(bridges.runtime, store) }
         initializer { ThermalViewModel(bridges.runtime, store, BatteryPowerStateSource(context), Build.MANUFACTURER) }
         initializer { ControllerMapperViewModel(store, bridges.input) }
         initializer { HudViewModel(telemetrySource, store) }
-        initializer { NativeDiagnosticsViewModel(nativeProbe) }
+        initializer {
+            NativeDiagnosticsViewModel(
+                nativeProbe,
+                lifecycle = runtimeLifecycle,
+                bridges = if (usesRealNative) bridges else null,
+                diagnosticZipPath = ::diagnosticZipPath,
+            )
+        }
     }
 
     fun driverZipSource(uri: Uri): DriverZipSource = UriDriverZipSource(context, uri)
 
     companion object {
-        const val DRIVER_MANIFEST_ASSET = "drivers/bundled-turnip-a8xx.manifest.json"
+        const val DRIVER_MANIFEST_ASSET = "drivers/driver-manifest.json"
     }
 }
 
