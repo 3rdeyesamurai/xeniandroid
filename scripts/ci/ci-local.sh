@@ -120,7 +120,7 @@ gate_clippy() { rust_ws; cargo clippy --manifest-path "$RUST_WS/Cargo.toml" --wo
 gate_test()   { rust_ws; cargo test --manifest-path "$RUST_WS/Cargo.toml" --workspace --locked; }
 gate_miri() {
   rust_ws; local n=0 c
-  for c in audio_pipeline telemetry_ring writewatch_tracker pipeline_cache_store; do
+  for c in audio_pipeline telemetry_ring writewatch_tracker pipeline_cache_store input_mapper exception_bridge; do
     [ -d "$RUST_WS/crates/$c" ] || { echo "(crate $c not present yet)"; continue; }
     n=$((n+1)); echo "--- miri: $c"
     cargo +"$XENIA_MIRI_TOOLCHAIN" miri test --manifest-path "$RUST_WS/Cargo.toml" -p "$c" || return 1
@@ -162,7 +162,7 @@ case "$MODE" in
 TOOL    toolchain pins (this script --check-toolchain)
 C1      ./gradlew clean assembleDebug
 C2      cargo fmt --check ; cargo clippy --workspace --all-targets -D warnings
-C3      cargo +$XENIA_MIRI_TOOLCHAIN miri test (audio_pipeline telemetry_ring writewatch_tracker pipeline_cache_store)
+C3      cargo +$XENIA_MIRI_TOOLCHAIN miri test (audio_pipeline telemetry_ring writewatch_tracker pipeline_cache_store input_mapper exception_bridge)
 C4/C5/C6 apk_audit.py on the debug APK (16 KiB ELF, zero SVE/SVE2/SME, zero libvulkan DT_NEEDED) + wrappers check-*.sh
 C7      check-bridge-loc.sh      C8 check-unsafe-safety.sh      EC-2 check-no-4kb-hardcode.sh
 C9      check-no-audiotrack.sh   NFR-14 check-no-internet-perm.sh

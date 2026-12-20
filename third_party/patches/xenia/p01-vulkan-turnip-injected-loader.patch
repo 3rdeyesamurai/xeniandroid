@@ -2,12 +2,14 @@ From: Xenia Fold 7 Backend <backend@xenia-fold7.local>
 Subject: [PATCH P1] Use host-injected Turnip loader handle on Android (zero libvulkan.so dlopen)
 
 Injects the Turnip Vulkan ICD handle opened via turnip_loader (RTLD_LOCAL)
-from xe_vulkan_get_injected_handle() instead of calling dlopen("libvulkan.so").
+from xe_vulkan_get_injected_handle() instead of calling dlopen("libvulkan.so"),
+and skips dlclose(loader_) in ~VulkanInstance() on Android because the handle
+is owned by vulkan_loader_bridge.cpp (CR-m2).
 Enforces GATE-C6 and NG-5 (never silently fall back to system libvulkan.so).
 ---
 
 diff --git a/src/xenia/ui/vulkan/vulkan_instance.cc b/src/xenia/ui/vulkan/vulkan_instance.cc
-index f62272e..b31561d 100644
+index f62272e..c48a10f 100644
 --- a/src/xenia/ui/vulkan/vulkan_instance.cc
 +++ b/src/xenia/ui/vulkan/vulkan_instance.cc
 @@ -45,6 +45,10 @@ DEFINE_bool(
@@ -45,3 +47,13 @@ index f62272e..b31561d 100644
  #define XE_VULKAN_LOAD_LOADER_FUNCTION(name)                             \
    functions_loaded &=                                                    \
        (ifn.name = PFN_##name(dlsym(vulkan_instance->loader_, #name))) != \
+@@ -632,7 +641,8 @@ VulkanInstance::~VulkanInstance() {
+     functions_.vkDestroyInstance(instance_, nullptr);
+   }
+ 
+-#if XE_PLATFORM_LINUX
++#if XE_PLATFORM_LINUX && !XE_PLATFORM_ANDROID
++  // On Android, loader_ is owned by vulkan_loader_bridge (xe_vulkan_open_turnip_driver).
+   if (loader_) {
+     dlclose(loader_);
+   }
