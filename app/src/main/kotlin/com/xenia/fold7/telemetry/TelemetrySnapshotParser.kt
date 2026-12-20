@@ -39,6 +39,9 @@ object TelemetrySnapshotParser {
             ?: return TelemetryParseResult.Failure("no frame record in snapshot")
         val tier = ThermalTier.fromCode(record.thermalTier)
             ?: return TelemetryParseResult.Failure("invalid thermal_tier ${record.thermalTier}")
+        if (record.flags !in 0..TelemetryFlags.MAX) {
+            return TelemetryParseResult.Failure("invalid flags ${record.flags}")
+        }
         val s = doc.session
         val frameMs = record.frameTimeUs / 1000f
         return TelemetryParseResult.Success(
@@ -62,6 +65,7 @@ object TelemetrySnapshotParser {
                 tuDebugSysmem = s.tuDebugSysmem,
                 verificationStatus = s.verificationStatus,
                 frameIndex = record.frameIndex,
+                flags = record.flags,
             ),
         )
     }
@@ -102,5 +106,7 @@ object TelemetrySnapshotParser {
         @SerialName("thermal_headroom") val thermalHeadroom: Float,
         @SerialName("thermal_tier") val thermalTier: Int,
         @SerialName("adpf_target_fps") val adpfTargetFps: Int,
+        /** u8 at TelemetrySlot offset 51. Optional on the wire for pre-flags emitters; absent means 0. */
+        val flags: Int = 0,
     )
 }

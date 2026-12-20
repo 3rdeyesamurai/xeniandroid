@@ -86,6 +86,45 @@ class TelemetrySnapshotParserTest {
     }
 
     @Test
+    fun flagsAreParsedFromTheSlotBitmaskAtOffset51() {
+        val s = ok(MockTelemetryJson.at(0).replace("\"flags\":0", "\"flags\":7"))
+        assertEquals(7, s.flags)
+        assertTrue(s.thermalModeFlag)
+        assertTrue(s.sysmemFallbackFlag)
+        assertTrue(s.hudOnFlag)
+        val one = ok(MockTelemetryJson.at(0).replace("\"flags\":0", "\"flags\":2"))
+        assertFalse(one.thermalModeFlag)
+        assertTrue(one.sysmemFallbackFlag)
+        assertFalse(one.hudOnFlag)
+    }
+
+    @Test
+    fun reservedFlagBitsArePreservedAndMaxValueIsAccepted() {
+        val s = ok(MockTelemetryJson.at(0).replace("\"flags\":0", "\"flags\":255"))
+        assertEquals(255, s.flags)
+        assertEquals(0xF8, s.flags and 0xF8)
+    }
+
+    @Test
+    fun missingFlagsDefaultToZeroForPreFlagsEmitters() {
+        val s = ok(MockTelemetryJson.at(0).replace(",\"flags\":0", ""))
+        assertEquals(0, s.flags)
+        assertFalse(s.thermalModeFlag)
+    }
+
+    @Test
+    fun contractSampleCarriesFlagsAndParsesThem() {
+        assertTrue(sample.contains("\"flags\""))
+        assertEquals(0, ok(sample).flags)
+    }
+
+    @Test
+    fun rejectsOutOfRangeFlags() {
+        assertTrue(failure(MockTelemetryJson.at(0).replace("\"flags\":0", "\"flags\":256")).contains("flags"))
+        assertTrue(failure(MockTelemetryJson.at(0).replace("\"flags\":0", "\"flags\":-1")).contains("flags"))
+    }
+
+    @Test
     fun nativeSourceReportsBridgeFailuresAndParsesGoodJson() = runBlocking {
         var n = 0
         val bridge = object : TelemetryBridge {

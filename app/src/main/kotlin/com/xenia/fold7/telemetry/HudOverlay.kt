@@ -42,5 +42,13 @@ fun HudOverlay(state: HudUiState, modifier: Modifier = Modifier) {
         Text("Audio underruns ${s.audioUnderrunsTotal}  ${s.audioMode}", style = line, color = onSurface)
         Text("Driver ${s.driverName} [${s.driverStatus}]${if (s.tuDebugSysmem) " sysmem" else ""}", style = line, color = onSurface)
         Text("Page size ${s.hostPageSizeBytes} B", style = line, color = onSurface)
+        if (s.flags != 0) {
+            val active = buildList {
+                if (s.thermalModeFlag) add("thermal mode")
+                if (s.sysmemFallbackFlag) add("sysmem")
+                if (s.hudOnFlag) add("HUD")
+            }
+            Text("Flags 0x%02X %s".format(java.util.Locale.ROOT, s.flags, active.joinToString(", ")).trim(), style = line, color = onSurface)
+        }
     }
 }

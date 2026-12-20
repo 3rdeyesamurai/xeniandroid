@@ -73,7 +73,7 @@ object MockTelemetryJson {
                "peak_thermal_tier":$tier},
              "latest":{"timestamp_ns":${tick * 250_000_000},"frame_index":$tick,"record_kind":"frame",
                "frame_time_us":$frameUs,"thermal_headroom":${"%.3f".format(java.util.Locale.ROOT, headroom)},"thermal_tier":$tier,
-               "adpf_target_fps":$target}}
+               "adpf_target_fps":$target,"flags":0}}
         """.trimIndent()
     }
 }
