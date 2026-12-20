@@ -13,7 +13,7 @@
       "display_name": "Mesa Turnip A8xx (v26.0.0-rc08, Vulkan 1.4.335, Adreno 830)",
       "abi": "arm64-v8a",
       "bundled_asset_path": "drivers/turnip-a8xx-pinned.zip",
-      "entry_library": "libvulkan_freedreno.so",
+      "entry_library": "vulkan.ad08xx.so",
       "mesa_min_commit": "901c006e67bd5e467071c3643a95a618215b1020",
       "mesa_merge_requests": [
         39874,
@@ -23,7 +23,14 @@
       "zip_sha256": "27e400a39cae06ac22695d74b837449868f712c679662c5793776bd575eca3bd",
       "sha256_status": "pinned",
       "license": "MIT (Mesa 3D Graphics Library)",
-      "default_tu_debug_sysmem": false
+      "default_tu_debug_sysmem": false,
+      "upstream_provenance": {
+        "repository": "K11MCH1/AdrenoToolsDrivers",
+        "release_tag": "v26.0.0-rc08",
+        "asset_name": "turnip_a8xx.zip",
+        "release_url": "https://github.com/K11MCH1/AdrenoToolsDrivers/releases/tag/v26.0.0-rc08",
+        "author": "KIMCHI"
+      }
     }
   ]
 }

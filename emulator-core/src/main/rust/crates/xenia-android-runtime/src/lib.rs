@@ -478,16 +478,22 @@ pub extern "C" fn xe_driver_list(
     };
     let json = guard.list_to_json();
     let bytes = json.as_bytes();
-    let copy_len = usize::min(bytes.len(), buf_cap);
-    if copy_len > 0 {
-        // SAFETY: out_json_buf is non-null and caller guarantees buf_cap writable bytes.
+    if bytes.len() > buf_cap {
+        // SAFETY: out_len was checked non-null; report required buffer size to caller (CR-m4).
         unsafe {
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), out_json_buf, copy_len);
+            *out_len = bytes.len();
+        }
+        return XeStatus::OutOfMemory as i32;
+    }
+    if !bytes.is_empty() {
+        // SAFETY: out_json_buf is non-null and caller guarantees buf_cap >= bytes.len() writable bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), out_json_buf, bytes.len());
         }
     }
     // SAFETY: out_len was checked non-null.
     unsafe {
-        *out_len = copy_len;
+        *out_len = bytes.len();
     }
     XeStatus::Ok as i32
 }
@@ -506,7 +512,16 @@ pub extern "C" fn xe_driver_import_zip_fd(
 ) -> i32 {
     use std::io::Read as _;
     #[cfg(unix)]
-    use std::os::fd::FromRawFd as _;
+    use std::os::fd::{FromRawFd as _, OwnedFd};
+
+    // Take ownership of zip_fd immediately on entry so NO early error path can leak the FD (CR-M4).
+    #[cfg(unix)]
+    let owned_fd: Option<OwnedFd> = if zip_fd >= 0 {
+        // SAFETY: zip_fd is a non-negative detached POSIX fd transferred to this FFI call.
+        Some(unsafe { OwnedFd::from_raw_fd(zip_fd) })
+    } else {
+        None
+    };
 
     if zip_fd < 0 || out_len.is_null() || (buf_cap > 0 && out_json_buf.is_null()) {
         return XeStatus::InvalidArg as i32;
@@ -523,11 +538,18 @@ pub extern "C" fn xe_driver_import_zip_fd(
 
     #[cfg(unix)]
     let zip_bytes = {
-        // SAFETY: zip_fd is a valid non-negative detached POSIX fd owned by this call.
-        let mut file = unsafe { File::from_raw_fd(zip_fd) };
+        let Some(fd) = owned_fd else {
+            return XeStatus::InvalidArg as i32;
+        };
+        let file = File::from(fd);
+        let max_bytes = turnip_loader::MAX_UNCOMPRESSED_BYTES;
         let mut buf = Vec::new();
-        if file.read_to_end(&mut buf).is_err() {
+        // Bound read to MAX_UNCOMPRESSED_BYTES + 1 to prevent OOM DoS before ZIP parsing (CR-M4).
+        if file.take(max_bytes + 1).read_to_end(&mut buf).is_err() {
             return XeStatus::IoError as i32;
+        }
+        if (buf.len() as u64) > max_bytes {
+            return turnip_loader::DriverError::ZipUnsafe.to_status_code();
         }
         buf
     };
@@ -555,26 +577,30 @@ pub extern "C" fn xe_driver_import_zip_fd(
         false,
     ) {
         Ok(info) => {
-            let status_str = match info.status {
-                turnip_loader::DriverVerifyStatus::Verified => "verified",
-                turnip_loader::DriverVerifyStatus::Unverified => "unverified",
-                turnip_loader::DriverVerifyStatus::Mismatch => "mismatch",
-            };
             let json = format!(
                 "{{\"driver_id\":\"{}\",\"sha256\":\"{}\",\"library\":\"{}\",\"status\":\"{}\"}}",
-                info.driver_id, info.sha256_hex, info.entry_library_name, status_str
+                turnip_loader::escape_json(&info.driver_id),
+                turnip_loader::escape_json(&info.sha256_hex),
+                turnip_loader::escape_json(&info.entry_library_name),
+                info.status.as_str()
             );
             let bytes = json.as_bytes();
-            let copy_len = usize::min(bytes.len(), buf_cap);
-            if copy_len > 0 {
-                // SAFETY: out_json_buf is non-null and caller guarantees buf_cap writable bytes.
+            if bytes.len() > buf_cap {
+                // SAFETY: out_len was checked non-null; report required buffer size (CR-m4).
                 unsafe {
-                    core::ptr::copy_nonoverlapping(bytes.as_ptr(), out_json_buf, copy_len);
+                    *out_len = bytes.len();
+                }
+                return XeStatus::OutOfMemory as i32;
+            }
+            if !bytes.is_empty() {
+                // SAFETY: out_json_buf is non-null and caller guarantees buf_cap >= bytes.len() writable bytes.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(bytes.as_ptr(), out_json_buf, bytes.len());
                 }
             }
             // SAFETY: out_len was checked non-null.
             unsafe {
-                *out_len = copy_len;
+                *out_len = bytes.len();
             }
             XeStatus::Ok as i32
         }
@@ -617,8 +643,8 @@ pub extern "C" fn xe_driver_delete(driver_id_utf8: *const u8, driver_id_len: usi
 pub extern "C" fn xe_turnip_open_vulkan(
     driver_id_utf8: *const u8,
     driver_id_len: usize,
-    _native_lib_dir_utf8: *const u8,
-    _native_lib_dir_len: usize,
+    native_lib_dir_utf8: *const u8,
+    native_lib_dir_len: usize,
     enable_sysmem_fallback: u8,
     out_dlopen_handle: *mut *mut c_void,
 ) -> i32 {
@@ -628,14 +654,15 @@ pub extern "C" fn xe_turnip_open_vulkan(
     let Some(driver_id) = read_utf8_arg(driver_id_utf8, driver_id_len) else {
         return XeStatus::InvalidArg as i32;
     };
+    let native_lib_dir = read_utf8_arg(native_lib_dir_utf8, native_lib_dir_len)
+        .filter(|s| !s.is_empty())
+        .map(Path::new);
     let Ok(mut guard) = turnip_loader::global_driver_manager().write() else {
         return XeStatus::InternalError as i32;
     };
-    match guard.open_with_loader(
-        driver_id,
-        enable_sysmem_fallback != 0,
-        turnip_loader::dlopen_turnip_library,
-    ) {
+    match guard.open_with_loader(driver_id, enable_sysmem_fallback != 0, |so_path| {
+        turnip_loader::dlopen_turnip_library_with_dir(so_path, native_lib_dir)
+    }) {
         Ok(handle) => {
             // SAFETY: out_dlopen_handle was checked non-null.
             unsafe {
@@ -771,7 +798,7 @@ pub extern "C" fn xe_reader_open(
     prefetch_bytes: usize,
     out_reader_handle: *mut usize,
 ) -> i32 {
-    if out_reader_handle.is_null() {
+    if out_reader_handle.is_null() || prefetch_bytes > xex_iso_reader::MAX_PREFETCH_BYTES {
         return XeStatus::InvalidArg as i32;
     }
     if saf_vfs::global_registry().size_bytes(fd_handle).is_none() {
@@ -1012,5 +1039,43 @@ mod tests {
         let mut st = XeGamepadState::default();
         assert_eq!(xe_input_poll_state(0, &raw mut st), XeStatus::Ok as i32);
         assert_ne!(st.buttons_mask & input_mapper::XINPUT_A, 0);
+    }
+
+    #[test]
+    fn xe_reader_open_rejects_oversized_prefetch_bytes() {
+        let mut handle = 0usize;
+        let rc = xe_reader_open(1, xex_iso_reader::MAX_PREFETCH_BYTES + 1, &raw mut handle);
+        assert_eq!(rc, XeStatus::InvalidArg as i32);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn xe_driver_import_zip_fd_closes_fd_on_early_error() {
+        use std::os::fd::IntoRawFd as _;
+        extern "C" {
+            fn fcntl(fd: core::ffi::c_int, cmd: core::ffi::c_int, ...) -> core::ffi::c_int;
+        }
+        const F_GETFD: core::ffi::c_int = 1;
+
+        let path = std::env::temp_dir().join("xf7-rt-fd-leak-test.bin");
+        std::fs::write(&path, b"not-a-zip").expect("write temp");
+        let raw_fd = File::open(&path).expect("open temp").into_raw_fd();
+        let _ = std::fs::remove_file(&path);
+
+        // Pass null out_len -> early InvalidArg return; FD MUST still be closed!
+        let rc = xe_driver_import_zip_fd(
+            raw_fd,
+            core::ptr::null(),
+            0,
+            core::ptr::null(),
+            0,
+            core::ptr::null_mut(),
+            0,
+            core::ptr::null_mut(),
+        );
+        assert_eq!(rc, XeStatus::InvalidArg as i32);
+        // SAFETY: fcntl(F_GETFD) on closed fd returns -1 (EBADF).
+        let check = unsafe { fcntl(raw_fd, F_GETFD) };
+        assert_eq!(check, -1);
     }
 }

@@ -13,10 +13,15 @@ extern "C" int32_t xe_vulkan_open_turnip_driver(
 
 namespace {
 
+constexpr size_t kMaxDriverJsonBytes = 1024 * 1024;
+
 std::string jstring_to_utf8(JNIEnv* env, jstring s) {
   if (!s) return {};
   const char* chars = env->GetStringUTFChars(s, nullptr);
-  if (!chars) return {};
+  if (!chars) {
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    return {};
+  }
   std::string out(chars);
   env->ReleaseStringUTFChars(s, chars);
   return out;
@@ -29,7 +34,13 @@ Java_com_xenia_fold7_nativebridge_NativeRuntime_nativeDriverList(
     JNIEnv* env, jclass /*clazz*/) {
   std::vector<uint8_t> buf(16384);
   size_t out_len = 0;
-  if (xe_driver_list(buf.data(), buf.size(), &out_len) != XE_STATUS_OK) {
+  int32_t rc = xe_driver_list(buf.data(), buf.size(), &out_len);
+  if (rc == XE_STATUS_OUT_OF_MEMORY && out_len > buf.size() &&
+      out_len <= kMaxDriverJsonBytes) {
+    buf.resize(out_len);
+    rc = xe_driver_list(buf.data(), buf.size(), &out_len);
+  }
+  if (rc != XE_STATUS_OK) {
     return env->NewStringUTF("[]");
   }
   std::string json(reinterpret_cast<const char*>(buf.data()), out_len);

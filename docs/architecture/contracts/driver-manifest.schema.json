@@ -67,7 +67,7 @@
         "properties": {
           "driver_id": {
             "type": "string",
-            "pattern": "^[a-z0-9._-]+$"
+            "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9_-])?$"
           },
           "display_name": {
             "type": "string",
@@ -81,7 +81,10 @@
             "minLength": 1
           },
           "entry_library": {
-            "const": "libvulkan_freedreno.so"
+            "enum": [
+              "vulkan.ad08xx.so",
+              "libvulkan_freedreno.so"
+            ]
           },
           "mesa_min_commit": {
             "type": "string",
@@ -97,14 +100,10 @@
           },
           "zip_sha256": {
             "type": "string",
-            "pattern": "^([0-9a-f]{64}|PENDING_M0_ARTIFACT_PIN)$"
+            "pattern": "^[0-9a-f]{64}$"
           },
           "sha256_status": {
-            "type": "string",
-            "enum": [
-              "pinned",
-              "pending_m0_artifact_pin"
-            ]
+            "const": "pinned"
           },
           "license": {
             "type": "string",
@@ -112,6 +111,39 @@
           },
           "default_tu_debug_sysmem": {
             "type": "boolean"
+          },
+          "upstream_provenance": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "repository",
+              "release_tag",
+              "asset_name",
+              "release_url",
+              "author"
+            ],
+            "properties": {
+              "repository": {
+                "type": "string",
+                "minLength": 1
+              },
+              "release_tag": {
+                "type": "string",
+                "minLength": 1
+              },
+              "asset_name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "release_url": {
+                "type": "string",
+                "minLength": 1
+              },
+              "author": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
           }
         }
       }
