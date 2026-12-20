@@ -1,7 +1,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(clippy::all, clippy::pedantic)]
 
-use core::ffi::c_char;
+use core::ffi::{c_char, c_void};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::collections::HashMap;
 use std::fs::File;
@@ -400,6 +400,18 @@ pub extern "C" fn xe_adpf_step(
 }
 
 #[no_mangle]
+pub extern "C" fn xe_adpf_report_thermal_headroom(headroom: f32) -> i32 {
+    GLOBAL_ADPF.update_thermal_headroom(headroom);
+    XeStatus::Ok as i32
+}
+
+#[no_mangle]
+pub extern "C" fn xe_adpf_set_degraded(degraded: u8) -> i32 {
+    GLOBAL_ADPF.set_degraded_mode(degraded != 0);
+    XeStatus::Ok as i32
+}
+
+#[no_mangle]
 pub extern "C" fn xe_adpf_shutdown() -> i32 {
     ADPF_INITIALIZED.store(false, Ordering::Release);
     XeStatus::Ok as i32
@@ -426,6 +438,212 @@ pub extern "C" fn xe_input_push_key(player_idx: u32, key_code: i32, pressed: u8)
         XeStatus::Ok as i32
     } else {
         XeStatus::InvalidArg as i32
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn xe_input_set_mapping(
+    player_idx: u32,
+    android_keycode: i32,
+    xinput_button_mask: u32,
+) -> i32 {
+    if GLOBAL_INPUT.set_mapping(player_idx, android_keycode, xinput_button_mask) {
+        XeStatus::Ok as i32
+    } else {
+        XeStatus::InvalidArg as i32
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn xe_input_set_deadzone(player_idx: u32, deadzone: f32) -> i32 {
+    if GLOBAL_INPUT.set_deadzone(player_idx, deadzone) {
+        XeStatus::Ok as i32
+    } else {
+        XeStatus::InvalidArg as i32
+    }
+}
+
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn xe_driver_list(
+    out_json_buf: *mut u8,
+    buf_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    if out_len.is_null() || (buf_cap > 0 && out_json_buf.is_null()) {
+        return XeStatus::InvalidArg as i32;
+    }
+    let Ok(guard) = turnip_loader::global_driver_manager().read() else {
+        return XeStatus::InternalError as i32;
+    };
+    let json = guard.list_to_json();
+    let bytes = json.as_bytes();
+    let copy_len = usize::min(bytes.len(), buf_cap);
+    if copy_len > 0 {
+        // SAFETY: out_json_buf is non-null and caller guarantees buf_cap writable bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), out_json_buf, copy_len);
+        }
+    }
+    // SAFETY: out_len was checked non-null.
+    unsafe {
+        *out_len = copy_len;
+    }
+    XeStatus::Ok as i32
+}
+
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref, clippy::too_many_arguments)]
+pub extern "C" fn xe_driver_import_zip_fd(
+    zip_fd: i32,
+    expected_sha256_utf8: *const u8,
+    expected_sha256_len: usize,
+    extract_root_utf8: *const u8,
+    extract_root_len: usize,
+    out_json_buf: *mut u8,
+    buf_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    use std::io::Read as _;
+    #[cfg(unix)]
+    use std::os::fd::FromRawFd as _;
+
+    if zip_fd < 0 || out_len.is_null() || (buf_cap > 0 && out_json_buf.is_null()) {
+        return XeStatus::InvalidArg as i32;
+    }
+    let Some(expected_sha) = read_utf8_arg(expected_sha256_utf8, expected_sha256_len) else {
+        return XeStatus::InvalidArg as i32;
+    };
+    let Some(extract_root) = read_utf8_arg(extract_root_utf8, extract_root_len) else {
+        return XeStatus::InvalidArg as i32;
+    };
+    if extract_root.is_empty() {
+        return XeStatus::InvalidArg as i32;
+    }
+
+    #[cfg(unix)]
+    let zip_bytes = {
+        // SAFETY: zip_fd is a valid non-negative detached POSIX fd owned by this call.
+        let mut file = unsafe { File::from_raw_fd(zip_fd) };
+        let mut buf = Vec::new();
+        if file.read_to_end(&mut buf).is_err() {
+            return XeStatus::IoError as i32;
+        }
+        buf
+    };
+    #[cfg(not(unix))]
+    let zip_bytes: Vec<u8> = {
+        let _ = zip_fd;
+        return XeStatus::IoError as i32;
+    };
+
+    let expected_opt = if expected_sha.is_empty() {
+        None
+    } else {
+        Some(expected_sha)
+    };
+    let Ok(mut guard) = turnip_loader::global_driver_manager().write() else {
+        return XeStatus::InternalError as i32;
+    };
+    match guard.import_zip_bytes(
+        &zip_bytes,
+        expected_opt,
+        Path::new(extract_root),
+        None,
+        None,
+        "",
+        false,
+    ) {
+        Ok(info) => {
+            let status_str = match info.status {
+                turnip_loader::DriverVerifyStatus::Verified => "verified",
+                turnip_loader::DriverVerifyStatus::Unverified => "unverified",
+                turnip_loader::DriverVerifyStatus::Mismatch => "mismatch",
+            };
+            let json = format!(
+                "{{\"driver_id\":\"{}\",\"sha256\":\"{}\",\"library\":\"{}\",\"status\":\"{}\"}}",
+                info.driver_id, info.sha256_hex, info.entry_library_name, status_str
+            );
+            let bytes = json.as_bytes();
+            let copy_len = usize::min(bytes.len(), buf_cap);
+            if copy_len > 0 {
+                // SAFETY: out_json_buf is non-null and caller guarantees buf_cap writable bytes.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(bytes.as_ptr(), out_json_buf, copy_len);
+                }
+            }
+            // SAFETY: out_len was checked non-null.
+            unsafe {
+                *out_len = copy_len;
+            }
+            XeStatus::Ok as i32
+        }
+        Err(e) => e.to_status_code(),
+    }
+}
+
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn xe_driver_select(driver_id_utf8: *const u8, driver_id_len: usize) -> i32 {
+    let Some(id) = read_utf8_arg(driver_id_utf8, driver_id_len) else {
+        return XeStatus::InvalidArg as i32;
+    };
+    let Ok(mut guard) = turnip_loader::global_driver_manager().write() else {
+        return XeStatus::InternalError as i32;
+    };
+    match guard.select_active(id) {
+        Ok(()) => XeStatus::Ok as i32,
+        Err(e) => e.to_status_code(),
+    }
+}
+
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn xe_driver_delete(driver_id_utf8: *const u8, driver_id_len: usize) -> i32 {
+    let Some(id) = read_utf8_arg(driver_id_utf8, driver_id_len) else {
+        return XeStatus::InvalidArg as i32;
+    };
+    let Ok(mut guard) = turnip_loader::global_driver_manager().write() else {
+        return XeStatus::InternalError as i32;
+    };
+    match guard.delete(id) {
+        Ok(()) => XeStatus::Ok as i32,
+        Err(e) => e.to_status_code(),
+    }
+}
+
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn xe_turnip_open_vulkan(
+    driver_id_utf8: *const u8,
+    driver_id_len: usize,
+    _native_lib_dir_utf8: *const u8,
+    _native_lib_dir_len: usize,
+    enable_sysmem_fallback: u8,
+    out_dlopen_handle: *mut *mut c_void,
+) -> i32 {
+    if out_dlopen_handle.is_null() {
+        return XeStatus::InvalidArg as i32;
+    }
+    let Some(driver_id) = read_utf8_arg(driver_id_utf8, driver_id_len) else {
+        return XeStatus::InvalidArg as i32;
+    };
+    let Ok(mut guard) = turnip_loader::global_driver_manager().write() else {
+        return XeStatus::InternalError as i32;
+    };
+    match guard.open_with_loader(
+        driver_id,
+        enable_sysmem_fallback != 0,
+        turnip_loader::dlopen_turnip_library,
+    ) {
+        Ok(handle) => {
+            // SAFETY: out_dlopen_handle was checked non-null.
+            unsafe {
+                *out_dlopen_handle = handle;
+            }
+            XeStatus::Ok as i32
+        }
+        Err(e) => e.to_status_code(),
     }
 }
 

@@ -24,6 +24,10 @@ add_library(xenia_android_core SHARED
   bridges/input_ndk_bridge.cpp
   bridges/xenia_memory_bridge.cpp
   bridges/xenia_telemetry_bridge.cpp
+  bridges/aaudio_bridge.cpp
+  bridges/adpf_ndk_bridge.cpp
+  bridges/vulkan_loader_bridge.cpp
+  bridges/driver_jni.cpp
 )
 
 target_include_directories(xenia_android_core PRIVATE
@@ -31,8 +35,10 @@ target_include_directories(xenia_android_core PRIVATE
 )
 
 # GATE-C6: Never link libvulkan.so; Vulkan is loaded exclusively via turnip_loader.
+# GATE-C9: Audio uses NDK libaaudio.so exclusively (zero AudioTrack).
 target_link_libraries(xenia_android_core PRIVATE
   xenia_android_runtime
+  aaudio
   android
   log
 )

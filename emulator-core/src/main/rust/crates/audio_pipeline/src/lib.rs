@@ -405,6 +405,54 @@ pub extern "C" fn xe_audio_get_stats(out_stats: *mut XeAudioStats) -> i32 {
     STATUS_OK
 }
 
+/// FFI export: `[RT-SAFE]` `AAudio` data callback drain into interleaved stereo f32 buffer.
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn xe_audio_render_stereo_f32(out_stereo: *mut f32, frame_count: u32) -> i32 {
+    if frame_count > 0 && out_stereo.is_null() {
+        return STATUS_INVALID_ARG;
+    }
+    let Ok(guard) = audio_slot().read() else {
+        return STATUS_NOT_INITIALIZED;
+    };
+    let Some(engine) = guard.as_ref() else {
+        return STATUS_NOT_INITIALIZED;
+    };
+    let samples = (frame_count as usize).saturating_mul(2);
+    if samples > 0 {
+        // SAFETY: out_stereo is non-null and caller guarantees frame_count * 2 writable f32 samples.
+        let slice = unsafe { core::slice::from_raw_parts_mut(out_stereo, samples) };
+        engine.render_stereo_callback(slice);
+    }
+    STATUS_OK
+}
+
+/// FFI export: flags audio stream as disconnected from `AAudio` error callback.
+#[no_mangle]
+pub extern "C" fn xe_audio_mark_disconnected() -> i32 {
+    let Ok(guard) = audio_slot().read() else {
+        return STATUS_NOT_INITIALIZED;
+    };
+    let Some(engine) = guard.as_ref() else {
+        return STATUS_NOT_INITIALIZED;
+    };
+    engine.mark_disconnected();
+    STATUS_AUDIO_STREAM_DISCONNECTED
+}
+
+/// FFI export: records `AAudio` stream open/rebuild exclusivity & low-latency flags.
+#[no_mangle]
+pub extern "C" fn xe_audio_mark_rebuilt(is_exclusive: u8, is_low_latency: u8) -> i32 {
+    let Ok(guard) = audio_slot().read() else {
+        return STATUS_NOT_INITIALIZED;
+    };
+    let Some(engine) = guard.as_ref() else {
+        return STATUS_NOT_INITIALIZED;
+    };
+    engine.mark_rebuilt(is_exclusive != 0, is_low_latency != 0);
+    STATUS_OK
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

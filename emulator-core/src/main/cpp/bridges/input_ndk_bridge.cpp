@@ -32,3 +32,20 @@ Java_com_xenia_fold7_nativebridge_NativeRuntime_nativeInputPushKey(
                            static_cast<int32_t>(key_code),
                            pressed ? 1 : 0);
 }
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_xenia_fold7_nativebridge_NativeRuntime_nativeInputSetMapping(
+    JNIEnv* /*env*/, jclass /*clazz*/, jint player_idx, jint android_keycode,
+    jint xinput_button_mask) {
+  if (player_idx < 0) return XE_STATUS_INVALID_ARG;
+  return xe_input_set_mapping(static_cast<uint32_t>(player_idx),
+                              static_cast<int32_t>(android_keycode),
+                              static_cast<uint32_t>(xinput_button_mask));
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_xenia_fold7_nativebridge_NativeRuntime_nativeInputSetDeadzone(
+    JNIEnv* /*env*/, jclass /*clazz*/, jint player_idx, jfloat deadzone) {
+  if (player_idx < 0) return XE_STATUS_INVALID_ARG;
+  return xe_input_set_deadzone(static_cast<uint32_t>(player_idx), deadzone);
+}

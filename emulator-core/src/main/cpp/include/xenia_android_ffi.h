@@ -177,22 +177,59 @@ int32_t xe_reader_read_at(size_t reader_handle, uint64_t offset, uint8_t* dst,
                           size_t len, size_t* out_bytes_read);
 int32_t xe_reader_close(size_t reader_handle);
 
+// Turnip driver manager & Vulkan loader (zero libvulkan.so DT_NEEDED)
+int32_t xe_driver_list(uint8_t* out_json_buf, size_t buf_cap, size_t* out_len);
+int32_t xe_driver_import_zip_fd(int32_t zip_fd,
+                                const uint8_t* expected_sha256_utf8,
+                                size_t expected_sha256_len,
+                                const uint8_t* extract_root_utf8,
+                                size_t extract_root_len, uint8_t* out_json_buf,
+                                size_t buf_cap, size_t* out_len);
+int32_t xe_driver_select(const uint8_t* driver_id_utf8, size_t driver_id_len);
+int32_t xe_driver_delete(const uint8_t* driver_id_utf8, size_t driver_id_len);
+int32_t xe_turnip_open_vulkan(const uint8_t* driver_id_utf8,
+                              size_t driver_id_len,
+                              const uint8_t* native_lib_dir_utf8,
+                              size_t native_lib_dir_len,
+                              uint8_t enable_sysmem_fallback,
+                              void** out_dlopen_handle);
+void* xe_vulkan_get_injected_handle(void);
+void* xe_vulkan_get_instance_proc_addr(void);
+
 // Audio, input, ADPF & telemetry
 int32_t xe_audio_init(const XeAudioConfig* cfg);
 int32_t xe_audio_shutdown(void);
 int32_t xe_audio_submit_f32(const float* interleaved_pcm, uint32_t frame_count,
                             uint32_t* out_written_frames);
+int32_t xe_audio_render_stereo_f32(float* out_stereo, uint32_t frame_count);
+int32_t xe_audio_mark_disconnected(void);
+int32_t xe_audio_mark_rebuilt(uint8_t is_exclusive, uint8_t is_low_latency);
 int32_t xe_audio_set_volume(float volume);
 int32_t xe_audio_get_stats(XeAudioStats* out_stats);
+int32_t xe_aaudio_start(uint32_t sample_rate_hz, uint32_t channels);
+int32_t xe_aaudio_stop(void);
+
 int32_t xe_input_push_motion(uint32_t player_idx, const XeRawMotionAxes* raw);
 int32_t xe_input_push_key(uint32_t player_idx, int32_t key_code,
                           uint8_t pressed);
+int32_t xe_input_set_mapping(uint32_t player_idx, int32_t android_keycode,
+                             uint32_t xinput_button_mask);
+int32_t xe_input_set_deadzone(uint32_t player_idx, float deadzone);
 int32_t xe_input_poll_state(uint32_t player_idx, XeGamepadState* out_state);
+
 int32_t xe_adpf_init(uint32_t target_fps, uint8_t thermal_mode_enabled);
 int32_t xe_adpf_set_thermal_mode(uint8_t enabled);
+int32_t xe_adpf_report_thermal_headroom(float headroom);
+int32_t xe_adpf_set_degraded(uint8_t degraded);
 int32_t xe_adpf_step(uint64_t actual_work_ns, uint64_t now_monotonic_ns,
                      XeFramePacingTarget* out_target);
 int32_t xe_adpf_shutdown(void);
+int32_t xe_adpf_ndk_start(const int32_t* thread_ids, size_t thread_count,
+                          int64_t target_work_ns);
+int32_t xe_adpf_ndk_poll_headroom(float* out_headroom);
+int32_t xe_adpf_ndk_report_work(int64_t actual_work_ns);
+void xe_adpf_ndk_stop(void);
+
 size_t xe_telemetry_header_size(void);
 size_t xe_telemetry_slot_size(void);
 int32_t xe_tel_push_record(const uint8_t* record_64b);

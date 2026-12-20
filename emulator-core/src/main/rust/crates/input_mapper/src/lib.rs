@@ -127,12 +127,21 @@ pub const fn map_android_keycode(key_code: i32) -> u32 {
     }
 }
 
+/// Maximum Android `AKEYCODE_*` index supported by the lock-free remapping table.
+pub const MAX_REMAPPABLE_KEYCODE: usize = 256;
+/// Sentinel stored in `custom_key_map` indicating a keycode is explicitly unbound.
+const KEY_UNBOUND_SENTINEL: u32 = u32::MAX;
+
 struct PlayerSlot {
     key_buttons: AtomicU32,
     hat_buttons: AtomicU32,
     /// Packed triggers and left stick coordinates.
     triggers_and_left: AtomicU64,
     right_stick: AtomicU32,
+    /// Per-player radial deadzone stored as `f32::to_bits()`.
+    deadzone_bits: AtomicU32,
+    /// Per-player custom `AKEYCODE_*` -> `XInput` bitmask overrides (0 = default, `u32::MAX` = unbound).
+    custom_key_map: [AtomicU32; MAX_REMAPPABLE_KEYCODE],
 }
 
 impl PlayerSlot {
@@ -142,6 +151,8 @@ impl PlayerSlot {
             hat_buttons: AtomicU32::new(0),
             triggers_and_left: AtomicU64::new(0),
             right_stick: AtomicU32::new(0),
+            deadzone_bits: AtomicU32::new(DEFAULT_DEADZONE.to_bits()),
+            custom_key_map: [const { AtomicU32::new(0) }; MAX_REMAPPABLE_KEYCODE],
         }
     }
 }
@@ -166,8 +177,9 @@ impl InputMapper {
         let Some(slot) = self.players.get(player_idx as usize) else {
             return false;
         };
-        let (lx_f, ly_f) = apply_radial_deadzone(raw.left_x, -raw.left_y, DEFAULT_DEADZONE);
-        let (rx_f, ry_f) = apply_radial_deadzone(raw.right_x, -raw.right_y, DEFAULT_DEADZONE);
+        let dz = f32::from_bits(slot.deadzone_bits.load(Ordering::Relaxed));
+        let (lx_f, ly_f) = apply_radial_deadzone(raw.left_x, -raw.left_y, dz);
+        let (rx_f, ry_f) = apply_radial_deadzone(raw.right_x, -raw.right_y, dz);
 
         let lt = merge_trigger_u8(raw.ltrigger, raw.brake);
         let rt = merge_trigger_u8(raw.rtrigger, raw.gas);
@@ -204,7 +216,19 @@ impl InputMapper {
         let Some(slot) = self.players.get(player_idx as usize) else {
             return false;
         };
-        let bit = map_android_keycode(key_code);
+        let bit = if let Ok(idx) = usize::try_from(key_code) {
+            if let Some(entry) = slot.custom_key_map.get(idx) {
+                match entry.load(Ordering::Acquire) {
+                    0 => map_android_keycode(key_code),
+                    KEY_UNBOUND_SENTINEL => 0,
+                    custom => custom,
+                }
+            } else {
+                map_android_keycode(key_code)
+            }
+        } else {
+            0
+        };
         if bit != 0 {
             if pressed {
                 slot.key_buttons.fetch_or(bit, Ordering::Release);
@@ -213,6 +237,55 @@ impl InputMapper {
             }
         }
         true
+    }
+
+    /// Configures a custom `android_keycode` -> `xinput_button_mask` mapping for `player_idx`.
+    /// Passing `xinput_button_mask == 0` explicitly unbinds that keycode.
+    #[must_use]
+    pub fn set_mapping(
+        &self,
+        player_idx: u32,
+        android_keycode: i32,
+        xinput_button_mask: u32,
+    ) -> bool {
+        let Some(slot) = self.players.get(player_idx as usize) else {
+            return false;
+        };
+        let Ok(idx) = usize::try_from(android_keycode) else {
+            return false;
+        };
+        let Some(entry) = slot.custom_key_map.get(idx) else {
+            return false;
+        };
+        let stored = if xinput_button_mask == 0 {
+            KEY_UNBOUND_SENTINEL
+        } else {
+            xinput_button_mask
+        };
+        entry.store(stored, Ordering::Release);
+        true
+    }
+
+    /// Configures per-player radial thumbstick deadzone in `[0.0, 0.95]`.
+    #[must_use]
+    pub fn set_deadzone(&self, player_idx: u32, deadzone: f32) -> bool {
+        if !deadzone.is_finite() {
+            return false;
+        }
+        let Some(slot) = self.players.get(player_idx as usize) else {
+            return false;
+        };
+        let clamped = deadzone.clamp(0.0, 0.95);
+        slot.deadzone_bits
+            .store(clamped.to_bits(), Ordering::Release);
+        true
+    }
+
+    /// Returns the active radial thumbstick deadzone for `player_idx`.
+    #[must_use]
+    pub fn deadzone(&self, player_idx: u32) -> Option<f32> {
+        let slot = self.players.get(player_idx as usize)?;
+        Some(f32::from_bits(slot.deadzone_bits.load(Ordering::Acquire)))
     }
 
     /// Polls the latest normalized `XeGamepadState` lock-free.
@@ -298,6 +371,32 @@ mod tests {
         assert!(st.thumb_lx > 20_000);
         assert!(st.thumb_ly > 20_000);
         assert_eq!(st.thumb_rx, -32768);
+    }
+
+    #[test]
+    fn custom_mapping_and_deadzone_override() {
+        let mapper = InputMapper::new();
+        assert!(mapper.set_mapping(0, 96, XINPUT_B)); // remap A -> B
+        assert!(mapper.set_deadzone(0, 0.30));
+        assert!((mapper.deadzone(0).expect("dz") - 0.30).abs() < 1e-6);
+
+        assert!(mapper.push_key(0, 96, true));
+        assert!(mapper.push_motion(
+            0,
+            &XeRawMotionAxes {
+                left_x: 0.25, // inside 0.30 deadzone
+                ..XeRawMotionAxes::default()
+            }
+        ));
+        let st = mapper.poll_state(0).expect("player 0");
+        assert_eq!(st.buttons_mask, XINPUT_B);
+        assert_eq!(st.thumb_lx, 0);
+
+        // Unbind keycode 96
+        assert!(mapper.push_key(0, 96, false));
+        assert!(mapper.set_mapping(0, 96, 0));
+        assert!(mapper.push_key(0, 96, true));
+        assert_eq!(mapper.poll_state(0).expect("p0").buttons_mask, 0);
         assert!(mapper.poll_state(4).is_none());
     }
 }

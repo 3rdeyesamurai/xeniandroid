@@ -91,8 +91,55 @@ object NativeRuntime {
 
     fun resolveSafHandle(uriKey: String): Long = nativeSafResolveHandle(uriKey)
 
+    fun pushInputMotion(
+        playerIdx: Int,
+        deviceId: Int,
+        lx: Float,
+        ly: Float,
+        rx: Float,
+        ry: Float,
+        ltrigger: Float,
+        rtrigger: Float,
+        brake: Float,
+        gas: Float,
+        hatX: Float,
+        hatY: Float,
+    ): XeStatus = XeStatus.fromCode(
+        nativeInputPushMotion(
+            playerIdx, deviceId, lx, ly, rx, ry, ltrigger, rtrigger, brake, gas, hatX, hatY,
+        ),
+    )
+
     fun pushInputKey(playerIdx: Int, keyCode: Int, pressed: Boolean): XeStatus =
         XeStatus.fromCode(nativeInputPushKey(playerIdx, keyCode, pressed))
+
+    fun setInputMapping(playerIdx: Int, androidKeyCode: Int, xinputButtonMask: Int): XeStatus =
+        XeStatus.fromCode(nativeInputSetMapping(playerIdx, androidKeyCode, xinputButtonMask))
+
+    fun setInputDeadzone(playerIdx: Int, deadzone: Float): XeStatus =
+        XeStatus.fromCode(nativeInputSetDeadzone(playerIdx, deadzone))
+
+    fun driverListJson(): String = nativeDriverList()
+
+    fun driverImportZipJson(
+        detachedZipFd: Int,
+        expectedSha256: String,
+        extractRoot: String,
+    ): String = nativeDriverImportZip(detachedZipFd, expectedSha256, extractRoot)
+
+    fun driverSelect(driverId: String): XeStatus =
+        XeStatus.fromCode(nativeDriverSelect(driverId))
+
+    fun driverDelete(driverId: String): XeStatus =
+        XeStatus.fromCode(nativeDriverDelete(driverId))
+
+    fun openVulkanDriver(
+        driverId: String,
+        nativeLibDir: String,
+        enableSysmemFallback: Boolean,
+    ): XeStatus = XeStatus.fromCode(
+        nativeOpenVulkanDriver(driverId, nativeLibDir, enableSysmemFallback),
+    )
 
     fun snapshotTelemetryHudJson(): String = nativeTelSnapshotHud()
 
@@ -146,6 +193,28 @@ object NativeRuntime {
         playerIdx: Int,
         keyCode: Int,
         pressed: Boolean,
+    ): Int
+    @JvmStatic private external fun nativeInputSetMapping(
+        playerIdx: Int,
+        androidKeyCode: Int,
+        xinputButtonMask: Int,
+    ): Int
+    @JvmStatic private external fun nativeInputSetDeadzone(
+        playerIdx: Int,
+        deadzone: Float,
+    ): Int
+    @JvmStatic private external fun nativeDriverList(): String
+    @JvmStatic private external fun nativeDriverImportZip(
+        zipFd: Int,
+        expectedSha256: String,
+        extractRoot: String,
+    ): String
+    @JvmStatic private external fun nativeDriverSelect(driverId: String): Int
+    @JvmStatic private external fun nativeDriverDelete(driverId: String): Int
+    @JvmStatic private external fun nativeOpenVulkanDriver(
+        driverId: String,
+        nativeLibDir: String,
+        enableSysmemFallback: Boolean,
     ): Int
     @JvmStatic private external fun nativeTelSnapshotHud(): String
     @JvmStatic private external fun nativeTelExport(outPath: String, format: Int): Int
