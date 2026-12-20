@@ -24,7 +24,7 @@ xenia-fold7-apk/
 │       │   ├── AndroidManifest.xml            # No INTERNET, no MANAGE_EXTERNAL_STORAGE
 │       │   ├── assets/
 │       │   │   ├── drivers/
-│       │   │   │   ├── bundled-turnip-a8xx.manifest.json
+│       │   │   │   ├── driver-manifest.json   # Canonical live manifest (schema 1.0.0): entry_library vulkan.ad08xx.so, strict 64-hex zip_sha256, sha256_status "pinned", upstream_provenance; validated by contracts/driver-manifest.schema.json
 │       │   │   │   └── turnip-a8xx-pinned.zip # Pinned SHA-256-verified Turnip A8xx build (>= 901c006e, MRs 39874/44838/46551)
 │       │   │   └── profiles/
 │       │   │       ├── xenia-canary.config.toml

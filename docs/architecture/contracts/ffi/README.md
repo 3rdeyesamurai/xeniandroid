@@ -17,7 +17,7 @@ pub enum XeStatus {
     JitWxMappingDenied = -7,       // EC-3: SELinux EACCES/EPERM on RX memfd mmap
     DriverShaMismatch = -8,        // FR-DRV-2: SHA-256 mismatch
     DriverZipUnsafe = -9,          // FR-DRV-3: Zip Slip / symlink / size bomb
-    DriverElfInvalid = -10,        // FR-DRV-3: missing libvulkan_freedreno.so or non-AArch64
+    DriverElfInvalid = -10,        // FR-DRV-3: missing entry library (vulkan.ad08xx.so / libvulkan_freedreno.so) or invalid/non-AArch64 ELF64 (CRC-32 failures report DriverZipUnsafe)
     DriverLoadFailed = -11,        // FR-DRV-6: adrenotools_open_libvulkan / vkCreateInstance failed
     CacheCorrupt = -12,            // FR-PLC-5: xxh3 checksum mismatch
     CacheStorageLow = -13,         // FR-PLC-4: volume free space < 2 GiB floor

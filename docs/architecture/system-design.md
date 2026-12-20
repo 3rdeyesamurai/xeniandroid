@@ -63,7 +63,7 @@ flowchart TB
     OS_AAU["AAudio / Oboe Exclusive LowLatency"]
     OS_ADPF["APerformanceHint + AThermal APIs"]
     OS_MEM["memfd_create (4.5 GiB sparse guest + dual-mapped RW/RX JIT)"]
-    OS_VK["Turnip A8xx libvulkan_freedreno.so (adrenotools isolated linker ns -> /dev/kgsl-3d0)"]
+    OS_VK["Turnip A8xx vulkan.ad08xx.so (sealed memfd + android_dlopen_ext sphal namespace -> /dev/kgsl-3d0)"]
     OS_INP["AInputEvent + Vibrator/Haptics"]
   end
 
@@ -294,7 +294,7 @@ flowchart LR
 
 | Subsystem | Failure / Stress Event | Required Behavior | Recovery Path |
 |---|---|---|---|
-| **Turnip Driver (`turnip_loader`)** | SHA-256 mismatch, Zip Slip entry, missing `libvulkan_freedreno.so`, or `vkCreateInstance` failure | Block load; **never** fall back silently to system `libvulkan.so` (`NG-5`). Emit `DriverLoadError`. | Auto-rollback to previous known-good driver (or bundled Turnip A8xx asset) and show Driver Manager banner (`FR-DRV-6`). |
+| **Turnip Driver (`turnip_loader`)** | SHA-256 mismatch, Zip Slip entry, missing entry library (`vulkan.ad08xx.so`), or `vkCreateInstance` failure | Block load; **never** fall back silently to system `libvulkan.so` (`NG-5`). Emit `DriverLoadError`. | Auto-rollback to previous known-good driver (or bundled Turnip A8xx asset) and show Driver Manager banner (`FR-DRV-6`). |
 | **Adreno 830 GMEM Glitches** | Visual corruption / write page faults in GMEM tiled mode | Expose `TU_DEBUG=sysmem` toggle in Driver Manager / per-game config applied by `turnip_loader` before `adrenotools_open_libvulkan`. | User toggles Sysmem Fallback Mode and relaunches title. |
 | **W^X JIT (`page_size`)** | SELinux `EACCES`/`EPERM` on `rx_base` `mmap` | Abort title launch cleanly; never retry-loop or crash silently (`EC-3`). | Display actionable error with `errno` and offer diagnostic bundle export. |
 | **Thermal Governor (`adpf_governor`)** | `AThermal_getThermalHeadroom` approaches 0.80 (T1) / 0.95 (T2) or rapid positive slope | Engage Tier 1 (shed HUD rate, deprioritize background cache flush, adjust ADPF hints) → Tier 2 (step FPS cap `30 → 24 → 20` with even pacing, cap worker threads). Hysteresis: exit T2 `< 0.85`, exit T1 `< 0.70`, min dwell 30 s (`FR-THM-4`). | Stepwise recovery one tier at a time; never terminate app (`EC-1`). If Thermal NDK API unavailable, degrade to frametime-only ADPF hints (`EC-13`). |
