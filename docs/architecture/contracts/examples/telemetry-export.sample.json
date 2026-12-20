@@ -1,0 +1,65 @@
+{
+  "schema_version": "1.0.0",
+  "session": {
+    "title_id": "544307D5",
+    "device_model": "host-ci-synthetic-runner",
+    "host_page_size_bytes": 16384,
+    "driver_name": "Turnip A8xx (Mesa 26.3.2+ pinned)",
+    "driver_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "driver_status": "Verified",
+    "tu_debug_sysmem": false,
+    "audio_mode": "AAudioExclusiveLowLatency",
+    "verification_status": "host_simulated"
+  },
+  "summary": {
+    "frame_count": 2,
+    "dropped_records": 0,
+    "fps_median": 30,
+    "frame_time_p95_ms": 33.4,
+    "frame_time_p99_ms": 33.6,
+    "shader_compile_stalls_total": 0,
+    "pipeline_cache_hit_rate": 0.985,
+    "audio_underruns_total": 0,
+    "peak_thermal_tier": 0
+  },
+  "records": [
+    {
+      "timestamp_ns": 1000000000,
+      "frame_index": 1,
+      "record_kind": "frame",
+      "frame_time_us": 33333,
+      "cpu_work_us": 11200,
+      "gpu_work_us": 16800,
+      "thermal_headroom": 0.42,
+      "thermal_tier": 0,
+      "adpf_target_fps": 30,
+      "gmem_loads": 2,
+      "gmem_stores": 2,
+      "fbo_switches": 4,
+      "shader_stalls": 0,
+      "audio_underruns_delta": 0,
+      "io_read_stalls_delta": 0,
+      "jit_cache_used_kib": 18432,
+      "pipeline_cache_hit_permille": 985
+    },
+    {
+      "timestamp_ns": 1033333000,
+      "frame_index": 2,
+      "record_kind": "frame",
+      "frame_time_us": 33400,
+      "cpu_work_us": 11350,
+      "gpu_work_us": 16900,
+      "thermal_headroom": 0.43,
+      "thermal_tier": 0,
+      "adpf_target_fps": 30,
+      "gmem_loads": 2,
+      "gmem_stores": 2,
+      "fbo_switches": 4,
+      "shader_stalls": 0,
+      "audio_underruns_delta": 0,
+      "io_read_stalls_delta": 0,
+      "jit_cache_used_kib": 18464,
+      "pipeline_cache_hit_permille": 986
+    }
+  ]
+}

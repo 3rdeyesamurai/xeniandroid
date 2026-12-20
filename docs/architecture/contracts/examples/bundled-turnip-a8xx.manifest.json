@@ -1,0 +1,29 @@
+{
+  "schema_version": "1.0.0",
+  "zip_security_limits": {
+    "max_uncompressed_bytes": 67108864,
+    "max_entry_count": 32,
+    "forbid_symlinks": true,
+    "forbid_path_traversal": true,
+    "required_elf_machine": "EM_AARCH64"
+  },
+  "known_good_drivers": [
+    {
+      "driver_id": "turnip-a8xx-bundled-v1",
+      "display_name": "Mesa Turnip A8xx (Adreno 830, MRs 39874/44838/46551)",
+      "abi": "arm64-v8a",
+      "bundled_asset_path": "drivers/turnip-a8xx-pinned.zip",
+      "entry_library": "libvulkan_freedreno.so",
+      "mesa_min_commit": "901c006e67bd5e467071c3643a95a618215b1020",
+      "mesa_merge_requests": [
+        39874,
+        44838,
+        46551
+      ],
+      "zip_sha256": "PENDING_M0_ARTIFACT_PIN",
+      "sha256_status": "pending_m0_artifact_pin",
+      "license": "MIT (Mesa 3D Graphics Library)",
+      "default_tu_debug_sysmem": false
+    }
+  ]
+}

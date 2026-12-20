@@ -1,0 +1,90 @@
+# AGENTS.md — Xenia Fold 7 APK
+
+> **Canonical Implementation Rules for Claude Fable and Firm Specialists.**
+> Copy this file verbatim to the repository root in M0. Every rule here is enforced by `scripts/ci/ci-local.sh` and independent Phase 3 review.
+
+---
+
+## 1. Project Identity & Non-Negotiable Invariants
+
+- **Target:** Samsung Galaxy Z Fold 7 (`arm64-v8a` only, Snapdragon 8 Elite / Oryon Gen 2, Adreno 830, 16 KiB Linux kernel).
+- **Upstream Base (`ADR-0001`):** `has207/xenia-edge`, branch `edge`, pinned commit `8f8d7a3c70a388715e58161fdddbc98f921d0b8a` with minimal patch queue (`third_party/patches/xenia/`, P1–P10). **M0 First Gate:** NDK r29 `arm64-v8a` compile spike of `xenia-core` + `cpu` + `gpu-vulkan` MUST pass before full M0 scaffold.
+- **ARM64 Register & Clock Invariants:** Adopt upstream register assignment (`x19`=A64BackendContext, `x20`=PPCContext*, `x21`=membase, `x22–x28` allocatable); **forbid `x18/w18`** (ShadowCallStack). Guard inline `CNTVCT_EL0` 125/48 clock ratio on `CNTFRQ_EL0 == 19.2 MHz`.
+- **Zero Copyrighted Content (`NG-2`):** Never commit game ROMs, ISOs, GOD packages, XEX files, console keys, BIOS/NAND dumps, or copyrighted cover art. All test fixtures must be synthetic.
+- **Zero SVE / SVE2 (`NG-3`, `GATE-C5`):** Oryon Gen 2 does not implement SVE/SVE2. All Rust, C++, linked third-party binaries, and emitted JIT code must contain **zero** SVE/SVE2 instructions (verified by `llvm-objdump` + Capstone JIT test).
+- **Zero Direct `libvulkan.so` Linkage (`NG-5`, `GATE-C6`):** Always compile with `VK_NO_PROTOTYPES=1`. No shipped `.so` may list `libvulkan.so` in `DT_NEEDED`. Vulkan is loaded exclusively via `turnip_loader` (`adrenotools_open_libvulkan`, Patch P1). Disable `shared_memory_zero_copy` & `enable_host_buffer` for Turnip bring-up (P9).
+- **Zero Java/Kotlin `AudioTrack` (`NG-4`, `GATE-C9`):** All audio output goes through native AAudio/Oboe in `audio_pipeline` (Patch P8).
+- **Zero `INTERNET` & Zero `MANAGE_EXTERNAL_STORAGE` (`NFR-14`, `FR-LIB-5`):** Merged `AndroidManifest.xml` must not declare either permission.
+- **16 KiB Page-Size Agnostic (`NG-6`, `GATE-C4`):** Never hardcode `4096` or `0x1000` for host allocation, protection, guard pages, or write-watch stride. Always use `page_size::host_page_size()`. The **only** permitted `0x1000` constant is the conditional `0xE0000000` guest physical-remap emitter offset (`NeedsPhysicalRemap()`, `ADR-0003`), tagged with `// ALLOW_4KB_GUEST_OFFSET: ADR-0003`.
+- **Strict W^X (`EC-3`):** Never create a `PROT_READ | PROT_WRITE | PROT_EXEC` mapping. Patch P3 sets `writable_executable_memory = false` by default on Android; JIT uses dual-mapped RW/RX `memfd` aliases + `FlushCodeRange` on both RW and RX (P4). Guest RAM uses a single 4.5 GiB sparse `memfd` (P2).
+
+---
+
+## 2. Git Branch & Worktree Conventions
+
+- **Never commit directly to `main`.**
+- **Claude Fable worktrees:** `fable/<milestone>-<slug>` (e.g., `fable/m0-scaffold`, `fable/m1-rust-runtime`, `fable/m2-memory-jit`).
+- **Architecture / Contract changes:** `arch/contract-<slug>` (Principal Systems Architect only).
+- **Specialist fixes / CI / Docs:** `ops/<slug>`, `qa/<slug>`, `sec/<slug>`, `docs/<slug>`.
+- **One bounded milestone per worktree.** Do not touch files outside your assigned milestone's ownership boundary.
+
+---
+
+## 3. Contract-First Rule
+
+- The FFI signatures in `docs/architecture/contracts/ffi/` and JSON schemas in `contracts/` are authoritative.
+- If implementation reveals a gap in an FFI signature, error code, or schema, **stop and report it to Engineering Director** so Principal Systems Architect can update the contract on an `arch/contract-<slug>` branch. Never silently diverge from the contract.
+
+---
+
+## 4. Code Organization & C++ Bridge Hard Cap (`GATE-C7`)
+
+- **Rust workspace:** Exactly the 12 approved crates under `emulator-core/src/main/rust/crates/`:
+  `xenia-android-runtime`, `adpf_governor`, `audio_pipeline`, `saf_vfs`, `turnip_loader`, `page_size`, `exception_bridge`, `writewatch_tracker`, `pipeline_cache_store`, `xex_iso_reader`, `input_mapper`, `telemetry_ring`.
+  Do not add new crates or introduce cyclic dependencies (`ADR-0005`).
+- **C++ bridge cap:** Every file under `emulator-core/src/main/cpp/bridges/` MUST be **strictly `< 200` lines** (CI enforces `wc -l < 200`). No business logic, state machines, ZIP parsing, or thermal math in C++ bridges — keep that in Rust.
+- **Upstream Xenia minimality (`NFR-17`):** Keep all changes to `third_party/xenia/` as minimal, numbered patch files in `third_party/patches/xenia/` (P1–P10). Keep `exception_handler_posix.cc`, `memory.cc`, and `code_cache_base.h` in C++. Never hardcode developer machine paths.
+- **Batched FFI (`NG-10`):** Zero per-instruction or per-draw-call FFI crossings.
+
+---
+
+## 5. Rust `unsafe` & Concurrency Policy (`GATE-C3`, `GATE-C8`)
+
+- Every crate root MUST include:
+  ```rust
+  #![deny(unsafe_op_in_unsafe_fn)]
+  #![warn(clippy::all, clippy::pedantic)]
+  ```
+- Every `unsafe { ... }` block MUST be immediately preceded by a single-line `// SAFETY: <invariant>` comment explaining why the operation cannot cause UB.
+- **Containment:** `unsafe` is forbidden in `adpf_governor`, `input_mapper`, and `xex_iso_reader` (use `#![forbid(unsafe_code)]`). Minimize `unsafe` in `exception_bridge` to the async-signal-safe `SIGSEGV` wrapper only.
+- **Miri requirement:** All pure-Rust lock-free data structures (`audio_pipeline` SPSC ring, `telemetry_ring`, `writewatch_tracker` bitmap, `pipeline_cache_store` LRU index) MUST have `cargo miri test` coverage that passes with zero UB.
+- **Real-time & signal safety:** Zero heap allocations, zero locks, and zero logging inside the AAudio callback and `SIGSEGV` handler.
+- **Panic-free FFI (`RK-12`):** Release builds use `panic = "abort"`. Never allow untrusted input, arithmetic overflow, or missing keys to panic across FFI; validate and return typed error codes.
+
+---
+
+## 6. Mandatory Local CI Gate Before Every Handoff
+
+Before handing off any worktree, run:
+```bash
+./scripts/ci/ci-local.sh
+```
+Every check must exit 0:
+1. `GATE-C1`: Clean `./gradlew assembleDebug` (and `assembleRelease` for M6).
+2. `GATE-C2`: `cargo clippy --workspace --all-targets -- -D warnings` & `cargo fmt --check`.
+3. `GATE-C3`: `cargo miri test` on lock-free crates.
+4. `GATE-C4`: `readelf -l` confirms every `LOAD` segment alignment `>= 0x4000` on all shipped `.so`.
+5. `GATE-C5`: `llvm-objdump` confirms zero SVE/SVE2 instructions in all shipped arm64 binaries + Capstone JIT test confirms zero SVE and zero `x18/w18`.
+6. `GATE-C6`: `readelf -d` confirms zero `libvulkan.so` in `DT_NEEDED`.
+7. `GATE-C7`: Every C++ bridge file `< 200 LOC`.
+8. `GATE-C8`: `#![deny(unsafe_op_in_unsafe_fn)]` + `// SAFETY:` on every `unsafe` block.
+9. `GATE-C9`: Zero `AudioTrack` references in APK classes.
+10. `NFR-14` / `FR-LIB-5`: Zero `INTERNET` and zero `MANAGE_EXTERNAL_STORAGE` in merged manifest.
+11. `GATE-C11`: `cargo-audit` and `gitleaks` clean.
+
+---
+
+## 7. Honesty Rule (No Physical Fold 7 Over ADB)
+
+- **Never fabricate or imply on-device measurements.** Without a physical Galaxy Z Fold 7 connected via ADB, on-device FPS, 1% lows, 38–43 °C thermal cliff calibration, live Adreno 830 Turnip rendering (GMEM vs `TU_DEBUG=sysmem`), Oryon `CNTFRQ_EL0` verification, 39-bit VA guest alias headroom, SELinux AVC absence, Bluetooth audio reconnect, and PGO speedups MUST be reported as **unverified on device (pending user sideload)**.
+- Report only what was actually executed and observed (host unit tests, Miri, Capstone JIT checks, ELF/objdump/readelf scans, deterministic APK build hashes).

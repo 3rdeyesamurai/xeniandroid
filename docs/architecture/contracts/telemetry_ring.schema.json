@@ -1,0 +1,253 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://xenia-fold7.local/schemas/telemetry_ring.schema.json",
+  "title": "Xenia Fold 7 Telemetry Ring Export",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "session",
+    "summary",
+    "records"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0.0"
+    },
+    "session": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "title_id",
+        "device_model",
+        "host_page_size_bytes",
+        "driver_name",
+        "driver_sha256",
+        "driver_status",
+        "tu_debug_sysmem",
+        "audio_mode",
+        "verification_status"
+      ],
+      "properties": {
+        "title_id": {
+          "type": "string",
+          "pattern": "^[0-9A-F]{8}$"
+        },
+        "device_model": {
+          "type": "string",
+          "minLength": 1
+        },
+        "host_page_size_bytes": {
+          "type": "integer",
+          "enum": [
+            4096,
+            16384,
+            65536
+          ]
+        },
+        "driver_name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "driver_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "driver_status": {
+          "type": "string",
+          "enum": [
+            "Verified",
+            "Unverified"
+          ]
+        },
+        "tu_debug_sysmem": {
+          "type": "boolean"
+        },
+        "audio_mode": {
+          "type": "string",
+          "enum": [
+            "AAudioExclusiveLowLatency",
+            "AAudioSharedFallback"
+          ]
+        },
+        "verification_status": {
+          "type": "string",
+          "enum": [
+            "host_simulated",
+            "on_device_measured"
+          ]
+        }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "frame_count",
+        "dropped_records",
+        "fps_median",
+        "frame_time_p95_ms",
+        "frame_time_p99_ms",
+        "shader_compile_stalls_total",
+        "pipeline_cache_hit_rate",
+        "audio_underruns_total",
+        "peak_thermal_tier"
+      ],
+      "properties": {
+        "frame_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "dropped_records": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "fps_median": {
+          "type": "number",
+          "minimum": 0
+        },
+        "frame_time_p95_ms": {
+          "type": "number",
+          "minimum": 0
+        },
+        "frame_time_p99_ms": {
+          "type": "number",
+          "minimum": 0
+        },
+        "shader_compile_stalls_total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pipeline_cache_hit_rate": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "audio_underruns_total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "peak_thermal_tier": {
+          "type": "integer",
+          "enum": [
+            0,
+            1,
+            2
+          ]
+        }
+      }
+    },
+    "records": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "timestamp_ns",
+          "frame_index",
+          "record_kind",
+          "frame_time_us",
+          "cpu_work_us",
+          "gpu_work_us",
+          "thermal_headroom",
+          "thermal_tier",
+          "adpf_target_fps",
+          "gmem_loads",
+          "gmem_stores",
+          "fbo_switches",
+          "shader_stalls",
+          "audio_underruns_delta",
+          "io_read_stalls_delta",
+          "jit_cache_used_kib",
+          "pipeline_cache_hit_permille"
+        ],
+        "properties": {
+          "timestamp_ns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "frame_index": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "record_kind": {
+            "type": "string",
+            "enum": [
+              "frame",
+              "thermal",
+              "audio",
+              "cache"
+            ]
+          },
+          "frame_time_us": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cpu_work_us": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "gpu_work_us": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "thermal_headroom": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 2
+          },
+          "thermal_tier": {
+            "type": "integer",
+            "enum": [
+              0,
+              1,
+              2
+            ]
+          },
+          "adpf_target_fps": {
+            "type": "integer",
+            "enum": [
+              20,
+              24,
+              30,
+              60
+            ]
+          },
+          "gmem_loads": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "gmem_stores": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "fbo_switches": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "shader_stalls": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "audio_underruns_delta": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "io_read_stalls_delta": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "jit_cache_used_kib": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "pipeline_cache_hit_permille": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000
+          }
+        }
+      }
+    }
+  }
+}
