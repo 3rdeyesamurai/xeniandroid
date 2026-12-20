@@ -139,10 +139,11 @@ android {
 // ABI and page-size settings as the wrapper build. One Release build serves
 // both app variants: an unoptimised JIT and GPU backend are not usable.
 val xeniaUpstreamBuild = xeniaUpstreamDir?.let { upstreamDir ->
+    val sdkDir = androidComponents.sdkComponents.sdkDirectory.get().asFile
     fun sdkTool(name: String) =
-        File(android.sdkDirectory, "cmake/$xeniaCmakeVersion/bin/$name${if (isWindowsHost) ".exe" else ""}")
+        File(sdkDir, "cmake/$xeniaCmakeVersion/bin/$name${if (isWindowsHost) ".exe" else ""}")
             .invariantSeparatorsPath
-    val ndkDir = File(android.sdkDirectory, "ndk/${libs.versions.ndk.get()}")
+    val ndkDir = File(sdkDir, "ndk/${libs.versions.ndk.get()}")
     val shaderCc = File(rootDir, "scripts/" + if (isWindowsHost) "xenia-shader-cc.cmd" else "xenia-shader-cc-py")
 
     val configure = tasks.register<Exec>("xeniaUpstreamConfigure") {
