@@ -15,7 +15,7 @@ class NativeRuntimeProbeTest {
         val header: Long = 192,
         val slot: Long = 64,
         val failWith: Throwable? = null,
-    ) : NativeRuntimeApi {
+    ) : com.xenia.fold7.nativebridge.fake.RecordingNativeRuntimeApi() {
         override fun hello(): String = failWith?.let { throw it } ?: "hello_from_rust:xenia-fold7-m0"
 
         override fun hostPageSizeBytes() = page

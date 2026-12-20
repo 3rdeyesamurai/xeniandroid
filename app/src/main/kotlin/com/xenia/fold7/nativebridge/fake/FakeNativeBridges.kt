@@ -7,6 +7,9 @@ import com.xenia.fold7.nativebridge.DriverInfo
 import com.xenia.fold7.nativebridge.DriverVerifyStatus
 import com.xenia.fold7.nativebridge.HudSnapshotJson
 import com.xenia.fold7.nativebridge.InputConfigBridge
+import com.xenia.fold7.nativebridge.InputEventBridge
+import com.xenia.fold7.nativebridge.MotionAxes
+import com.xenia.fold7.nativebridge.TelemetryExportFormat
 import com.xenia.fold7.nativebridge.NativeBridges
 import com.xenia.fold7.nativebridge.RuntimeBridge
 import com.xenia.fold7.nativebridge.SafVfsBridge
@@ -42,6 +45,24 @@ class FakeRuntimeBridge : RuntimeBridge {
     val thermalModeCalls = mutableListOf<Boolean>()
     var thermalModeStatus: XeStatus = XeStatus.NOT_INITIALIZED
     var launched: String? = null
+    var initialised = false
+    var initStatus: XeStatus = XeStatus.OK
+    val diagnosticZips = mutableListOf<String>()
+
+    override fun init(appPrivateDir: String, cacheDir: String, activeDriverId: String, tuDebugSysmem: Boolean): XeStatus {
+        if (initStatus.isOk) initialised = true
+        return initStatus
+    }
+
+    override fun shutdown(): XeStatus {
+        initialised = false
+        return XeStatus.OK
+    }
+
+    override fun exportDiagnosticZip(outZipPath: String): XeStatus {
+        diagnosticZips += outZipPath
+        return XeStatus.OK
+    }
 
     override fun launchTitle(uriKey: String, overrideToml: String): XeStatus {
         launched = uriKey
@@ -74,11 +95,24 @@ class FakeDriverBridge : DriverBridge {
     var selected: String? = null
     var lastSysmemFlag: Boolean? = null
 
-    override fun importZip(zipFd: Int, knownManifestJson: String): DriverImportResult {
+    /** Expected digests passed to [importZip], in call order (empty string = none). */
+    val importedExpectedSha = mutableListOf<String>()
+
+    override fun importZip(zipFd: Int, expectedSha256: String): DriverImportResult {
+        importedExpectedSha += expectedSha256
         if (!nextImportStatus.isOk) return DriverImportResult(nextImportStatus, null)
         imports++
-        // Blank sha256Hex: the fake cannot read the fd; the shell keeps its own streamed digest.
-        val info = DriverInfo("user-import-$imports", "Imported driver #$imports", "", "", DriverVerifyStatus.Unverified, false)
+        // The fake cannot read the fd, so it trusts a non-empty expected digest the way native would after hashing the ZIP
+        // (the caller has already hashed the stream). Without one the import is Unverified with a blank digest.
+        val verified = expectedSha256.isNotEmpty()
+        val info = DriverInfo(
+            "user-import-$imports",
+            "Imported driver #$imports",
+            expectedSha256,
+            "",
+            if (verified) DriverVerifyStatus.Verified else DriverVerifyStatus.Unverified,
+            false,
+        )
         installed += info
         return DriverImportResult(XeStatus.OK, info)
     }
@@ -103,6 +137,28 @@ class FakeTelemetryBridge : TelemetryBridge {
     private var tick = 0L
 
     override fun snapshotHud(): HudSnapshotJson = HudSnapshotJson(XeStatus.OK, MockTelemetryJson.at(tick++))
+
+    val exports = mutableListOf<Pair<String, TelemetryExportFormat>>()
+
+    override fun export(outPath: String, format: TelemetryExportFormat): XeStatus {
+        exports += outPath to format
+        return XeStatus.OK
+    }
+}
+
+class FakeInputEventBridge : InputEventBridge {
+    val keys = mutableListOf<Triple<Int, Int, Boolean>>()
+    val motions = mutableListOf<MotionAxes>()
+
+    override fun pushKey(playerIdx: Int, keyCode: Int, pressed: Boolean): XeStatus {
+        keys += Triple(playerIdx, keyCode, pressed)
+        return XeStatus.OK
+    }
+
+    override fun pushMotion(playerIdx: Int, deviceId: Int, axes: MotionAxes): XeStatus {
+        motions += axes
+        return XeStatus.OK
+    }
 }
 
 class FakeInputConfigBridge : InputConfigBridge {
@@ -121,5 +177,6 @@ object FakeNativeBridges {
         drivers = FakeDriverBridge(),
         telemetry = FakeTelemetryBridge(),
         input = FakeInputConfigBridge(),
+        inputEvents = FakeInputEventBridge(),
     )
 }

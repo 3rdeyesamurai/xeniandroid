@@ -1,10 +1,12 @@
 package com.xenia.fold7.nativebridge
 
+import android.view.Surface
+
 /**
- * Kotlin-side view of the Layer 5 JNI bridges (lifecycle_jni / surface_jni / saf_fd_jni / input_ndk_bridge).
- * The real implementations arrive with Backend M0/M1; until then [com.xenia.fold7.nativebridge.fake] supplies
- * deterministic fakes. Signatures follow docs/architecture/the contracts/ffi markdown files; anything not in the contract is
- * marked PROPOSED and must go through an arch/contract-* branch before native code implements it (AGENTS.md section 3).
+ * Kotlin-side view of the Layer 5 JNI bridges (lifecycle_jni / surface_jni / saf_fd_jni / driver_jni / input_ndk_bridge).
+ * [NativeBridgesFactory.real] adapts Backend's M1-M4 [NativeRuntime] to these interfaces through the injectable
+ * [NativeRuntimeApi]; [com.xenia.fold7.nativebridge.fake] supplies deterministic JVM-safe fakes for unit tests and for
+ * devices where the `.so` cannot load. Signatures follow docs/architecture/contracts/ffi.
  */
 
 /** `FoldPosture` from core-runtime-and-memory.md (cxx enum, values are ABI). */
@@ -21,16 +23,28 @@ interface SafVfsBridge {
     fun unregisterFd(uriKey: String): XeStatus
 }
 
-/** Subset of `SurfaceUpdate`; the `ANativeWindow*` is obtained by surface_jni.cpp from the SurfaceView, not by Kotlin. */
+/**
+ * `SurfaceUpdate`. [surface] is the SurfaceView's `Surface` (surface_jni.cpp turns it into the `ANativeWindow*`); null detaches
+ * the window natively. Kotlin never rotates anything: native `currentTransform` is authoritative for pre-rotation.
+ */
 data class SurfaceUpdate(
     val widthPx: Int,
     val heightPx: Int,
     val posture: FoldPosture,
     val flexSplitEnabled: Boolean,
+    val surface: Surface? = null,
 )
 
 /** `xenia-android-runtime` facade (core-runtime-and-memory.md section 1). */
 interface RuntimeBridge {
+    /** `xe_rt_init`. [XeStatus.ALREADY_INITIALIZED] is not an error for callers that only need "is up". */
+    fun init(appPrivateDir: String, cacheDir: String, activeDriverId: String, tuDebugSysmem: Boolean): XeStatus
+
+    fun shutdown(): XeStatus
+
+    /** Writes a diagnostic ZIP (telemetry JSON + runtime info) to [outZipPath]. */
+    fun exportDiagnosticZip(outZipPath: String): XeStatus
+
     fun launchTitle(uriKey: String, overrideToml: String): XeStatus
 
     fun stopTitle(): XeStatus
@@ -67,8 +81,12 @@ data class DriverImportResult(val status: XeStatus, val info: DriverInfo?)
 
 /** `turnip_loader` control-plane (gpu-thermal-and-telemetry.md section 1). */
 interface DriverBridge {
-    /** [zipFd] is a detached fd whose ownership transfers to Rust, same rule as [SafVfsBridge.registerFd]. */
-    fun importZip(zipFd: Int, knownManifestJson: String): DriverImportResult
+    /**
+     * [zipFd] is a detached fd whose ownership transfers to Rust, same rule as [SafVfsBridge.registerFd].
+     * [expectedSha256] empty means "user import, no expected digest" (native reports Unverified); a non-empty value that does
+     * not match the ZIP is rejected natively with [XeStatus.DRIVER_SHA_MISMATCH]; a match is Verified.
+     */
+    fun importZip(zipFd: Int, expectedSha256: String): DriverImportResult
 
     fun list(): List<DriverInfo>
 
@@ -85,11 +103,38 @@ data class HudSnapshotJson(val status: XeStatus, val json: String?)
 
 interface TelemetryBridge {
     fun snapshotHud(): HudSnapshotJson
+
+    /** `xe_tel_export` to [outPath] in the given format. */
+    fun export(outPath: String, format: TelemetryExportFormat): XeStatus
 }
 
+/** `xe_tel_export` format byte. */
+enum class TelemetryExportFormat(val code: Int) { Json(0), Csv(1) }
+
+/** Gamepad events to `input_mapper` (`xe_input_push_key` / `xe_input_push_motion`). */
+interface InputEventBridge {
+    fun pushKey(playerIdx: Int, keyCode: Int, pressed: Boolean): XeStatus
+
+    fun pushMotion(playerIdx: Int, deviceId: Int, axes: MotionAxes): XeStatus
+}
+
+/** The twelve raw axes of `XeRawMotionAxes`, in the units Android reports them (sticks -1..1, y down positive). */
+data class MotionAxes(
+    val lx: Float,
+    val ly: Float,
+    val rx: Float,
+    val ry: Float,
+    val ltrigger: Float,
+    val rtrigger: Float,
+    val brake: Float,
+    val gas: Float,
+    val hatX: Float,
+    val hatY: Float,
+)
+
 /**
- * PROPOSED - not in the FFI contract. `input_mapper` has `xe_input_push_*` / `xe_input_poll_state` only; nothing lets the
- * shell push remapped bindings or deadzone curves (FR-INP-3, FR-INP-5). See the M0 report for the contract request.
+ * Pushes remapped bindings and the deadzone to `input_mapper` (`xe_input_set_mapping` / `xe_input_set_deadzone`, M2 `input_jni`).
+ * The native deadzone is one radial value per player, so the stick deadzones are folded into one (see the real adapter).
  */
 interface InputConfigBridge {
     fun applyConfig(config: com.xenia.fold7.input.InputConfig): XeStatus
@@ -102,4 +147,12 @@ data class NativeBridges(
     val drivers: DriverBridge,
     val telemetry: TelemetryBridge,
     val input: InputConfigBridge,
+    val inputEvents: InputEventBridge = NoopInputEventBridge,
 )
+
+/** Used where no native input path exists (fakes in unit tests). */
+object NoopInputEventBridge : InputEventBridge {
+    override fun pushKey(playerIdx: Int, keyCode: Int, pressed: Boolean): XeStatus = XeStatus.NOT_INITIALIZED
+
+    override fun pushMotion(playerIdx: Int, deviceId: Int, axes: MotionAxes): XeStatus = XeStatus.NOT_INITIALIZED
+}

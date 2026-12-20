@@ -27,8 +27,8 @@ class TelemetrySnapshotParserTest {
         assertEquals(16384, s.hostPageSizeBytes)
         assertEquals("Verified", s.driverStatus)
         assertEquals("AAudioExclusiveLowLatency", s.audioMode)
-        assertEquals(33.4f, s.frameTimeP95Ms, 0.001f)
-        assertEquals(0.985f, s.pipelineCacheHitRate, 0.0001f)
+        assertEquals(33.4f, s.frameTimeP95Ms!!, 0.001f)
+        assertEquals(0.985f, s.pipelineCacheHitRate!!, 0.0001f)
         assertEquals(ThermalTier.Cool, s.thermalTier)
         assertEquals(30, s.adpfTargetFps)
         assertFalse("sample is host_simulated", s.isOnDeviceMeasured)
@@ -133,6 +133,8 @@ class TelemetrySnapshotParserTest {
                 1 -> HudSnapshotJson(XeStatus.OK, "garbage")
                 else -> HudSnapshotJson(XeStatus.OK, MockTelemetryJson.at(1))
             }
+
+            override fun export(outPath: String, format: com.xenia.fold7.nativebridge.TelemetryExportFormat) = XeStatus.OK
         }
         val results = NativeTelemetrySource(bridge, pollIntervalMs = 0).snapshots().take(3).toList()
         assertTrue((results[0] as TelemetryParseResult.Failure).reason.contains("RING_EMPTY"))

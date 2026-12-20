@@ -1,30 +1,5 @@
 package com.xenia.fold7.nativebridge
 
-/**
- * Narrow seam over [NativeRuntime] (:emulator-core, M0 Kotlin -> JNI -> Rust link). Exists so the probe is testable on the JVM,
- * where `libxenia_android_core.so` is not loadable. Only a real device/instrumented run exercises [JniNativeRuntimeApi].
- */
-interface NativeRuntimeApi {
-    fun hello(): String
-
-    fun hostPageSizeBytes(): Long
-
-    fun telemetryHeaderSizeBytes(): Long
-
-    fun telemetrySlotSizeBytes(): Long
-}
-
-/** Delegates to the JNI facade. Touching [NativeRuntime] loads the `.so`; that is why this is only ever called inside the probe. */
-object JniNativeRuntimeApi : NativeRuntimeApi {
-    override fun hello(): String = NativeRuntime.helloFromRust()
-
-    override fun hostPageSizeBytes(): Long = NativeRuntime.hostPageSizeBytes()
-
-    override fun telemetryHeaderSizeBytes(): Long = NativeRuntime.telemetryHeaderSizeBytes()
-
-    override fun telemetrySlotSizeBytes(): Long = NativeRuntime.telemetrySlotSizeBytes()
-}
-
 /** Result of one probe of the native runtime. Values are read from native code, never synthesized (AGENTS.md section 7). */
 sealed interface NativeRuntimeDiagnostics {
     /** The library loaded and every call returned. [warnings] lists values that disagree with the contract constants. */
