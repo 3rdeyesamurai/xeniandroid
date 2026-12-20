@@ -1,0 +1,125 @@
+package com.xenia.fold7.nativebridge.fake
+
+import com.xenia.fold7.input.InputConfig
+import com.xenia.fold7.nativebridge.DriverBridge
+import com.xenia.fold7.nativebridge.DriverImportResult
+import com.xenia.fold7.nativebridge.DriverInfo
+import com.xenia.fold7.nativebridge.DriverVerifyStatus
+import com.xenia.fold7.nativebridge.HudSnapshotJson
+import com.xenia.fold7.nativebridge.InputConfigBridge
+import com.xenia.fold7.nativebridge.NativeBridges
+import com.xenia.fold7.nativebridge.RuntimeBridge
+import com.xenia.fold7.nativebridge.SafVfsBridge
+import com.xenia.fold7.nativebridge.SurfaceUpdate
+import com.xenia.fold7.nativebridge.TelemetryBridge
+import com.xenia.fold7.nativebridge.XeStatus
+import com.xenia.fold7.telemetry.MockTelemetryJson
+import com.xenia.fold7.nativebridge.isOk
+
+/**
+ * In-memory stand-ins used until Backend's JNI bridges land (M0 requirement). They record calls so tests can assert
+ * contract behaviour, and never touch real file descriptors or native code.
+ */
+class FakeSafVfsBridge(var registerStatus: XeStatus = XeStatus.OK) : SafVfsBridge {
+    data class Registration(val uriKey: String, val fd: Int, val sizeBytes: Long)
+
+    val registrations = mutableListOf<Registration>()
+    val unregistered = mutableListOf<String>()
+
+    override fun registerFd(uriKey: String, detachedFd: Int, sizeBytes: Long): XeStatus {
+        registrations += Registration(uriKey, detachedFd, sizeBytes)
+        return registerStatus
+    }
+
+    override fun unregisterFd(uriKey: String): XeStatus {
+        unregistered += uriKey
+        return XeStatus.OK
+    }
+}
+
+class FakeRuntimeBridge : RuntimeBridge {
+    val surfaceUpdates = mutableListOf<SurfaceUpdate>()
+    val thermalModeCalls = mutableListOf<Boolean>()
+    var thermalModeStatus: XeStatus = XeStatus.NOT_INITIALIZED
+    var launched: String? = null
+
+    override fun launchTitle(uriKey: String, overrideToml: String): XeStatus {
+        launched = uriKey
+        return XeStatus.OK
+    }
+
+    override fun stopTitle(): XeStatus {
+        launched = null
+        return XeStatus.OK
+    }
+
+    override fun updateSurface(update: SurfaceUpdate): XeStatus {
+        surfaceUpdates += update
+        return XeStatus.OK
+    }
+
+    override fun setThermalMode(enabled: Boolean): XeStatus {
+        thermalModeCalls += enabled
+        return thermalModeStatus
+    }
+}
+
+class FakeDriverBridge : DriverBridge {
+    private val installed = mutableListOf<DriverInfo>()
+    private var imports = 0
+
+    /** Driver ids for which [openVulkan] fails with DriverLoadFailed (to exercise rollback). */
+    val failingDriverIds = mutableSetOf<String>()
+    var nextImportStatus: XeStatus = XeStatus.OK
+    var selected: String? = null
+    var lastSysmemFlag: Boolean? = null
+
+    override fun importZip(zipFd: Int, knownManifestJson: String): DriverImportResult {
+        if (!nextImportStatus.isOk) return DriverImportResult(nextImportStatus, null)
+        imports++
+        // Blank sha256Hex: the fake cannot read the fd; the shell keeps its own streamed digest.
+        val info = DriverInfo("user-import-$imports", "Imported driver #$imports", "", "", DriverVerifyStatus.Unverified, false)
+        installed += info
+        return DriverImportResult(XeStatus.OK, info)
+    }
+
+    override fun list(): List<DriverInfo> = installed.toList()
+
+    override fun selectActive(driverId: String): XeStatus {
+        selected = driverId
+        return XeStatus.OK
+    }
+
+    override fun delete(driverId: String): XeStatus = if (installed.removeAll { it.driverId == driverId }) XeStatus.OK else XeStatus.INVALID_ARG
+
+    override fun openVulkan(driverId: String, nativeLibDir: String, enableSysmemFallback: Boolean): XeStatus {
+        lastSysmemFlag = enableSysmemFallback
+        return if (driverId in failingDriverIds) XeStatus.DRIVER_LOAD_FAILED else XeStatus.OK
+    }
+}
+
+/** Serves [MockTelemetryJson] so the production parser and polling path run end to end. */
+class FakeTelemetryBridge : TelemetryBridge {
+    private var tick = 0L
+
+    override fun snapshotHud(): HudSnapshotJson = HudSnapshotJson(XeStatus.OK, MockTelemetryJson.at(tick++))
+}
+
+class FakeInputConfigBridge : InputConfigBridge {
+    val applied = mutableListOf<InputConfig>()
+
+    override fun applyConfig(config: InputConfig): XeStatus {
+        applied += config
+        return XeStatus.OK
+    }
+}
+
+object FakeNativeBridges {
+    fun create(): NativeBridges = NativeBridges(
+        saf = FakeSafVfsBridge(),
+        runtime = FakeRuntimeBridge(),
+        drivers = FakeDriverBridge(),
+        telemetry = FakeTelemetryBridge(),
+        input = FakeInputConfigBridge(),
+    )
+}
