@@ -44,6 +44,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.xenia.fold7.AppContainer
+import com.xenia.fold7.drivers.DriverBadgeKind
 import com.xenia.fold7.drivers.DriverManagerScreen
 import com.xenia.fold7.drivers.DriverManagerViewModel
 import com.xenia.fold7.emulation.EmulationScreen
@@ -103,7 +104,7 @@ fun XeniaApp(container: AppContainer, callbacks: ShellCallbacks, driverExpectedS
                 LibraryScreen(libraryState, callbacks.onPickGameFolder, library::removeFolder, library::rescan, library::prepareTitle, library::consumeMessage)
             }
             composable(AppDestination.Play.route) {
-                EmulationScreen(hudState, hudState.enabled, posture::setSurfaceAttached)
+                EmulationScreen(hudState, hudState.enabled, posture::setSurfaceAttached, driverBadge = driverState.registry.active?.let(DriverBadgeKind::of))
             }
             composable(AppDestination.Drivers.route) {
                 DriverManagerScreen(

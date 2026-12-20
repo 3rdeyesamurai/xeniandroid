@@ -16,6 +16,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
+import com.xenia.fold7.drivers.DriverBadgeKind
 import com.xenia.fold7.fold.ViewportFit
 import com.xenia.fold7.nativebridge.FoldPosture
 import com.xenia.fold7.telemetry.HudOverlay
@@ -33,6 +34,7 @@ fun EmulationScreen(
     hudEnabled: Boolean,
     onSurfaceAttached: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
+    driverBadge: DriverBadgeKind? = null,
 ) {
     DisposableEffect(Unit) {
         onSurfaceAttached(true)
@@ -42,7 +44,7 @@ fun EmulationScreen(
     // (XeniaApp.FlexShell), so the game and HUD stay in the top viewport line of sight and the controls live below the band.
     Box(modifier.fillMaxSize().background(Color.Black)) {
         GameViewport(Modifier.fillMaxSize())
-        if (hudEnabled) HudOverlay(hud, Modifier.align(Alignment.TopStart).padding(LocalDesignTokens.current.spacing.sm.dp))
+        if (hudEnabled) HudOverlay(hud, Modifier.align(Alignment.TopStart).padding(LocalDesignTokens.current.spacing.sm.dp), driverBadge)
     }
 }
 
