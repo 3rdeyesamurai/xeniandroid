@@ -21,6 +21,8 @@ import com.xenia.fold7.library.DocumentsContractLister
 import com.xenia.fold7.library.LibraryViewModel
 import com.xenia.fold7.library.SafFdHandoff
 import com.xenia.fold7.nativebridge.NativeBridges
+import com.xenia.fold7.nativebridge.NativeDiagnosticsViewModel
+import com.xenia.fold7.nativebridge.NativeRuntimeProbe
 import com.xenia.fold7.nativebridge.fake.FakeNativeBridges
 import com.xenia.fold7.telemetry.HudViewModel
 import com.xenia.fold7.telemetry.MockTelemetrySource
@@ -30,10 +32,19 @@ import com.xenia.fold7.thermal.ThermalViewModel
 import java.io.InputStream
 
 /**
- * Manual dependency wiring. The only line that changes when Backend's JNI bridges land is [bridges]
- * (and [telemetrySource] switching to `NativeTelemetrySource(bridges.telemetry)`).
+ * Manual dependency wiring. [bridges] stays on in-memory fakes until Backend's M1/M2 JNI endpoints (saf_vfs, turnip_loader,
+ * input_mapper, telemetry_ring stream) exist; only the line that builds it changes then, plus [telemetrySource] switching to
+ * `NativeTelemetrySource(bridges.telemetry)`.
+ *
+ * The one real native link today is :emulator-core's `NativeRuntime` (M0 hello/page-size/telemetry-layout calls). It is probed
+ * through [nativeProbe], which degrades to "unavailable" where the `.so` cannot load (JVM unit tests), and is shown on the
+ * Performance screen so the Kotlin -> JNI -> Rust link is visible on device.
  */
-class AppContainer(private val context: Context, val bridges: NativeBridges = FakeNativeBridges.create()) {
+class AppContainer(
+    private val context: Context,
+    val bridges: NativeBridges = FakeNativeBridges.create(),
+    val nativeProbe: NativeRuntimeProbe = NativeRuntimeProbe(),
+) {
     val store: KeyValueStore = SharedPreferencesKeyValueStore(context)
     val gamepads: GamepadSource = InputManagerGamepadSource(context)
     val telemetrySource: TelemetrySource = MockTelemetrySource()
@@ -51,6 +62,7 @@ class AppContainer(private val context: Context, val bridges: NativeBridges = Fa
         initializer { ThermalViewModel(bridges.runtime, store, BatteryPowerStateSource(context), Build.MANUFACTURER) }
         initializer { ControllerMapperViewModel(store, bridges.input) }
         initializer { HudViewModel(telemetrySource, store) }
+        initializer { NativeDiagnosticsViewModel(nativeProbe) }
     }
 
     fun driverZipSource(uri: Uri): DriverZipSource = UriDriverZipSource(context, uri)

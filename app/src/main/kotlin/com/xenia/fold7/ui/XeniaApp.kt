@@ -31,6 +31,7 @@ import com.xenia.fold7.input.ControllerScreen
 import com.xenia.fold7.library.LibraryScreen
 import com.xenia.fold7.library.LibraryViewModel
 import com.xenia.fold7.nativebridge.FoldPosture
+import com.xenia.fold7.nativebridge.NativeDiagnosticsViewModel
 import com.xenia.fold7.telemetry.HudViewModel
 import com.xenia.fold7.thermal.PerformanceScreen
 import com.xenia.fold7.thermal.ThermalViewModel
@@ -47,6 +48,7 @@ fun XeniaApp(container: AppContainer, callbacks: ShellCallbacks, driverExpectedS
     val thermal = viewModel<ThermalViewModel>(factory = factory)
     val mapper = viewModel<ControllerMapperViewModel>(factory = factory)
     val hud = viewModel<HudViewModel>(factory = factory)
+    val nativeDiagnostics = viewModel<NativeDiagnosticsViewModel>(factory = factory)
 
     val postureState by posture.state.collectAsStateWithLifecycle()
     val libraryState by library.state.collectAsStateWithLifecycle()
@@ -54,6 +56,7 @@ fun XeniaApp(container: AppContainer, callbacks: ShellCallbacks, driverExpectedS
     val thermalState by thermal.state.collectAsStateWithLifecycle()
     val mapperState by mapper.state.collectAsStateWithLifecycle()
     val hudState by hud.state.collectAsStateWithLifecycle()
+    val nativeState by nativeDiagnostics.state.collectAsStateWithLifecycle()
 
     LaunchedEffect(Unit) { container.gamepads.gamepads().collect { mapper.onGamepadsChanged(it) } }
 
@@ -132,6 +135,7 @@ fun XeniaApp(container: AppContainer, callbacks: ShellCallbacks, driverExpectedS
                                 onReenableGuidance = thermal::reenableGuidance,
                                 onHudChange = hud::setEnabled,
                                 onFlexSplitChange = posture::setFlexSplitEnabled,
+                                nativeRuntime = nativeState,
                             )
                         }
                     }

@@ -14,6 +14,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import com.xenia.fold7.nativebridge.NativeRuntimeDiagnostics
 import com.xenia.fold7.ui.components.LabeledSwitch
 import com.xenia.fold7.ui.components.SectionCard
 import com.xenia.fold7.ui.theme.LocalDesignTokens
@@ -29,6 +30,7 @@ fun PerformanceScreen(
     onHudChange: (Boolean) -> Unit,
     onFlexSplitChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
+    nativeRuntime: NativeRuntimeDiagnostics? = null,
 ) {
     val t = LocalDesignTokens.current
     Column(
@@ -75,6 +77,31 @@ fun PerformanceScreen(
                 checked = hudEnabled,
                 onCheckedChange = onHudChange,
             )
+        }
+        NativeRuntimeCard(nativeRuntime)
+    }
+}
+
+/** Live Kotlin -> JNI -> Rust proof (M0). Every value is read from native code; nothing here is simulated. */
+@Composable
+private fun NativeRuntimeCard(diagnostics: NativeRuntimeDiagnostics?) {
+    val onSurface = MaterialTheme.colorScheme.onSurface
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    SectionCard("Native runtime") {
+        when (diagnostics) {
+            null -> Text("Checking native runtime\u2026", color = muted)
+            is NativeRuntimeDiagnostics.Unavailable -> {
+                Text("Native runtime not linked", color = MaterialTheme.colorScheme.error)
+                Text(diagnostics.reason, color = muted)
+            }
+            is NativeRuntimeDiagnostics.Linked -> {
+                Text("Linked: Kotlin \u2192 JNI \u2192 Rust", color = onSurface)
+                Text(diagnostics.banner, style = com.xenia.fold7.ui.theme.MonoStyle, color = onSurface)
+                Text("Host page size: ${diagnostics.hostPageSizeBytes} B (${diagnostics.hostPageSizeBytes / 1024} KiB)", color = onSurface)
+                Text("Telemetry ring header: ${diagnostics.telemetryHeaderSizeBytes} B", color = onSurface)
+                Text("Telemetry slot: ${diagnostics.telemetrySlotSizeBytes} B", color = onSurface)
+                diagnostics.warnings.forEach { Text("Warning: $it", color = MaterialTheme.colorScheme.error) }
+            }
         }
     }
 }
