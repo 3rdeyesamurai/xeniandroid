@@ -7,3 +7,4 @@ publish.workspace = true
 
 [dependencies]
 page_size = { path = "../page_size" }
+writewatch_tracker = { path = "../writewatch_tracker" }

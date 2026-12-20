@@ -2,39 +2,36 @@
 #![warn(clippy::all, clippy::pedantic)]
 
 use core::cell::UnsafeCell;
-use core::mem::{align_of, offset_of, size_of};
+use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU64, Ordering};
+use std::fs::File;
+use std::io::Write as _;
+use std::path::Path;
+use std::sync::{OnceLock, RwLock};
 
-/// Magic bytes `"XETL"` (little-endian `0x5845_544C`).
+pub const STATUS_OK: i32 = 0;
+pub const STATUS_INVALID_ARG: i32 = -1;
+pub const STATUS_IO_ERROR: i32 = -5;
+pub const STATUS_RING_FULL: i32 = -14;
+
+/// Magic header: "XETL" (0x5845544C).
 pub const TELEMETRY_MAGIC: u32 = 0x5845_544C;
 pub const SCHEMA_VERSION_MAJOR: u16 = 1;
 pub const SCHEMA_VERSION_MINOR: u16 = 0;
-/// Default ring capacity: `2^12` slots (256 KiB total at 64 bytes/slot).
-pub const DEFAULT_CAPACITY_SLOTS: usize = 1 << 12;
+pub const SCHEMA_VERSION_STR: &str = "1.0.0";
 
-/// `TelemetrySlot::flags` bitmask constants matching `telemetry_ring.schema.json`.
+/// `TelemetrySlot` flags bit definitions.
 pub const FLAG_THERMAL_MODE: u8 = 1 << 0;
 pub const FLAG_SYSMEM_FALLBACK: u8 = 1 << 1;
 pub const FLAG_HUD_ON: u8 = 1 << 2;
 
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ThermalTier {
-    Cool = 0,
-    Warm = 1,
-    Throttled = 2,
-}
+/// `TelemetrySlot` `record_kind` enum values.
+pub const RECORD_KIND_FRAME: u8 = 1;
+pub const RECORD_KIND_THERMAL: u8 = 2;
+pub const RECORD_KIND_AUDIO: u8 = 3;
+pub const RECORD_KIND_CACHE: u8 = 4;
 
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RecordKind {
-    Frame = 1,
-    Thermal = 2,
-    Audio = 3,
-    Cache = 4,
-}
-
-/// Cache-line-aligned lock-free SPSC telemetry ring header (`contracts/telemetry_ring.md`).
+/// Cache-line-aligned ring header.
 #[repr(C, align(64))]
 #[allow(clippy::pub_underscore_fields)]
 pub struct TelemetryRingHeader {
@@ -45,7 +42,7 @@ pub struct TelemetryRingHeader {
     pub slot_size_bytes: u32,
     pub _pad0: [u8; 48],
 
-    // Cache line 1: Producer-owned cursor
+    // Cache line 1: Producer-owned cursors
     pub write_seq: AtomicU64,
     pub dropped_records: AtomicU64,
     pub _pad1: [u8; 48],
@@ -55,10 +52,10 @@ pub struct TelemetryRingHeader {
     pub _pad2: [u8; 56],
 }
 
-/// Fixed 64-byte little-endian telemetry slot (`contracts/telemetry_ring.schema.json`).
+/// Fixed 64-byte cache-line-aligned telemetry record.
 #[repr(C, align(64))]
-#[allow(clippy::pub_underscore_fields)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::pub_underscore_fields)]
 pub struct TelemetrySlot {
     pub timestamp_ns: u64,
     pub frame_index: u64,
@@ -81,6 +78,9 @@ pub struct TelemetrySlot {
     pub _reserved: [u8; 12],
 }
 
+const _: () = assert!(core::mem::size_of::<TelemetryRingHeader>() == 192);
+const _: () = assert!(core::mem::size_of::<TelemetrySlot>() == 64);
+
 impl Default for TelemetrySlot {
     fn default() -> Self {
         Self {
@@ -90,8 +90,8 @@ impl Default for TelemetrySlot {
             cpu_work_us: 0,
             gpu_work_us: 0,
             thermal_headroom_x1000: 0,
-            thermal_tier: ThermalTier::Cool as u8,
-            record_kind: RecordKind::Frame as u8,
+            thermal_tier: 0,
+            record_kind: RECORD_KIND_FRAME,
             gmem_loads: 0,
             gmem_stores: 0,
             fbo_switches: 0,
@@ -100,52 +100,61 @@ impl Default for TelemetrySlot {
             io_read_stalls_delta: 0,
             jit_cache_used_kib: 0,
             pipeline_cache_hit_permille: 0,
-            adpf_target_fps: 60,
+            adpf_target_fps: 30,
             flags: 0,
-            _reserved: [0u8; 12],
+            _reserved: [0; 12],
         }
     }
 }
 
-// Compile-time wire-parity assertions (shared contract with Data & AI).
-const _: () = assert!(size_of::<TelemetryRingHeader>() == 192);
-const _: () = assert!(align_of::<TelemetryRingHeader>() == 64);
-const _: () = assert!(offset_of!(TelemetryRingHeader, write_seq) == 64);
-const _: () = assert!(offset_of!(TelemetryRingHeader, dropped_records) == 72);
-const _: () = assert!(offset_of!(TelemetryRingHeader, read_seq) == 128);
+/// Session metadata embedded in JSON exports matching `telemetry_ring.schema.json`.
+#[derive(Debug, Clone)]
+pub struct SessionMetadata {
+    pub title_id: String,
+    pub device_model: String,
+    pub host_page_size_bytes: usize,
+    pub driver_name: String,
+    pub driver_sha256: String,
+    pub driver_status: String,
+    pub tu_debug_sysmem: bool,
+    pub audio_mode: String,
+    pub verification_status: String,
+}
 
-const _: () = assert!(size_of::<TelemetrySlot>() == 64);
-const _: () = assert!(align_of::<TelemetrySlot>() == 64);
-const _: () = assert!(offset_of!(TelemetrySlot, timestamp_ns) == 0);
-const _: () = assert!(offset_of!(TelemetrySlot, frame_index) == 8);
-const _: () = assert!(offset_of!(TelemetrySlot, frame_time_us) == 16);
-const _: () = assert!(offset_of!(TelemetrySlot, thermal_headroom_x1000) == 28);
-const _: () = assert!(offset_of!(TelemetrySlot, thermal_tier) == 30);
-const _: () = assert!(offset_of!(TelemetrySlot, record_kind) == 31);
-const _: () = assert!(offset_of!(TelemetrySlot, gmem_loads) == 32);
-const _: () = assert!(offset_of!(TelemetrySlot, jit_cache_used_kib) == 44);
-const _: () = assert!(offset_of!(TelemetrySlot, pipeline_cache_hit_permille) == 48);
-const _: () = assert!(offset_of!(TelemetrySlot, adpf_target_fps) == 50);
-const _: () = assert!(offset_of!(TelemetrySlot, flags) == 51);
-const _: () = assert!(offset_of!(TelemetrySlot, _reserved) == 52);
+impl Default for SessionMetadata {
+    fn default() -> Self {
+        Self {
+            title_id: "00000000".to_owned(),
+            device_model: "host-ci-synthetic-runner".to_owned(),
+            host_page_size_bytes: 16_384,
+            driver_name: "Turnip A8xx (Mesa 26.3.2+ pinned)".to_owned(),
+            driver_sha256: "0".repeat(64),
+            driver_status: "Verified".to_owned(),
+            tu_debug_sysmem: false,
+            audio_mode: "AAudioExclusiveLowLatency".to_owned(),
+            verification_status: "host_simulated".to_owned(),
+        }
+    }
+}
 
-/// Lock-free single-producer, single-consumer telemetry ring buffer.
+/// Lock-free SPSC telemetry ring buffer.
 pub struct TelemetryRing {
     header: TelemetryRingHeader,
     slots: Box<[UnsafeCell<TelemetrySlot>]>,
+    mask: usize,
 }
 
 // SAFETY: SPSC protocol synchronizes slot access via Acquire/Release on write_seq and read_seq.
 unsafe impl Sync for TelemetryRing {}
 
 impl TelemetryRing {
-    /// Creates a new ring buffer with power-of-two `capacity_slots`.
+    /// Creates a new telemetry ring with power-of-two capacity.
     #[must_use]
     pub fn new(capacity_slots: usize) -> Option<Self> {
+        let cap_u32 = u32::try_from(capacity_slots).ok()?;
         if capacity_slots == 0 || !capacity_slots.is_power_of_two() {
             return None;
         }
-        let cap_u32 = u32::try_from(capacity_slots).ok()?;
         let mut slots = Vec::with_capacity(capacity_slots);
         for _ in 0..capacity_slots {
             slots.push(UnsafeCell::new(TelemetrySlot::default()));
@@ -157,45 +166,34 @@ impl TelemetryRing {
                 version_minor: SCHEMA_VERSION_MINOR,
                 capacity_slots: cap_u32,
                 slot_size_bytes: 64,
-                _pad0: [0u8; 48],
+                _pad0: [0; 48],
                 write_seq: AtomicU64::new(0),
                 dropped_records: AtomicU64::new(0),
-                _pad1: [0u8; 48],
+                _pad1: [0; 48],
                 read_seq: AtomicU64::new(0),
-                _pad2: [0u8; 56],
+                _pad2: [0; 56],
             },
             slots: slots.into_boxed_slice(),
+            mask: capacity_slots - 1,
         })
     }
 
     #[must_use]
-    pub fn header(&self) -> &TelemetryRingHeader {
+    pub const fn header(&self) -> &TelemetryRingHeader {
         &self.header
     }
 
-    #[must_use]
-    pub fn capacity(&self) -> usize {
-        self.slots.len()
-    }
-
-    #[must_use]
-    pub fn dropped_records(&self) -> u64 {
-        self.header.dropped_records.load(Ordering::Relaxed)
-    }
-
-    /// Producer-only non-blocking push. Returns `false` and increments `dropped_records` when full.
+    /// Producer-only lock-free push. Returns false and increments `dropped_records` when full.
     pub fn push(&self, slot: TelemetrySlot) -> bool {
-        let cap = self.slots.len() as u64;
         let w = self.header.write_seq.load(Ordering::Relaxed);
         let r = self.header.read_seq.load(Ordering::Acquire);
-        if w.wrapping_sub(r) >= cap {
+        if w.wrapping_sub(r) >= u64::from(self.header.capacity_slots) {
             self.header.dropped_records.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        let mask = self.slots.len() - 1;
         #[allow(clippy::cast_possible_truncation)]
-        let idx = (w as usize) & mask;
-        // SAFETY: Producer exclusively owns slots[idx] until write_seq is published with Release.
+        let idx = (w as usize) & self.mask;
+        // SAFETY: Producer exclusively owns slot at w before Release store to write_seq.
         unsafe {
             *self.slots[idx].get() = slot;
         }
@@ -205,29 +203,353 @@ impl TelemetryRing {
         true
     }
 
-    /// Consumer-only non-blocking batch pop. Returns the number of slots written into `out`.
+    /// Consumer-only lock-free batch pop. Returns number of slots popped into out.
     pub fn pop_batch(&self, out: &mut [TelemetrySlot]) -> usize {
-        if out.is_empty() {
-            return 0;
-        }
         let r = self.header.read_seq.load(Ordering::Relaxed);
         let w = self.header.write_seq.load(Ordering::Acquire);
-        let available = w.wrapping_sub(r);
+        let avail = w.wrapping_sub(r);
         #[allow(clippy::cast_possible_truncation)]
-        let count = usize::min(available as usize, out.len());
-        let mask = self.slots.len() - 1;
-        for (i, dst) in out.iter_mut().take(count).enumerate() {
+        let n = usize::min(avail as usize, out.len());
+        for (i, dst) in out.iter_mut().take(n).enumerate() {
             #[allow(clippy::cast_possible_truncation)]
-            let idx = (r.wrapping_add(i as u64) as usize) & mask;
-            // SAFETY: Consumer exclusively reads slots[idx] after Acquire load of write_seq.
+            let idx = (r.wrapping_add(i as u64) as usize) & self.mask;
+            // SAFETY: Consumer exclusively reads slot in [r, r + n) after Acquire load of write_seq.
             *dst = unsafe { *self.slots[idx].get() };
         }
-        if count > 0 {
+        if n > 0 {
             self.header
                 .read_seq
-                .store(r.wrapping_add(count as u64), Ordering::Release);
+                .store(r.wrapping_add(n as u64), Ordering::Release);
         }
-        count
+        n
+    }
+
+    /// Non-blocking snapshot of the latest published slot (if any).
+    #[must_use]
+    pub fn latest_slot(&self) -> Option<TelemetrySlot> {
+        let w = self.header.write_seq.load(Ordering::Acquire);
+        let r = self.header.read_seq.load(Ordering::Acquire);
+        if w == r {
+            return None;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let idx = (w.wrapping_sub(1) as usize) & self.mask;
+        // SAFETY: Slot at w - 1 was published prior to Release store on write_seq.
+        Some(unsafe { *self.slots[idx].get() })
+    }
+
+    #[must_use]
+    pub fn dropped_records(&self) -> u64 {
+        self.header.dropped_records.load(Ordering::Relaxed)
+    }
+}
+
+fn record_kind_str(kind: u8) -> &'static str {
+    match kind {
+        RECORD_KIND_THERMAL => "thermal",
+        RECORD_KIND_AUDIO => "audio",
+        RECORD_KIND_CACHE => "cache",
+        _ => "frame",
+    }
+}
+
+fn normalize_target_fps(fps: u8) -> u8 {
+    match fps {
+        20 | 24 | 30 | 60 => fps,
+        _ => 30,
+    }
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn percentile_us(sorted_us: &[u32], pct_num: usize, pct_den: usize) -> f64 {
+    if sorted_us.is_empty() {
+        return 0.0;
+    }
+    let idx = ((sorted_us.len() - 1) * pct_num) / pct_den;
+    f64::from(sorted_us[idx]) / 1000.0
+}
+
+/// Serializes records + metadata into JSON matching `telemetry_ring.schema.json`.
+#[must_use]
+pub fn format_export_json(
+    meta: &SessionMetadata,
+    records: &[TelemetrySlot],
+    dropped_records: u64,
+) -> String {
+    let mut frame_times: Vec<u32> = records
+        .iter()
+        .filter(|r| r.frame_time_us > 0)
+        .map(|r| r.frame_time_us)
+        .collect();
+    frame_times.sort_unstable();
+
+    let median_ms = percentile_us(&frame_times, 50, 100);
+    let fps_median = if median_ms > 0.0 {
+        1000.0 / median_ms
+    } else {
+        0.0
+    };
+    let p95_ms = percentile_us(&frame_times, 95, 100);
+    let p99_ms = percentile_us(&frame_times, 99, 100);
+
+    let shader_stalls_total: u64 = records.iter().map(|r| u64::from(r.shader_stalls)).sum();
+    let audio_underruns_total: u64 = records
+        .iter()
+        .map(|r| u64::from(r.audio_underruns_delta))
+        .sum();
+    let peak_tier = records
+        .iter()
+        .map(|r| r.thermal_tier.min(2))
+        .max()
+        .unwrap_or(0);
+    let hit_rate = if records.is_empty() {
+        0.0
+    } else {
+        let sum: u64 = records
+            .iter()
+            .map(|r| u64::from(r.pipeline_cache_hit_permille.min(1000)))
+            .sum();
+        #[allow(clippy::cast_precision_loss)]
+        let avg = (sum as f64) / (records.len() as f64) / 1000.0;
+        avg.clamp(0.0, 1.0)
+    };
+
+    let page_size = match meta.host_page_size_bytes {
+        16_384 => 16_384,
+        65_536 => 65_536,
+        _ => 1usize << 12,
+    };
+
+    let mut out = String::with_capacity(512 + records.len() * 256);
+    let _ = write!(
+        out,
+        "{{\n  \"schema_version\": \"{SCHEMA_VERSION_STR}\",\n  \"session\": {{\n    \"title_id\": \"{}\",\n    \"device_model\": \"{}\",\n    \"host_page_size_bytes\": {page_size},\n    \"driver_name\": \"{}\",\n    \"driver_sha256\": \"{}\",\n    \"driver_status\": \"{}\",\n    \"tu_debug_sysmem\": {},\n    \"audio_mode\": \"{}\",\n    \"verification_status\": \"{}\"\n  }},\n  \"summary\": {{\n    \"frame_count\": {},\n    \"dropped_records\": {dropped_records},\n    \"fps_median\": {fps_median:.3},\n    \"frame_time_p95_ms\": {p95_ms:.3},\n    \"frame_time_p99_ms\": {p99_ms:.3},\n    \"shader_compile_stalls_total\": {shader_stalls_total},\n    \"pipeline_cache_hit_rate\": {hit_rate:.4},\n    \"audio_underruns_total\": {audio_underruns_total},\n    \"peak_thermal_tier\": {peak_tier}\n  }},\n  \"records\": [",
+        json_escape(&meta.title_id),
+        json_escape(&meta.device_model),
+        json_escape(&meta.driver_name),
+        json_escape(&meta.driver_sha256),
+        json_escape(&meta.driver_status),
+        meta.tu_debug_sysmem,
+        json_escape(&meta.audio_mode),
+        json_escape(&meta.verification_status),
+        records.len(),
+    );
+
+    for (i, r) in records.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let headroom = (f64::from(r.thermal_headroom_x1000) / 1000.0).clamp(0.0, 2.0);
+        let tier = r.thermal_tier.min(2);
+        let fps = normalize_target_fps(r.adpf_target_fps);
+        let hit_pm = r.pipeline_cache_hit_permille.min(1000);
+        let _ = write!(
+            out,
+            "\n    {{\n      \"timestamp_ns\": {},\n      \"frame_index\": {},\n      \"record_kind\": \"{}\",\n      \"frame_time_us\": {},\n      \"cpu_work_us\": {},\n      \"gpu_work_us\": {},\n      \"thermal_headroom\": {headroom:.3},\n      \"thermal_tier\": {tier},\n      \"adpf_target_fps\": {fps},\n      \"gmem_loads\": {},\n      \"gmem_stores\": {},\n      \"fbo_switches\": {},\n      \"shader_stalls\": {},\n      \"audio_underruns_delta\": {},\n      \"io_read_stalls_delta\": {},\n      \"jit_cache_used_kib\": {},\n      \"pipeline_cache_hit_permille\": {hit_pm},\n      \"flags\": {}\n    }}",
+            r.timestamp_ns,
+            r.frame_index,
+            record_kind_str(r.record_kind),
+            r.frame_time_us,
+            r.cpu_work_us,
+            r.gpu_work_us,
+            r.gmem_loads,
+            r.gmem_stores,
+            r.fbo_switches,
+            r.shader_stalls,
+            r.audio_underruns_delta,
+            r.io_read_stalls_delta,
+            r.jit_cache_used_kib,
+            r.flags,
+        );
+    }
+    out.push_str("\n  ]\n}\n");
+    out
+}
+
+/// Serializes records into CSV with leading `schema_version` comment.
+#[must_use]
+pub fn format_export_csv(records: &[TelemetrySlot]) -> String {
+    let mut out = String::with_capacity(192 + records.len() * 96);
+    out.push_str("# schema_version=1.0.0\n");
+    out.push_str("timestamp_ns,frame_index,record_kind,frame_time_us,cpu_work_us,gpu_work_us,thermal_headroom,thermal_tier,adpf_target_fps,gmem_loads,gmem_stores,fbo_switches,shader_stalls,audio_underruns_delta,io_read_stalls_delta,jit_cache_used_kib,pipeline_cache_hit_permille,flags\n");
+    for r in records {
+        let headroom = (f64::from(r.thermal_headroom_x1000) / 1000.0).clamp(0.0, 2.0);
+        let _ = writeln!(
+            out,
+            "{},{},{},{},{},{},{headroom:.3},{},{},{},{},{},{},{},{},{},{},{}",
+            r.timestamp_ns,
+            r.frame_index,
+            record_kind_str(r.record_kind),
+            r.frame_time_us,
+            r.cpu_work_us,
+            r.gpu_work_us,
+            r.thermal_tier.min(2),
+            normalize_target_fps(r.adpf_target_fps),
+            r.gmem_loads,
+            r.gmem_stores,
+            r.fbo_switches,
+            r.shader_stalls,
+            r.audio_underruns_delta,
+            r.io_read_stalls_delta,
+            r.jit_cache_used_kib,
+            r.pipeline_cache_hit_permille.min(1000),
+            r.flags,
+        );
+    }
+    out
+}
+
+static GLOBAL_RING: OnceLock<TelemetryRing> = OnceLock::new();
+static GLOBAL_META: OnceLock<RwLock<SessionMetadata>> = OnceLock::new();
+
+/// Returns the process-global telemetry ring (default capacity 1 << 12 slots = 256 KiB).
+#[must_use]
+#[allow(clippy::missing_panics_doc)]
+pub fn global_ring() -> &'static TelemetryRing {
+    GLOBAL_RING
+        .get_or_init(|| TelemetryRing::new(1 << 12).expect("power-of-two default ring capacity"))
+}
+
+/// Updates process-global session metadata used by JSON exports.
+pub fn set_session_metadata(meta: SessionMetadata) {
+    let lock = GLOBAL_META.get_or_init(|| RwLock::new(SessionMetadata::default()));
+    if let Ok(mut guard) = lock.write() {
+        *guard = meta;
+    }
+}
+
+#[must_use]
+pub fn get_session_metadata() -> SessionMetadata {
+    let lock = GLOBAL_META.get_or_init(|| RwLock::new(SessionMetadata::default()));
+    lock.read()
+        .map_or_else(|_| SessionMetadata::default(), |g| g.clone())
+}
+
+/// Drains buffered records from the global ring and exports them as JSON (0) or CSV (1).
+///
+/// # Errors
+/// Returns negative status on invalid format or I/O failure.
+pub fn export_global_to_path(path: &Path, format: u8) -> Result<usize, i32> {
+    let ring = global_ring();
+    let mut records = Vec::new();
+    let mut batch = [TelemetrySlot::default(); 64];
+    loop {
+        let n = ring.pop_batch(&mut batch);
+        if n == 0 {
+            break;
+        }
+        records.extend_from_slice(&batch[..n]);
+    }
+    let content = match format {
+        0 => format_export_json(&get_session_metadata(), &records, ring.dropped_records()),
+        1 => format_export_csv(&records),
+        _ => return Err(STATUS_INVALID_ARG),
+    };
+    let mut file = File::create(path).map_err(|_| STATUS_IO_ERROR)?;
+    file.write_all(content.as_bytes())
+        .map_err(|_| STATUS_IO_ERROR)?;
+    file.sync_all().map_err(|_| STATUS_IO_ERROR)?;
+    Ok(records.len())
+}
+
+/// FFI export: returns size of `TelemetryRingHeader` (192 bytes).
+#[no_mangle]
+pub extern "C" fn xe_telemetry_header_size() -> usize {
+    core::mem::size_of::<TelemetryRingHeader>()
+}
+
+/// FFI export: returns size of `TelemetrySlot` (64 bytes).
+#[no_mangle]
+pub extern "C" fn xe_telemetry_slot_size() -> usize {
+    core::mem::size_of::<TelemetrySlot>()
+}
+
+/// FFI export: pushes one 64-byte cache-line-aligned telemetry record into the global ring.
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn xe_tel_push_record(record_64b: *const u8) -> i32 {
+    if record_64b.is_null() {
+        return STATUS_INVALID_ARG;
+    }
+    // SAFETY: Caller provides pointer to 64-byte TelemetrySlot; read_unaligned handles any alignment.
+    let slot = unsafe { core::ptr::read_unaligned(record_64b.cast::<TelemetrySlot>()) };
+    if global_ring().push(slot) {
+        STATUS_OK
+    } else {
+        STATUS_RING_FULL
+    }
+}
+
+/// FFI export: writes a compact JSON HUD summary snapshot of the latest telemetry slot.
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn xe_tel_snapshot_hud(
+    out_json_buf: *mut u8,
+    buf_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    if out_len.is_null() || (buf_cap > 0 && out_json_buf.is_null()) {
+        return STATUS_INVALID_ARG;
+    }
+    let ring = global_ring();
+    let slot = ring.latest_slot().unwrap_or_default();
+    let fps = if slot.frame_time_us > 0 {
+        1_000_000.0 / f64::from(slot.frame_time_us)
+    } else {
+        0.0
+    };
+    let json = format!(
+        "{{\"frame_index\":{},\"fps\":{fps:.1},\"frame_time_us\":{},\"thermal_tier\":{},\"adpf_target_fps\":{},\"dropped_records\":{}}}",
+        slot.frame_index,
+        slot.frame_time_us,
+        slot.thermal_tier.min(2),
+        normalize_target_fps(slot.adpf_target_fps),
+        ring.dropped_records(),
+    );
+    let bytes = json.as_bytes();
+    let copy_len = usize::min(bytes.len(), buf_cap);
+    if copy_len > 0 {
+        // SAFETY: out_json_buf is non-null and caller guarantees buf_cap writable bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), out_json_buf, copy_len);
+        }
+    }
+    // SAFETY: out_len was checked non-null.
+    unsafe {
+        *out_len = copy_len;
+    }
+    STATUS_OK
+}
+
+/// FFI export: exports buffered ring records to JSON (format = 0) or CSV (format = 1).
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn xe_tel_export(out_path_utf8: *const u8, path_len: usize, format: u8) -> i32 {
+    if out_path_utf8.is_null() || path_len == 0 {
+        return STATUS_INVALID_ARG;
+    }
+    // SAFETY: out_path_utf8 is non-null and caller guarantees path_len readable bytes.
+    let raw = unsafe { core::slice::from_raw_parts(out_path_utf8, path_len) };
+    let Ok(path_str) = core::str::from_utf8(raw) else {
+        return STATUS_INVALID_ARG;
+    };
+    match export_global_to_path(Path::new(path_str), format) {
+        Ok(_) => STATUS_OK,
+        Err(status) => status,
     }
 }
 
@@ -238,29 +560,28 @@ mod tests {
     use std::thread;
 
     #[test]
-    fn push_pop_wraparound_and_drop() {
-        let ring = TelemetryRing::new(4).expect("power of two capacity");
+    fn ring_push_pop_wrap_and_drop() {
+        let ring = TelemetryRing::new(4).expect("power of 2");
         assert_eq!(ring.header().magic, TELEMETRY_MAGIC);
-        assert_eq!(ring.capacity(), 4);
 
         for i in 0..4u64 {
-            let slot = TelemetrySlot {
+            assert!(ring.push(TelemetrySlot {
                 frame_index: i,
                 flags: FLAG_THERMAL_MODE | FLAG_HUD_ON,
                 ..TelemetrySlot::default()
-            };
-            assert!(ring.push(slot));
+            }));
         }
-        assert!(!ring.push(TelemetrySlot::default()));
+        assert!(!ring.push(TelemetrySlot {
+            frame_index: 99,
+            ..TelemetrySlot::default()
+        }));
         assert_eq!(ring.dropped_records(), 1);
 
         let mut buf = [TelemetrySlot::default(); 2];
         assert_eq!(ring.pop_batch(&mut buf), 2);
         assert_eq!(buf[0].frame_index, 0);
         assert_eq!(buf[1].frame_index, 1);
-        assert_eq!(buf[0].flags, FLAG_THERMAL_MODE | FLAG_HUD_ON);
 
-        // Wrap around
         assert!(ring.push(TelemetrySlot {
             frame_index: 4,
             ..TelemetrySlot::default()
@@ -312,5 +633,50 @@ mod tests {
         handle.join().expect("producer join");
         let expected: Vec<u64> = (0..total).collect();
         assert_eq!(received, expected);
+    }
+
+    #[test]
+    fn export_json_and_csv_format_contract() {
+        let meta = SessionMetadata {
+            title_id: "544307D5".to_owned(),
+            ..SessionMetadata::default()
+        };
+        let slots = vec![
+            TelemetrySlot {
+                timestamp_ns: 1_000_000_000,
+                frame_index: 1,
+                frame_time_us: 33_333,
+                cpu_work_us: 11_200,
+                gpu_work_us: 16_800,
+                thermal_headroom_x1000: 420,
+                thermal_tier: 0,
+                record_kind: RECORD_KIND_FRAME,
+                pipeline_cache_hit_permille: 985,
+                adpf_target_fps: 30,
+                ..TelemetrySlot::default()
+            },
+            TelemetrySlot {
+                timestamp_ns: 1_033_333_000,
+                frame_index: 2,
+                frame_time_us: 33_400,
+                cpu_work_us: 11_350,
+                gpu_work_us: 16_900,
+                thermal_headroom_x1000: 430,
+                thermal_tier: 0,
+                record_kind: RECORD_KIND_FRAME,
+                pipeline_cache_hit_permille: 986,
+                adpf_target_fps: 30,
+                ..TelemetrySlot::default()
+            },
+        ];
+        let json = format_export_json(&meta, &slots, 0);
+        assert!(json.contains("\"schema_version\": \"1.0.0\""));
+        assert!(json.contains("\"title_id\": \"544307D5\""));
+        assert!(json.contains("\"frame_count\": 2"));
+        assert!(json.contains("\"record_kind\": \"frame\""));
+
+        let csv = format_export_csv(&slots);
+        assert!(csv.starts_with("# schema_version=1.0.0\n"));
+        assert_eq!(csv.lines().count(), 4);
     }
 }

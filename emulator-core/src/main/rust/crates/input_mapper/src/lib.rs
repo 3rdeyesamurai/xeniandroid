@@ -2,17 +2,255 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(clippy::all, clippy::pedantic)]
 
-/// Applies a symmetric radial deadzone to a normalized axis in `-1.0..=1.0`.
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+/// Maximum simultaneous `XInput` players.
+pub const MAX_PLAYERS: usize = 4;
+
+/// Default radial thumbstick deadzone (15%).
+pub const DEFAULT_DEADZONE: f32 = 0.15;
+
+// `XInput` button bitmask constants.
+pub const XINPUT_DPAD_UP: u32 = 0x0001;
+pub const XINPUT_DPAD_DOWN: u32 = 0x0002;
+pub const XINPUT_DPAD_LEFT: u32 = 0x0004;
+pub const XINPUT_DPAD_RIGHT: u32 = 0x0008;
+pub const XINPUT_START: u32 = 0x0010;
+pub const XINPUT_BACK: u32 = 0x0020;
+pub const XINPUT_LEFT_THUMB: u32 = 0x0040;
+pub const XINPUT_RIGHT_THUMB: u32 = 0x0080;
+pub const XINPUT_LEFT_SHOULDER: u32 = 0x0100;
+pub const XINPUT_RIGHT_SHOULDER: u32 = 0x0200;
+pub const XINPUT_GUIDE: u32 = 0x0400;
+pub const XINPUT_A: u32 = 1 << 12;
+pub const XINPUT_B: u32 = 0x2000;
+pub const XINPUT_X: u32 = 0x4000;
+pub const XINPUT_Y: u32 = 0x8000;
+
+/// Raw Android `AInputEvent` motion axes passed from `input_ndk_bridge.cpp`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct XeRawMotionAxes {
+    pub device_id: i32,
+    pub left_x: f32,
+    pub left_y: f32,
+    pub right_x: f32,
+    pub right_y: f32,
+    pub ltrigger: f32,
+    pub rtrigger: f32,
+    pub brake: f32,
+    pub gas: f32,
+    pub hat_x: f32,
+    pub hat_y: f32,
+}
+
+/// Normalized `XInput` gamepad state polled lock-free by Xenia HID thread.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[allow(clippy::pub_underscore_fields)]
+pub struct XeGamepadState {
+    pub buttons_mask: u32,
+    pub left_trigger: u8,
+    pub right_trigger: u8,
+    pub _pad: [u8; 2],
+    pub thumb_lx: i16,
+    pub thumb_ly: i16,
+    pub thumb_rx: i16,
+    pub thumb_ry: i16,
+}
+
+/// Applies scaled radial deadzone to a 2D stick pair in `[-1.0, 1.0]`.
 #[must_use]
-pub fn apply_deadzone(value: f32, deadzone: f32) -> f32 {
-    let clamped = value.clamp(-1.0, 1.0);
+pub fn apply_radial_deadzone(x: f32, y: f32, deadzone: f32) -> (f32, f32) {
     let dz = deadzone.clamp(0.0, 0.95);
-    let mag = clamped.abs();
-    if mag <= dz {
-        0.0
+    let mag = (x * x + y * y).sqrt();
+    if !mag.is_finite() || mag <= dz {
+        return (0.0, 0.0);
+    }
+    let scaled = ((mag - dz) / (1.0 - dz)).clamp(0.0, 1.0);
+    let factor = scaled / mag;
+    ((x * factor).clamp(-1.0, 1.0), (y * factor).clamp(-1.0, 1.0))
+}
+
+/// Merges `AXIS_LTRIGGER`/`AXIS_BRAKE` or `AXIS_RTRIGGER`/`AXIS_GAS` into `0..=255`.
+#[must_use]
+pub fn merge_trigger_u8(primary: f32, secondary: f32) -> u8 {
+    let p = if primary.is_finite() { primary } else { 0.0 };
+    let s = if secondary.is_finite() {
+        secondary
     } else {
-        let scaled = (mag - dz) / (1.0 - dz);
-        scaled.copysign(clamped)
+        0.0
+    };
+    let v = p.max(s).clamp(0.0, 1.0);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    {
+        (v * 255.0).round() as u8
+    }
+}
+
+/// Converts normalized `[-1.0, 1.0]` axis value to `XInput` `i16`.
+#[must_use]
+pub fn axis_to_i16(v: f32) -> i16 {
+    let clamped = if v.is_finite() {
+        v.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    #[allow(clippy::cast_possible_truncation)]
+    if clamped < 0.0 {
+        (clamped * 32768.0).round().clamp(-32768.0, 0.0) as i16
+    } else {
+        (clamped * 32767.0).round().clamp(0.0, 32767.0) as i16
+    }
+}
+
+/// Maps Android `AKEYCODE_*` constants to `XInput` button bitmasks.
+#[must_use]
+pub const fn map_android_keycode(key_code: i32) -> u32 {
+    match key_code {
+        19 => XINPUT_DPAD_UP,
+        20 => XINPUT_DPAD_DOWN,
+        21 => XINPUT_DPAD_LEFT,
+        22 => XINPUT_DPAD_RIGHT,
+        96 => XINPUT_A,               // AKEYCODE_BUTTON_A
+        97 => XINPUT_B,               // AKEYCODE_BUTTON_B
+        99 => XINPUT_X,               // AKEYCODE_BUTTON_X
+        100 => XINPUT_Y,              // AKEYCODE_BUTTON_Y
+        102 => XINPUT_LEFT_SHOULDER,  // AKEYCODE_BUTTON_L1
+        103 => XINPUT_RIGHT_SHOULDER, // AKEYCODE_BUTTON_R1
+        106 => XINPUT_LEFT_THUMB,     // AKEYCODE_BUTTON_THUMBL
+        107 => XINPUT_RIGHT_THUMB,    // AKEYCODE_BUTTON_THUMBR
+        108 => XINPUT_START,          // AKEYCODE_BUTTON_START
+        109 => XINPUT_BACK,           // AKEYCODE_BUTTON_SELECT
+        110 => XINPUT_GUIDE,          // AKEYCODE_BUTTON_MODE
+        _ => 0,
+    }
+}
+
+struct PlayerSlot {
+    key_buttons: AtomicU32,
+    hat_buttons: AtomicU32,
+    /// Packed triggers and left stick coordinates.
+    triggers_and_left: AtomicU64,
+    right_stick: AtomicU32,
+}
+
+impl PlayerSlot {
+    const fn new() -> Self {
+        Self {
+            key_buttons: AtomicU32::new(0),
+            hat_buttons: AtomicU32::new(0),
+            triggers_and_left: AtomicU64::new(0),
+            right_stick: AtomicU32::new(0),
+        }
+    }
+}
+
+/// Lock-free 4-player gamepad state mapper (`#![forbid(unsafe_code)]`).
+pub struct InputMapper {
+    players: [PlayerSlot; MAX_PLAYERS],
+}
+
+impl InputMapper {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            players: [const { PlayerSlot::new() }; MAX_PLAYERS],
+        }
+    }
+
+    /// Ingests raw `AInputEvent` motion axes for `player_idx`.
+    #[must_use]
+    #[allow(clippy::similar_names)]
+    pub fn push_motion(&self, player_idx: u32, raw: &XeRawMotionAxes) -> bool {
+        let Some(slot) = self.players.get(player_idx as usize) else {
+            return false;
+        };
+        let (lx_f, ly_f) = apply_radial_deadzone(raw.left_x, -raw.left_y, DEFAULT_DEADZONE);
+        let (rx_f, ry_f) = apply_radial_deadzone(raw.right_x, -raw.right_y, DEFAULT_DEADZONE);
+
+        let lt = merge_trigger_u8(raw.ltrigger, raw.brake);
+        let rt = merge_trigger_u8(raw.rtrigger, raw.gas);
+        let lx = u16::from_ne_bytes(axis_to_i16(lx_f).to_ne_bytes());
+        let ly = u16::from_ne_bytes(axis_to_i16(ly_f).to_ne_bytes());
+        let rx = u16::from_ne_bytes(axis_to_i16(rx_f).to_ne_bytes());
+        let ry = u16::from_ne_bytes(axis_to_i16(ry_f).to_ne_bytes());
+
+        let packed_l =
+            u64::from(lt) | (u64::from(rt) << 8) | (u64::from(lx) << 16) | (u64::from(ly) << 32);
+        let packed_r = u32::from(rx) | (u32::from(ry) << 16);
+
+        let mut hat = 0u32;
+        if raw.hat_x < -0.5 {
+            hat |= XINPUT_DPAD_LEFT;
+        } else if raw.hat_x > 0.5 {
+            hat |= XINPUT_DPAD_RIGHT;
+        }
+        if raw.hat_y < -0.5 {
+            hat |= XINPUT_DPAD_UP;
+        } else if raw.hat_y > 0.5 {
+            hat |= XINPUT_DPAD_DOWN;
+        }
+
+        slot.hat_buttons.store(hat, Ordering::Relaxed);
+        slot.triggers_and_left.store(packed_l, Ordering::Release);
+        slot.right_stick.store(packed_r, Ordering::Release);
+        true
+    }
+
+    /// Ingests an Android keycode press/release for `player_idx`.
+    #[must_use]
+    pub fn push_key(&self, player_idx: u32, key_code: i32, pressed: bool) -> bool {
+        let Some(slot) = self.players.get(player_idx as usize) else {
+            return false;
+        };
+        let bit = map_android_keycode(key_code);
+        if bit != 0 {
+            if pressed {
+                slot.key_buttons.fetch_or(bit, Ordering::Release);
+            } else {
+                slot.key_buttons.fetch_and(!bit, Ordering::Release);
+            }
+        }
+        true
+    }
+
+    /// Polls the latest normalized `XeGamepadState` lock-free.
+    #[must_use]
+    pub fn poll_state(&self, player_idx: u32) -> Option<XeGamepadState> {
+        let slot = self.players.get(player_idx as usize)?;
+        let buttons =
+            slot.key_buttons.load(Ordering::Acquire) | slot.hat_buttons.load(Ordering::Relaxed);
+        let packed_l = slot.triggers_and_left.load(Ordering::Acquire);
+        let packed_r = slot.right_stick.load(Ordering::Acquire);
+
+        let lt = (packed_l & 0xFF) as u8;
+        let rt = ((packed_l >> 8) & 0xFF) as u8;
+        #[allow(clippy::cast_possible_truncation)]
+        let lx = i16::from_ne_bytes(((packed_l >> 16) as u16).to_ne_bytes());
+        #[allow(clippy::cast_possible_truncation)]
+        let ly = i16::from_ne_bytes(((packed_l >> 32) as u16).to_ne_bytes());
+        #[allow(clippy::cast_possible_truncation)]
+        let rx = i16::from_ne_bytes((packed_r as u16).to_ne_bytes());
+        #[allow(clippy::cast_possible_truncation)]
+        let ry = i16::from_ne_bytes(((packed_r >> 16) as u16).to_ne_bytes());
+
+        Some(XeGamepadState {
+            buttons_mask: buttons,
+            left_trigger: lt,
+            right_trigger: rt,
+            _pad: [0; 2],
+            thumb_lx: lx,
+            thumb_ly: ly,
+            thumb_rx: rx,
+            thumb_ry: ry,
+        })
+    }
+}
+
+impl Default for InputMapper {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -21,9 +259,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn deadzone_behavior() {
-        assert!((apply_deadzone(0.05, 0.10) - 0.0).abs() < f32::EPSILON);
-        assert!((apply_deadzone(1.0, 0.10) - 1.0).abs() < 1e-6);
-        assert!((apply_deadzone(-1.0, 0.10) + 1.0).abs() < 1e-6);
+    fn deadzone_and_trigger_brake_gas_merge() {
+        assert_eq!(apply_radial_deadzone(0.05, 0.05, 0.15), (0.0, 0.0));
+        let (x, y) = apply_radial_deadzone(1.0, 0.0, 0.15);
+        assert!((x - 1.0).abs() < 1e-6 && y.abs() < 1e-6);
+        assert_eq!(merge_trigger_u8(0.0, 0.5), 128);
+        assert_eq!(merge_trigger_u8(1.0, 0.2), 255);
+    }
+
+    #[test]
+    fn lock_free_motion_key_and_hat_mapping() {
+        let mapper = InputMapper::new();
+        assert!(mapper.push_key(0, 96, true)); // A
+        assert!(mapper.push_key(0, 108, true)); // START
+        assert!(mapper.push_motion(
+            0,
+            &XeRawMotionAxes {
+                device_id: 1,
+                left_x: 1.0,
+                left_y: -1.0, // Android up -> `XInput` +Y
+                right_x: -1.0,
+                right_y: 0.0,
+                ltrigger: 0.0,
+                rtrigger: 0.25,
+                brake: 0.75,
+                gas: 1.0,
+                hat_x: 1.0,
+                hat_y: -1.0,
+            }
+        ));
+        let st = mapper.poll_state(0).expect("player 0");
+        assert_eq!(
+            st.buttons_mask,
+            XINPUT_A | XINPUT_START | XINPUT_DPAD_RIGHT | XINPUT_DPAD_UP
+        );
+        assert_eq!(st.left_trigger, 191);
+        assert_eq!(st.right_trigger, 255);
+        assert!(st.thumb_lx > 20_000);
+        assert!(st.thumb_ly > 20_000);
+        assert_eq!(st.thumb_rx, -32768);
+        assert!(mapper.poll_state(4).is_none());
     }
 }
