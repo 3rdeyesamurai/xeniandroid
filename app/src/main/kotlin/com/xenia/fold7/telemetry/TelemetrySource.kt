@@ -11,23 +11,36 @@ interface TelemetrySource {
     fun snapshots(): Flow<TelemetryParseResult>
 }
 
-/** Polls `xe_tel_snapshot_hud` through the bridge; never touches the emission path of the ring (consumer only). */
+/**
+ * Polls `xe_tel_snapshot_hud` through the bridge; never touches the emission path of the ring (consumer only).
+ * The real native document is the compact latest-slot summary ([NativeHudSnapshotParser]); a document that carries a `session`
+ * object is the full export schema and goes through [TelemetrySnapshotParser], keeping whatever data source it declares.
+ * A link failure becomes a [TelemetryParseResult.Failure] so the HUD collector never crashes.
+ */
 class NativeTelemetrySource(
     private val bridge: TelemetryBridge,
     private val pollIntervalMs: Long = 250,
+    private val sessionInfo: () -> NativeSessionInfo = { NativeSessionInfo.UNKNOWN },
+    private val physicalDevice: Boolean = true,
 ) : TelemetrySource {
     override fun snapshots(): Flow<TelemetryParseResult> = flow {
         while (true) {
-            val result = bridge.snapshotHud()
-            val json = result.json
-            emit(
-                if (!result.status.isOk || json == null) {
-                    TelemetryParseResult.Failure("snapshot unavailable: ${result.status}")
-                } else {
-                    TelemetrySnapshotParser.parse(json)
-                },
-            )
+            emit(pollOnce())
             delay(pollIntervalMs)
+        }
+    }
+
+    internal fun pollOnce(): TelemetryParseResult {
+        val result = try {
+            bridge.snapshotHud()
+        } catch (e: LinkageError) {
+            return TelemetryParseResult.Failure("native telemetry unavailable: ${e.javaClass.simpleName}")
+        }
+        val json = result.json
+        return when {
+            !result.status.isOk || json == null -> TelemetryParseResult.Failure("snapshot unavailable: ${result.status}")
+            json.contains("\"session\"") -> TelemetrySnapshotParser.parse(json)
+            else -> NativeHudSnapshotParser.parse(json, sessionInfo(), physicalDevice)
         }
     }
 }

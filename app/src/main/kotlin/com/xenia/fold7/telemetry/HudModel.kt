@@ -32,7 +32,9 @@ data class HudModel(
         private fun f1(v: Float) = String.format(Locale.ROOT, "%.1f", v)
 
         /** 1% low FPS is derived from the p99 frame time (no contract field): 1000 / p99 ms. */
-        fun onePercentLowFps(frameTimeP99Ms: Float): Float? = if (frameTimeP99Ms > 0f) 1000f / frameTimeP99Ms else null
+        fun onePercentLowFps(frameTimeP99Ms: Float?): Float? = if (frameTimeP99Ms != null && frameTimeP99Ms > 0f) 1000f / frameTimeP99Ms else null
+
+        private const val NA = "n/a"
 
         /**
          * @param driverBadge the active driver's badge from the driver registry, which is authoritative for the label
@@ -53,12 +55,17 @@ data class HudModel(
                 HudPill(if (snapshot.tuDebugSysmem) "SYSMEM" else "GMEM", if (snapshot.tuDebugSysmem) "TU_DEBUG=sysmem" else "default"),
             )
             val details = buildList {
-                add(HudDetail("Frame time p95 / p99", "${f1(snapshot.frameTimeP95Ms)} / ${f1(snapshot.frameTimeP99Ms)} ms"))
+                add(
+                    HudDetail(
+                        "Frame time p95 / p99",
+                        if (snapshot.frameTimeP95Ms == null || snapshot.frameTimeP99Ms == null) NA else "${f1(snapshot.frameTimeP95Ms)} / ${f1(snapshot.frameTimeP99Ms)} ms",
+                    ),
+                )
                 add(HudDetail("ADPF target / actual", "${snapshot.adpfTargetFps} / ${f1(snapshot.fps)} FPS"))
-                add(HudDetail("Thermal headroom", String.format(Locale.ROOT, "%.2f", snapshot.thermalHeadroom)))
-                add(HudDetail("Shader stalls", snapshot.shaderCompileStallsTotal.toString()))
-                add(HudDetail("Pipeline cache hit", String.format(Locale.ROOT, "%.1f%%", snapshot.pipelineCacheHitRate * 100)))
-                add(HudDetail("Audio underruns", "${snapshot.audioUnderrunsTotal} ${snapshot.audioMode}".trim()))
+                add(HudDetail("Thermal headroom", snapshot.thermalHeadroom?.let { String.format(Locale.ROOT, "%.2f", it) } ?: NA))
+                add(HudDetail("Shader stalls", snapshot.shaderCompileStallsTotal?.toString() ?: NA))
+                add(HudDetail("Pipeline cache hit", snapshot.pipelineCacheHitRate?.let { String.format(Locale.ROOT, "%.1f%%", it * 100) } ?: NA))
+                add(HudDetail("Audio underruns", if (snapshot.audioUnderrunsTotal == null) NA else "${snapshot.audioUnderrunsTotal} ${snapshot.audioMode}".trim()))
                 add(HudDetail("Driver", "${snapshot.driverName}, $driverLabel"))
                 add(HudDetail("Page size", "${snapshot.hostPageSizeBytes} B"))
                 if (snapshot.flags != 0) {
