@@ -33,6 +33,12 @@ fun interface ManifestProvider {
     fun readJson(): String
 }
 
+/** Outcome of provisioning one pinned bundled driver (hash the packaged ZIP, then import it into native with the pin). */
+private sealed interface BundledProvision {
+    /** Packaged bytes do not match the manifest pin: the driver is listed as Mismatch and never loaded. */
+    data class DigestMismatch(val actualSha256: String) : BundledProvision
+}
+
 /** An activation waiting for the user's explicit OK because the driver is not Verified (ED lock 5). */
 data class PendingDriverConfirmation(val driverId: String, val displayName: String, val kind: DriverBadgeKind)
 
@@ -54,6 +60,7 @@ class DriverManagerViewModel(
     private val store: KeyValueStore,
     private val nativeLibDir: String,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val bundledAssets: BundledDriverAssets = BundledDriverAssets.None,
 ) : ViewModel() {
     private val manifestJson: String = runCatching { manifestProvider.readJson() }.getOrDefault("")
     private val manifestResult = if (manifestJson.isEmpty()) {
@@ -66,24 +73,98 @@ class DriverManagerViewModel(
     private val _state = MutableStateFlow(DriverManagerUiState())
     val state: StateFlow<DriverManagerUiState> = _state.asStateFlow()
 
+    /** Pinned bundled drivers whose packaged bytes failed the pin; replaced wholesale, read from refresh(). */
+    @Volatile
+    private var provisionFailures: Map<String, BundledProvision.DigestMismatch> = emptyMap()
+
     init {
         refresh()
+        provisionBundled()
     }
 
-    /** Rebuilds the list from native (authoritative) plus the bundled manifest entries, restoring persisted pointers. */
+    /**
+     * Hashes each pinned bundled ZIP and imports it into native with the pin as the expected SHA-256, off the main thread.
+     * The result is visible through [refresh]: a driver is Verified only because native itself hashed the same packaged bytes
+     * and agreed with the pin. A digest mismatch is listed as Mismatch (blocked); a missing asset or native failure is
+     * reported once as a message and the driver is simply not listed (it cannot be selected).
+     */
+    private fun provisionBundled() {
+        val m = manifest ?: return
+        val pinned = m.knownGoodDrivers.filter { it.hasPinnedSha }
+        if (pinned.isEmpty()) return
+        viewModelScope.launch {
+            val problems = withContext(ioDispatcher) {
+                val failures = mutableMapOf<String, BundledProvision.DigestMismatch>()
+                val notes = mutableListOf<String>()
+                for (k in pinned) {
+                    if (bridge.list().any { Sha256.matches(it.sha256Hex, k.zipSha256) }) continue
+                    val actual = try {
+                        bundledAssets.openStream(k.bundledAssetPath)?.use { Sha256.hexOf(it) }
+                    } catch (e: java.io.IOException) {
+                        notes += "Could not read bundled driver ${k.driverId}: ${e.message}"
+                        continue
+                    }
+                    if (actual == null) {
+                        notes += "Bundled driver ${k.driverId} is not packaged in this build"
+                        continue
+                    }
+                    if (!Sha256.matches(actual, k.zipSha256)) {
+                        failures[k.driverId] = BundledProvision.DigestMismatch(actual)
+                        continue
+                    }
+                    val fd = try {
+                        bundledAssets.openDetachedFd(k.bundledAssetPath)
+                    } catch (e: java.io.IOException) {
+                        notes += "Could not open bundled driver ${k.driverId}: ${e.message}"
+                        continue
+                    }
+                    val result = try {
+                        bridge.importZip(fd, k.zipSha256)
+                    } catch (e: UnsatisfiedLinkError) {
+                        notes += "Native driver loader is not available in this build"
+                        continue
+                    }
+                    if (!result.status.isOk || result.info?.status != DriverVerifyStatus.Verified) {
+                        notes += "Bundled driver ${k.driverId} was not accepted by native (${result.status.name})"
+                    }
+                }
+                provisionFailures = failures
+                notes
+            }
+            refresh()
+            maybeActivateBundledDefault()
+            problems.firstOrNull()?.let(::message)
+        }
+    }
+
+    /** First run: mirror native's default (first registered driver) when it is a Verified bundled one; never loads Vulkan. */
+    private fun maybeActivateBundledDefault() {
+        val reg = _state.value.registry
+        if (reg.activeId != null) return
+        val candidate = reg.drivers.firstOrNull { it.isBundled && DriverBadgeKind.of(it) == DriverBadgeKind.Verified } ?: return
+        select(candidate.driverId)
+    }
+
+    /**
+     * Rebuilds the list from native (authoritative) plus bundled manifest entries, restoring persisted pointers.
+     * A native row whose digest equals a pinned manifest digest *and* that native verified is the bundled driver: it takes the
+     * manifest's display name and Mesa commit and is flagged bundled (it cannot be deleted). Verified is never synthesized here.
+     */
     fun refresh() {
-        val native = bridge.list()
-        val bundled = manifest?.knownGoodDrivers.orEmpty()
-            .filter { k -> native.none { it.driverId == k.driverId } }
-            .map { k ->
-                DriverInfo(
-                    driverId = k.driverId,
-                    displayName = k.displayName,
-                    sha256Hex = if (k.hasPinnedSha) k.zipSha256 else "",
-                    mesaCommit = k.mesaMinCommit,
-                    status = if (k.hasPinnedSha) DriverVerifyStatus.Verified else DriverVerifyStatus.Unverified,
-                    isBundled = true,
-                )
+        val known = manifest?.knownGoodDrivers.orEmpty()
+        val native = bridge.list().map { n ->
+            val k = if (n.status == DriverVerifyStatus.Verified) manifest?.findBySha(n.sha256Hex) else null
+            if (k == null) n else n.copy(displayName = k.displayName, mesaCommit = k.mesaMinCommit, isBundled = true)
+        }
+        val bundled = known
+            .filter { k -> native.none { it.driverId == k.driverId || (k.hasPinnedSha && Sha256.matches(it.sha256Hex, k.zipSha256)) } }
+            .mapNotNull { k ->
+                when {
+                    !k.hasPinnedSha -> placeholder(k, "", DriverVerifyStatus.Unverified)
+                    provisionFailures[k.driverId] != null ->
+                        placeholder(k, provisionFailures.getValue(k.driverId).actualSha256, DriverVerifyStatus.Mismatch)
+                    else -> null // pinned but not (yet) verified by native: not listed, cannot be selected or shown as Verified
+                }
             }
         val restored = DriverRegistry(
             sysmemFallback = store.getBoolean(KEY_SYSMEM, manifest?.knownGoodDrivers?.firstOrNull()?.defaultTuDebugSysmem ?: false),
@@ -98,6 +179,15 @@ class DriverManagerViewModel(
             )
         }
     }
+
+    private fun placeholder(k: KnownGoodDriver, sha: String, status: DriverVerifyStatus) = DriverInfo(
+        driverId = k.driverId,
+        displayName = k.displayName,
+        sha256Hex = sha,
+        mesaCommit = k.mesaMinCommit,
+        status = status,
+        isBundled = true,
+    )
 
     fun importZip(source: DriverZipSource, expectedSha256: String? = null) {
         val m = manifest ?: return message("Cannot import: ${(manifestResult as? ManifestParseResult.Failure)?.reason}")
@@ -129,7 +219,8 @@ class DriverManagerViewModel(
             return "Could not open ${source.displayName}: ${e.message}"
         }
         val result = try {
-            bridge.importZip(fd, manifestJson)
+            // Native verifies against this digest: the user's expected value, or the manifest pin when the ZIP is the known-good one.
+            bridge.importZip(fd, expected ?: m.findBySha(sha)?.zipSha256.orEmpty())
         } catch (e: UnsatisfiedLinkError) {
             return "Native driver loader is not available in this build"
         }

@@ -9,29 +9,57 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DriverManifestParserTest {
-    private val bundledAsset = File("src/main/assets/drivers/bundled-turnip-a8xx.manifest.json")
+    private val bundledAsset = File("src/main/assets/drivers/driver-manifest.json")
     private val contractExample = File("../docs/architecture/contracts/examples/bundled-turnip-a8xx.manifest.json")
 
     @Test
-    fun parsesBundledAssetWithPendingPin() {
+    fun parsesBundledAssetWithThePinnedRc08Digest() {
         val result = DriverManifestParser.parse(bundledAsset.readText())
         assertTrue(result.toString(), result is ManifestParseResult.Success)
         val m = (result as ManifestParseResult.Success).manifest
         val d = m.knownGoodDrivers.single()
-        assertEquals("turnip-a8xx-bundled-v1", d.driverId)
+        assertEquals("turnip-a8xx-v26.0.0-rc08", d.driverId)
         assertEquals(listOf(39874, 44838, 46551), d.mesaMergeRequests)
-        assertFalse("pin is still pending", d.hasPinnedSha)
-        assertNull("a pending pin never matches a real digest", m.findBySha("0".repeat(64)))
+        assertTrue("the artifact is pinned", d.hasPinnedSha)
+        assertEquals("27e400a39cae06ac22695d74b837449868f712c679662c5793776bd575eca3bd", d.zipSha256)
+        assertEquals("drivers/turnip-a8xx-pinned.zip", d.bundledAssetPath)
+        assertNotNull(m.findBySha("27e400a39cae06ac22695d74b837449868f712c679662c5793776bd575eca3bd"))
+        assertNull("an unrelated digest never matches", m.findBySha("0".repeat(64)))
         assertEquals(67_108_864L, m.zipSecurityLimits.maxUncompressedBytes)
     }
 
     @Test
-    fun bundledAssetStaysIdenticalToContractExample() {
-        assertEquals(contractExample.readText(), bundledAsset.readText())
+    fun packagedZipHashesToTheManifestPin() {
+        val zip = DriverTestAssets.bundledZip
+        assertTrue("bundled ZIP must be packaged at ${zip.path}", zip.isFile)
+        val actual = zip.inputStream().use { Sha256.hexOf(it) }
+        assertEquals("the packaged bytes must be exactly what the manifest pins", "27e400a39cae06ac22695d74b837449868f712c679662c5793776bd575eca3bd", actual)
     }
 
-    private fun pinned(sha: String) = bundledAsset.readText()
-        .replace("PENDING_M0_ARTIFACT_PIN", sha).replace("pending_m0_artifact_pin", "pinned")
+    @Test
+    fun bundledAssetMatchesContractExampleExceptForThePinnedArtifact() {
+        val asset = (DriverManifestParser.parse(bundledAsset.readText()) as ManifestParseResult.Success).manifest
+        val example = (DriverManifestParser.parse(contractExample.readText()) as ManifestParseResult.Success).manifest
+        assertEquals("zip security limits are contract-owned", example.zipSecurityLimits, asset.zipSecurityLimits)
+        val a = asset.knownGoodDrivers.single()
+        val e = example.knownGoodDrivers.single()
+        assertEquals(e.abi, a.abi)
+        assertEquals(e.entryLibrary, a.entryLibrary)
+        assertEquals(e.mesaMinCommit, a.mesaMinCommit)
+        assertEquals(e.mesaMergeRequests, a.mesaMergeRequests)
+        assertEquals(e.bundledAssetPath, a.bundledAssetPath)
+        assertEquals(e.license, a.license)
+        assertFalse("the contract example still has no pin", e.hasPinnedSha)
+    }
+
+    private fun pinned(sha: String) = DriverTestAssets.pinnedTo(sha)
+
+    @Test
+    fun pendingVariantOfTheAssetIsStillAValidUnpinnedManifest() {
+        val m = (DriverManifestParser.parse(DriverTestAssets.pendingManifest) as ManifestParseResult.Success).manifest
+        assertFalse(m.knownGoodDrivers.single().hasPinnedSha)
+        assertNull(m.findBySha("27e400a39cae06ac22695d74b837449868f712c679662c5793776bd575eca3bd"))
+    }
 
     @Test
     fun pinnedEntryMatchesByShaCaseInsensitively() {
@@ -43,7 +71,7 @@ class DriverManifestParserTest {
 
     @Test
     fun rejectsPinnedStatusWithoutRealDigest() {
-        val bad = bundledAsset.readText().replace("pending_m0_artifact_pin", "pinned")
+        val bad = bundledAsset.readText().replace("27e400a39cae06ac22695d74b837449868f712c679662c5793776bd575eca3bd", "PENDING_M0_ARTIFACT_PIN")
         assertTrue(DriverManifestParser.parse(bad) is ManifestParseResult.Failure)
     }
 

@@ -1,7 +1,6 @@
 package com.xenia.fold7.drivers
 
 import com.xenia.fold7.nativebridge.DriverVerifyStatus
-import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
 import org.junit.Test
@@ -12,8 +11,7 @@ class DriverVerifierTest {
     private val otherSha = Sha256.hexOf("something-else".toByteArray())
 
     private fun manifest(pinnedSha: String?): DriverManifest {
-        val base = File("src/main/assets/drivers/bundled-turnip-a8xx.manifest.json").readText()
-        val text = if (pinnedSha == null) base else base.replace("PENDING_M0_ARTIFACT_PIN", pinnedSha).replace("pending_m0_artifact_pin", "pinned")
+        val text = if (pinnedSha == null) DriverTestAssets.pendingManifest else DriverTestAssets.pinnedTo(pinnedSha)
         return (DriverManifestParser.parse(text) as ManifestParseResult.Success).manifest
     }
 
@@ -21,7 +19,7 @@ class DriverVerifierTest {
     fun verifiedWhenDigestMatchesPinnedEntry() {
         val r = DriverVerifier.classify(goodSha, manifest(goodSha))
         assertEquals(DriverVerifyStatus.Verified, r.status)
-        assertEquals("turnip-a8xx-bundled-v1", r.matchedDriverId)
+        assertEquals("turnip-a8xx-v26.0.0-rc08", r.matchedDriverId)
     }
 
     @Test
@@ -32,7 +30,7 @@ class DriverVerifierTest {
 
     @Test
     fun mismatchWhenClaimingPinnedIdentityWithWrongDigest() {
-        val r = DriverVerifier.classify(otherSha, manifest(goodSha), claimedDriverId = "turnip-a8xx-bundled-v1")
+        val r = DriverVerifier.classify(otherSha, manifest(goodSha), claimedDriverId = "turnip-a8xx-v26.0.0-rc08")
         assertEquals(DriverVerifyStatus.Mismatch, r.status)
     }
 
@@ -44,7 +42,7 @@ class DriverVerifierTest {
 
     @Test
     fun pendingPinIsUnverifiedNotMismatchForTheBundledClaim() {
-        val r = DriverVerifier.classify(otherSha, manifest(null), claimedDriverId = "turnip-a8xx-bundled-v1")
+        val r = DriverVerifier.classify(otherSha, manifest(null), claimedDriverId = "turnip-a8xx-v26.0.0-rc08")
         assertEquals(DriverVerifyStatus.Unverified, r.status)
     }
 
