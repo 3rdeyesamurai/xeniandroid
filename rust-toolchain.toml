@@ -1,0 +1,9 @@
+# Pinned Rust for all shipped code (ADR-0006). 1.94.1 = last LLVM-21 rustc (LLVM 21.1.8), matching NDK r29 Clang 21.0.0,
+# which Cross-Language ThinLTO (-C linker-plugin-lto) requires. Rust >= 1.95 (LLVM 22+) fails to link with
+# "ld.lld: Invalid summary version". Keep in sync with scripts/ci/toolchain-pins.env (checked by ci-local.sh --check-toolchain).
+# Miri is NOT in this file: it needs a dated nightly, run as  cargo +$XENIA_MIRI_TOOLCHAIN miri test  (pin: toolchain-pins.env).
+[toolchain]
+channel = "1.94.1"
+profile = "minimal"
+components = ["rustfmt", "clippy", "rust-src", "llvm-tools"]
+targets = ["aarch64-linux-android"]
