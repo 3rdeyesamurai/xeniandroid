@@ -1,0 +1,63 @@
+"""Host telemetry_ring binary parser, schema validator, and benchmark report generator."""
+
+from xenia_data.telemetry.binary import (
+    HEADER_SIZE_BYTES,
+    MAGIC_XETL,
+    RECORD_KIND_MAP,
+    SLOT_SIZE_BYTES,
+    ParsedRing,
+    SessionMetadata,
+    TelemetryRingError,
+    TelemetryRingHeader,
+    TelemetrySlot,
+    encode_ring,
+    export_csv,
+    export_json_document,
+    export_jsonl,
+    parse_ring_bytes,
+    parse_ring_file,
+)
+from xenia_data.telemetry.report import (
+    BenchmarkReport,
+    ComparisonResult,
+    RegressionFinding,
+    RegressionThresholds,
+    compare_reports,
+    generate_report,
+    render_comparison_markdown,
+    render_report_markdown,
+)
+from xenia_data.telemetry.validator import (
+    TelemetryValidationResult,
+    validate_telemetry_document,
+    validate_telemetry_file,
+)
+
+__all__ = [
+    "HEADER_SIZE_BYTES",
+    "MAGIC_XETL",
+    "RECORD_KIND_MAP",
+    "SLOT_SIZE_BYTES",
+    "BenchmarkReport",
+    "ComparisonResult",
+    "ParsedRing",
+    "RegressionFinding",
+    "RegressionThresholds",
+    "SessionMetadata",
+    "TelemetryRingError",
+    "TelemetryRingHeader",
+    "TelemetrySlot",
+    "TelemetryValidationResult",
+    "compare_reports",
+    "encode_ring",
+    "export_csv",
+    "export_json_document",
+    "export_jsonl",
+    "generate_report",
+    "parse_ring_bytes",
+    "parse_ring_file",
+    "render_comparison_markdown",
+    "render_report_markdown",
+    "validate_telemetry_document",
+    "validate_telemetry_file",
+]

@@ -1,0 +1,46 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "xenia-data"
+version = "0.1.0"
+description = "Xenia Fold 7 APK host telemetry pipeline, config validator, and PGO tooling"
+requires-python = ">=3.11"
+dependencies = [
+    "jsonschema>=4.23.0",
+]
+
+[project.scripts]
+xenia-telemetry = "xenia_data.telemetry.cli:main"
+xenia-config = "xenia_data.config.cli:main"
+xenia-pgo = "xenia_data.pgo.cli:main"
+
+[dependency-groups]
+dev = [
+    "mypy>=1.13.0",
+    "pytest>=8.3.0",
+    "ruff>=0.8.0",
+    "types-jsonschema>=4.23.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/xenia_data"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unreachable = true
+mypy_path = ["src"]

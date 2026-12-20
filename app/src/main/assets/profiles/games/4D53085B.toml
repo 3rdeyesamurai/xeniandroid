@@ -1,0 +1,15 @@
+# Provisional Per-Game Template — Halo: Reach (Title ID: 4D53085B)
+# Per OQ-14 / G2-3: provisional template until user confirms exact Halo: Reach variant from their library.
+
+[Profile]
+title_id = "4D53085B"
+title_name = "Halo: Reach (Provisional Template)"
+provisional = true
+notes = "Provisional template per OQ-14 (confirm exact region/variant Title ID from user library). Unverified on device until Fold 7 sideload."
+
+[GPU]
+vulkan_mid_frame_submission_draws = 1300
+
+[Android]
+target_fps = 30
+tu_debug_sysmem = false
