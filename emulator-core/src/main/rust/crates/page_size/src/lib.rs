@@ -58,8 +58,10 @@ mod sys {
     pub const PROT_EXEC: c_int = 0x4;
     pub const MAP_SHARED: c_int = 0x01;
     pub const MFD_CLOEXEC: u32 = 0x0001;
+    pub const MFD_EXEC: u32 = 0x0010;
 
     pub const EPERM: c_int = 1;
+    pub const EINVAL: c_int = 22;
     pub const ENOMEM: c_int = 12;
     pub const EACCES: c_int = 13;
 
@@ -208,17 +210,33 @@ fn last_errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)
 }
 
+/// Creates a memfd with `MFD_EXEC` so it stays mappable executable under `vm.memfd_noexec`;
+/// kernels older than 6.3 reject the flag with `EINVAL`, so the call is retried without it.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn memfd_create_exec_with_fallback(
+    mut create: impl FnMut(u32) -> Result<i32, i32>,
+) -> Result<i32, i32> {
+    match create(sys::MFD_CLOEXEC | sys::MFD_EXEC) {
+        Err(sys::EINVAL) => create(sys::MFD_CLOEXEC),
+        other => other,
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 impl MemoryOps for OsMemoryOps {
     fn create_memfd(&self, name: &core::ffi::CStr, size_bytes: u64) -> Result<i32, i32> {
         let Ok(len_i64) = i64::try_from(size_bytes) else {
             return Err(sys::ENOMEM);
         };
-        // SAFETY: name is a valid NUL-terminated CStr; MFD_CLOEXEC is a valid Linux memfd flag.
-        let fd = unsafe { sys::memfd_create(name.as_ptr(), sys::MFD_CLOEXEC) };
-        if fd < 0 {
-            return Err(last_errno());
-        }
+        let fd = memfd_create_exec_with_fallback(|flags| {
+            // SAFETY: name is a valid NUL-terminated CStr; flags are valid Linux memfd flags.
+            let fd = unsafe { sys::memfd_create(name.as_ptr(), flags) };
+            if fd < 0 {
+                Err(last_errno())
+            } else {
+                Ok(fd)
+            }
+        })?;
         // SAFETY: fd is a freshly created valid memfd owned by this function.
         let tr = unsafe { sys::ftruncate(fd, len_i64) };
         if tr != 0 {
@@ -642,6 +660,33 @@ mod tests {
         assert_eq!(ops.unmap_calls.load(Ordering::SeqCst), 2);
         assert_eq!(ops.closed_fds.load(Ordering::SeqCst), 1);
         assert_eq!(mapping.memfd, -1);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn memfd_exec_flag_requested_first_and_dropped_on_einval() {
+        let mut seen = Vec::new();
+        let rc = memfd_create_exec_with_fallback(|flags| {
+            seen.push(flags);
+            if flags & sys::MFD_EXEC != 0 {
+                Err(sys::EINVAL)
+            } else {
+                Ok(7)
+            }
+        });
+        assert_eq!(rc, Ok(7));
+        assert_eq!(
+            seen,
+            vec![sys::MFD_CLOEXEC | sys::MFD_EXEC, sys::MFD_CLOEXEC]
+        );
+
+        let mut calls = 0;
+        let rc = memfd_create_exec_with_fallback(|_| {
+            calls += 1;
+            Err(sys::ENOMEM)
+        });
+        assert_eq!(rc, Err(sys::ENOMEM));
+        assert_eq!(calls, 1);
     }
 
     #[cfg(target_os = "linux")]

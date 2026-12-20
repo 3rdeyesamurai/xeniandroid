@@ -263,11 +263,22 @@ impl TelemetryRing {
     }
 
     /// Producer push (lock-free vs consumer; serialized across concurrent producers).
-    /// Returns false and increments `dropped_records` when full.
+    /// Returns false and increments `dropped_records` when full; `latest_slot()` still reflects the slot.
     pub fn push(&self, slot: TelemetrySlot) -> bool {
         let Ok(_pguard) = self.producer_lock.lock() else {
             return false;
         };
+        // Publish atomic seqlock snapshot for latest_slot() (pure atomic, zero UnsafeCell race).
+        // The snapshot is independent of ring occupancy so the HUD keeps updating when nobody drains.
+        let words = pack_slot_words(&slot);
+        let seq = self.latest_seq.load(Ordering::Relaxed);
+        self.latest_seq.store(seq.wrapping_add(1), Ordering::SeqCst);
+        for (dst, &val) in self.latest_words.iter().zip(&words) {
+            dst.store(val, Ordering::Relaxed);
+        }
+        self.latest_seq
+            .store(seq.wrapping_add(2), Ordering::Release);
+
         let w = self.header.write_seq.load(Ordering::Relaxed);
         let r = self.header.read_seq.load(Ordering::Acquire);
         if w.wrapping_sub(r) >= u64::from(self.header.capacity_slots) {
@@ -280,15 +291,6 @@ impl TelemetryRing {
         unsafe {
             *self.slots[idx].get() = slot;
         }
-        // Publish atomic seqlock snapshot for latest_slot() (pure atomic, zero UnsafeCell race).
-        let words = pack_slot_words(&slot);
-        let seq = self.latest_seq.load(Ordering::Relaxed);
-        self.latest_seq.store(seq.wrapping_add(1), Ordering::SeqCst);
-        for (dst, &val) in self.latest_words.iter().zip(&words) {
-            dst.store(val, Ordering::Relaxed);
-        }
-        self.latest_seq
-            .store(seq.wrapping_add(2), Ordering::Release);
 
         self.header
             .write_seq
@@ -684,6 +686,8 @@ mod tests {
             ..TelemetrySlot::default()
         }));
         assert_eq!(ring.dropped_records(), 1);
+        // A full ring still publishes the newest slot for the HUD snapshot.
+        assert_eq!(ring.latest_slot().expect("latest").frame_index, 99);
 
         let mut buf = [TelemetrySlot::default(); 2];
         assert_eq!(ring.pop_batch(&mut buf), 2);

@@ -13,6 +13,21 @@ pub const T2_EXIT_HEADROOM: f32 = 0.85;
 pub const THERMAL_MODE_SHIFT: f32 = 0.10;
 /// Minimum dwell time in a thermal tier before stepping down (30 seconds).
 pub const MIN_DWELL_NS: u64 = 30_000_000_000;
+/// `last_transition_ns` value meaning no tier change has happened yet.
+const NO_TRANSITION: u64 = u64::MAX;
+
+/// Frame-rate ladder: the divisors of the 120 Hz panel from 60 down to 20 fps.
+pub const FPS_LADDER: [u32; 5] = [60, 40, 30, 24, 20];
+
+/// ADPF target work duration in nanoseconds for a ladder rung (`1e9 / fps`, rounded).
+#[must_use]
+pub const fn target_period_ns(fps: u32) -> u64 {
+    if fps == 0 {
+        return 0;
+    }
+    let fps = fps as u64;
+    (1_000_000_000 + fps / 2) / fps
+}
 
 /// Thermal ladder tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,22 +110,24 @@ impl AdpfGovernor {
             degraded_no_athermal: AtomicBool::new(false),
             headroom_bits: AtomicU32::new(0),
             current_tier: AtomicU8::new(0),
-            last_transition_ns: AtomicU64::new(0),
+            last_transition_ns: AtomicU64::new(NO_TRANSITION),
             last_work_ns: AtomicU64::new(0),
             ema_work_ns: AtomicU64::new(0),
         }
     }
 
     pub fn configure(&self, base_target_fps: u32, thermal_mode_enabled: bool) {
-        let fps = match base_target_fps {
-            20 | 24 | 30 | 60 => base_target_fps,
-            _ => 30,
+        let fps = if FPS_LADDER.contains(&base_target_fps) {
+            base_target_fps
+        } else {
+            30
         };
         self.base_target_fps.store(fps, Ordering::Release);
         self.thermal_mode
             .store(thermal_mode_enabled, Ordering::Release);
         self.current_tier.store(0, Ordering::Release);
-        self.last_transition_ns.store(0, Ordering::Release);
+        self.last_transition_ns
+            .store(NO_TRANSITION, Ordering::Release);
     }
 
     pub fn set_thermal_mode(&self, enabled: bool) {
@@ -182,11 +199,15 @@ impl AdpfGovernor {
 
         let cur = self.current_tier();
         let last_ts = self.last_transition_ns.load(Ordering::Acquire);
-        let dwell_elapsed = now_monotonic_ns.saturating_sub(last_ts) >= MIN_DWELL_NS;
+        // Every tier change, in either direction, waits out the dwell since the previous one.
+        let dwell_elapsed =
+            last_ts == NO_TRANSITION || now_monotonic_ns.saturating_sub(last_ts) >= MIN_DWELL_NS;
 
         let next = match cur {
             ThermalTier::Cool => {
-                if headroom >= t2_enter {
+                if !dwell_elapsed {
+                    ThermalTier::Cool
+                } else if headroom >= t2_enter {
                     ThermalTier::Throttled
                 } else if headroom >= t1_enter {
                     ThermalTier::Warm
@@ -195,7 +216,7 @@ impl AdpfGovernor {
                 }
             }
             ThermalTier::Warm => {
-                if headroom >= t2_enter {
+                if headroom >= t2_enter && dwell_elapsed {
                     ThermalTier::Throttled
                 } else if headroom < t1_exit && dwell_elapsed {
                     ThermalTier::Cool
@@ -276,9 +297,11 @@ mod tests {
         assert_eq!(t0_recover.thermal_tier, 0);
         assert_eq!(t0_recover.target_fps, 30);
 
-        // Cross T2 enter (0.95)
+        // Cross T2 enter (0.95) once the dwell since the last change has passed
         gov.update_thermal_headroom(0.96);
-        let t2 = gov.step(25_000_000, 40_000_000_000);
+        let held = gov.step(25_000_000, 40_000_000_000);
+        assert_eq!(held.thermal_tier, 0);
+        let t2 = gov.step(25_000_000, 66_000_000_000);
         assert_eq!(t2.thermal_tier, 2);
         assert_eq!(t2.target_fps, 20);
         assert_eq!(t2.max_worker_threads, 2);
@@ -295,5 +318,61 @@ mod tests {
         let t = gov.step(16_000_000, 2_000_000_000);
         assert_eq!(t.thermal_tier, 1);
         assert_eq!(t.target_fps, 24);
+    }
+
+    #[test]
+    fn frame_rate_ladder_and_target_periods_match_120hz_divisors() {
+        for fps in FPS_LADDER {
+            assert_eq!(120 % fps, 0);
+        }
+        let periods: Vec<u64> = FPS_LADDER.iter().map(|&f| target_period_ns(f)).collect();
+        assert_eq!(
+            periods,
+            [16_666_667, 25_000_000, 33_333_333, 41_666_667, 50_000_000]
+        );
+        for fps in FPS_LADDER {
+            let gov = AdpfGovernor::new(30, false);
+            gov.configure(fps, false);
+            gov.update_thermal_headroom(0.0);
+            assert_eq!(gov.step(1, 1).target_fps, fps);
+        }
+        let gov = AdpfGovernor::new(30, false);
+        gov.configure(15, false);
+        assert_eq!(gov.step(1, 1).target_fps, 30);
+    }
+
+    #[test]
+    fn thermal_thresholds_match_w5() {
+        assert!((T1_ENTER_HEADROOM - 0.80).abs() < f32::EPSILON);
+        assert!((T1_EXIT_HEADROOM - 0.70).abs() < f32::EPSILON);
+        assert_eq!(MIN_DWELL_NS, 30_000_000_000);
+        assert!((T1_ENTER_HEADROOM - THERMAL_MODE_SHIFT - T1_EXIT_HEADROOM).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn tier_changes_are_never_closer_than_the_dwell() {
+        // Sweep headroom up and down in 1 s steps; record the time of every tier change.
+        let gov = AdpfGovernor::new(60, false);
+        let mut changes = Vec::new();
+        let mut prev = 0u8;
+        for sec in 0..600u64 {
+            #[allow(clippy::cast_precision_loss)]
+            let phase = (sec % 120) as f32 / 120.0;
+            let headroom = if phase < 0.5 {
+                phase * 2.2
+            } else {
+                (1.0 - phase) * 2.2
+            };
+            gov.update_thermal_headroom(headroom);
+            let tier = gov.step(16_000_000, sec * 1_000_000_000).thermal_tier;
+            if tier != prev {
+                changes.push(sec);
+                prev = tier;
+            }
+        }
+        assert!(changes.len() >= 4);
+        for pair in changes.windows(2) {
+            assert!(pair[1] - pair[0] >= 30, "changes at {pair:?}");
+        }
     }
 }
