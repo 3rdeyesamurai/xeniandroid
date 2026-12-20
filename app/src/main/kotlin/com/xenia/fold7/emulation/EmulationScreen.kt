@@ -11,6 +11,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -72,6 +74,9 @@ fun postureLabel(p: FoldPosture): String = when (p) {
 /** Letterboxed 16:9 box holding the Vulkan `SurfaceView`; its `Surface` goes to native via [onSurface]. */
 @Composable
 private fun GameViewport(modifier: Modifier, onSurface: (Surface?) -> Unit) {
+    // The SurfaceView factory runs once, so its callbacks must always reach the latest lambda (a stale capture would
+    // hand Surfaces to a previous ViewModel/bridge after recomposition).
+    val currentOnSurface by rememberUpdatedState(onSurface)
     BoxWithConstraints(modifier, contentAlignment = Alignment.Center) {
         val density = LocalDensity.current
         val rect = ViewportFit.fit(
@@ -92,11 +97,11 @@ private fun GameViewport(modifier: Modifier, onSurface: (Surface?) -> Unit) {
                     SurfaceView(ctx).apply {
                         holder.addCallback(
                             object : SurfaceHolder.Callback {
-                                override fun surfaceCreated(h: SurfaceHolder) = onSurface(h.surface)
+                                override fun surfaceCreated(h: SurfaceHolder) = currentOnSurface(h.surface)
 
-                                override fun surfaceChanged(h: SurfaceHolder, format: Int, width: Int, height: Int) = onSurface(h.surface)
+                                override fun surfaceChanged(h: SurfaceHolder, format: Int, width: Int, height: Int) = currentOnSurface(h.surface)
 
-                                override fun surfaceDestroyed(h: SurfaceHolder) = onSurface(null)
+                                override fun surfaceDestroyed(h: SurfaceHolder) = currentOnSurface(null)
                             },
                         )
                     }
