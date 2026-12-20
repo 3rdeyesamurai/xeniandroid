@@ -8,6 +8,7 @@
 ## 1. Project Identity & Non-Negotiable Invariants
 
 - **Target:** Samsung Galaxy Z Fold 7 (`arm64-v8a` only, Snapdragon 8 Elite / Oryon Gen 2, Adreno 830, 16 KiB Linux kernel).
+- **Locked Toolchain (`toolchain-matrix.md`, `ADR-0006`):** NDK r29 (`29.0.14206865`, Clang 21.0.0), `minSdk = 35` / `compileSdk = 36` / `targetSdk = 36`, AGP `9.5.3` (explicit `ndkVersion`), Gradle `9.9.4`, Temurin JDK `21.0.13.1+2`, SDK CMake `4.4.5` (`-DCMAKE_POLICY_VERSION_MINIMUM=3.5`; fallback `3.31.6`), Rust `1.94.1` (LLVM 21.1.8) + `cargo-ndk 4.1.2` (`-P 35`), provisioned under `/workspace/toolchains/`. Always pass `-ffile-prefix-map` (C/C++) and `--remap-path-prefix` (Rust) for reproducible unsigned APKs.
 - **Upstream Base (`ADR-0001`):** `has207/xenia-edge`, branch `edge`, pinned commit `8f8d7a3c70a388715e58161fdddbc98f921d0b8a` with minimal patch queue (`third_party/patches/xenia/`, P1–P10). **M0 First Gate:** NDK r29 `arm64-v8a` compile spike of `xenia-core` + `cpu` + `gpu-vulkan` MUST pass before full M0 scaffold.
 - **ARM64 Register & Clock Invariants:** Adopt upstream register assignment (`x19`=A64BackendContext, `x20`=PPCContext*, `x21`=membase, `x22–x28` allocatable); **forbid `x18/w18`** (ShadowCallStack). Guard inline `CNTVCT_EL0` 125/48 clock ratio on `CNTFRQ_EL0 == 19.2 MHz`.
 - **Zero Copyrighted Content (`NG-2`):** Never commit game ROMs, ISOs, GOD packages, XEX files, console keys, BIOS/NAND dumps, or copyrighted cover art. All test fixtures must be synthetic.
@@ -73,14 +74,15 @@ Every check must exit 0:
 1. `GATE-C1`: Clean `./gradlew assembleDebug` (and `assembleRelease` for M6).
 2. `GATE-C2`: `cargo clippy --workspace --all-targets -- -D warnings` & `cargo fmt --check`.
 3. `GATE-C3`: `cargo miri test` on lock-free crates.
-4. `GATE-C4`: `readelf -l` confirms every `LOAD` segment alignment `>= 0x4000` on all shipped `.so`.
-5. `GATE-C5`: `llvm-objdump` confirms zero SVE/SVE2 instructions in all shipped arm64 binaries + Capstone JIT test confirms zero SVE and zero `x18/w18`.
-6. `GATE-C6`: `readelf -d` confirms zero `libvulkan.so` in `DT_NEEDED`.
+4. `GATE-C4`: `scripts/ci/check-elf-16kb.sh` (`apk_audit.py` `CHECKS=C4,APK`) confirms every `PT_LOAD` alignment is a multiple of `0x4000` and `p_offset ≡ p_vaddr (mod p_align)` (with `useLegacyPackaging=true`, `.so` entries are deflated so `zipalign -c -P 16` reports `OK - compressed` and ELF `PT_LOAD` is binding).
+5. `GATE-C5`: `scripts/ci/check-zero-sve.sh` (`apk_audit.py` `CHECKS=C5`, NDK `llvm-objdump -d --no-show-raw-insn --mattr=+all`) confirms zero SVE/SVE2/SME and zero undecodable words + Capstone JIT test confirms zero SVE and zero `x18/w18`.
+6. `GATE-C6`: `scripts/ci/check-no-libvulkan.sh` (`apk_audit.py` `CHECKS=C6`) confirms zero `libvulkan.so` in `DT_NEEDED`.
 7. `GATE-C7`: Every C++ bridge file `< 200 LOC`.
 8. `GATE-C8`: `#![deny(unsafe_op_in_unsafe_fn)]` + `// SAFETY:` on every `unsafe` block.
 9. `GATE-C9`: Zero `AudioTrack` references in APK classes.
 10. `NFR-14` / `FR-LIB-5`: Zero `INTERNET` and zero `MANAGE_EXTERNAL_STORAGE` in merged manifest.
 11. `GATE-C11`: `cargo-audit` and `gitleaks` clean.
+12. `GATE-C10` (M6/release): `scripts/ci/repro_check.sh` confirms byte-identical unsigned release APK across two clean clones in different paths (`apk_diff.py` diagnoses any delta).
 
 ---
 

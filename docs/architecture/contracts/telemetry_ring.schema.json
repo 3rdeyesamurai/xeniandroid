@@ -159,7 +159,8 @@
           "audio_underruns_delta",
           "io_read_stalls_delta",
           "jit_cache_used_kib",
-          "pipeline_cache_hit_permille"
+          "pipeline_cache_hit_permille",
+          "flags"
         ],
         "properties": {
           "timestamp_ns": {
@@ -245,6 +246,12 @@
             "type": "integer",
             "minimum": 0,
             "maximum": 1000
+          },
+          "flags": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 255,
+            "description": "Bitmask from TelemetrySlot.flags (offset 51): bit0 (0x01)=thermal_mode, bit1 (0x02)=sysmem_fallback, bit2 (0x04)=hud_on, bits 3..7 reserved."
           }
         }
       }

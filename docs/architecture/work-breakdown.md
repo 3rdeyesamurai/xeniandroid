@@ -32,12 +32,12 @@ flowchart LR
 - **Supervising Specialists:** DevOps Engineer (lead), Backend Engineer
 - **M0.1 — FIRST GATE (Mandatory before full M0 scaffold):** **NDK r29 `arm64-v8a` Compile Spike** (`UPSTREAM-AUDIT.md §5.1`).
   - Upstream `has207/xenia-edge` has no working Android CMake path (stale 2022 build assumptions; Patch P10 is the highest build risk).
-  - Provision NDK r29 + CMake + Ninja in `docker/Dockerfile.build` and compile `xenia-core`, `xenia-cpu` (`A64Backend`), `xenia-gpu-vulkan`, and Boost.Context AAPCS64 fibers for `arm64-v8a` with `-Wl,-z,max-page-size=16384` and `VK_NO_PROTOTYPES=1`, skipping `xenia-app`/wxWidgets.
+  - Provision pinned native toolchain under `/workspace/toolchains/` (NDK r29 `29.0.14206865`, Temurin JDK `21.0.13.1+2`, SDK CMake `4.4.5` + Ninja `1.13.0`, Rust `1.94.1`, `cargo-ndk 4.1.2`; mirror pins in `docker/Dockerfile.build`) and compile `xenia-core`, `xenia-cpu` (`A64Backend`), `xenia-gpu-vulkan`, and Boost.Context AAPCS64 fibers for `arm64-v8a` (`ANDROID_PLATFORM=android-35`, `-DCMAKE_POLICY_VERSION_MINIMUM=3.5` with `cmake;3.31.6` fallback, `-Wl,-z,max-page-size=16384`, `VK_NO_PROTOTYPES=1`), skipping `xenia-app`/wxWidgets.
   - **Fail-fast rule:** If `xenia-edge` fails to compile under NDK r29 due to unresolvable fiber/C++20/NDK incompatibilities, stop immediately and escalate to Principal Systems Architect to evaluate the documented `xenia-canary` fallback (`ADR-0001`).
 - **M0.2 — Full Scaffold & CI Gates:**
   - Two-module Gradle project (`:app`, `:emulator-core`), `rust-toolchain.toml`, Cargo workspace skeleton with all 12 crates, pinned `has207/xenia-edge @ 8f8d7a3c` fork/submodule + vendored `bylaws/libadrenotools @ 8fae8ce` (+ `liblinkernsbypass @ aa39758`) + `oboe`.
   - Wire trivial `hello_from_rust()` JNI/FFI call, `useLegacyPackaging = true`, `VK_NO_PROTOTYPES=1`, 16 KiB linker flags, and `-sve,-sve2` compiler flags.
-  - Implement all local CI scripts under `scripts/ci/` (`ci-local.sh`, `check-elf-16kb.sh`, `check-zero-sve.sh`, `check-no-libvulkan.sh`, `check-bridge-loc.sh`, `check-unsafe-safety.sh`, `check-no-audiotrack.sh`, `check-no-internet-perm.sh`, `check-no-4kb-hardcode.sh`).
+  - Implement all local CI scripts under `scripts/ci/` (`ci-local.sh`, DevOps-verified `apk_audit.py` behind thin wrappers `check-elf-16kb.sh` / `check-zero-sve.sh` / `check-no-libvulkan.sh`, `repro_check.sh`, `apk_diff.py`, `check-bridge-loc.sh`, `check-unsafe-safety.sh`, `check-no-audiotrack.sh`, `check-no-internet-perm.sh`, `check-no-4kb-hardcode.sh`).
 - **Objective DoD (Host/CI):** M0.1 compile spike produces linkable `arm64-v8a` static libs; `ci-local.sh` exits 0; debug APK builds deterministically; `readelf -l` shows `Align 0x4000` on every `LOAD` segment; `llvm-objdump` reports 0 SVE/SVE2 instructions; `DT_NEEDED` has 0 `libvulkan.so`.
 
 ### M1 — Rust Runtime & Hot-Path Crates
@@ -90,9 +90,9 @@ flowchart LR
 - **Supervising Specialists:** Data & AI Engineer, Backend Engineer, DevOps Engineer
 - **Scope:**
   - Ship `xenia-canary.config.toml` and per-game overrides (`544307D5` Ninja Gaiden 2, `4D5307F1` Fable II, plus provisional templates for Forza, Gears, Crysis, Halo Reach marked `provisional = true` per `OQ-14`).
-  - Configure release profile (`opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, split DWARF archival), attempt Cross-Language ThinLTO (falling back cleanly to batched C ABI if LLVM versions diverge per `ADR-0006`), and wire `scripts/pgo/ingest-profdata.sh` for future user-collected Fold 7 `.profraw` traces.
+  - Configure and verify both release Cargo profiles (`release-cross-lto` primary with Rust `1.94.1` + NDK r29 Clang 21 ThinLTO, and `release-fat-fallback` with `lto = "fat"` + batched C ABI per `ADR-0006`), split DWARF archival, and `scripts/pgo/ingest-profdata.sh` (keeping Rust LLVM 21.1.8 and C++ LLVM 21.0.0 profile sets separate) for future user-collected Fold 7 `.profraw` traces.
   - Produce deterministic unsigned release APK + locally signed RC APK (user keystore reserved for Gate 4).
-- **Objective DoD (Host/CI):** `check-apk-determinism.sh` confirms identical unsigned APK SHA-256 across two clean builds; split DWARF symbols archived; all `GATE-C1..C11` green; release notes explicitly list device-unverified items.
+- **Objective DoD (Host/CI):** `scripts/ci/repro_check.sh` confirms identical unsigned APK SHA-256 across two clean clones in different paths (`-ffile-prefix-map` + `--remap-path-prefix`); split DWARF symbols archived; all `GATE-C1..C11` green; release notes explicitly list device-unverified items.
 
 ---
 

@@ -15,7 +15,7 @@ xenia-fold7-apk/
 │   ├── libs.versions.toml                     # Version catalog (AGP, Kotlin, Compose, WindowManager, JUnit)
 │   └── wrapper/
 │       └── gradle-wrapper.properties          # Pinned Gradle version + SHA-256
-├── rust-toolchain.toml                        # Pinned Rust channel + components (clippy, rustfmt, miri) + aarch64-linux-android
+├── rust-toolchain.toml                        # Pinned Rust 1.94.1 (LLVM 21.1.8) + clippy/rustfmt/llvm-tools + aarch64-linux-android
 │
 ├── app/                                       # Layer 6 — :app (Kotlin / Jetpack Compose Android Shell)
 │   ├── build.gradle.kts                       # arm64-v8a only, useLegacyPackaging = true, zero INTERNET check
@@ -61,7 +61,7 @@ xenia-fold7-apk/
 │       │       └── xenia_android_ffi.h        # Generated/verified C ABI header matching contracts/ffi/
 │       │
 │       └── rust/                              # Layer 4 — Single Cargo Workspace (12 Crates)
-│           ├── Cargo.toml                     # Workspace manifest + release LTO/codegen-units/panic=abort profile
+│           ├── Cargo.toml                     # Workspace manifest + release-cross-lto & release-fat-fallback profiles
 │           ├── Cargo.lock                     # Pinned dependencies (audited via cargo-audit)
 │           ├── .cargo/config.toml             # arm64-v8a RUSTFLAGS (+crc,+dotprod,+fp16,+lse,-sve,-sve2, 16 KiB)
 │           └── crates/
@@ -92,15 +92,17 @@ xenia-fold7-apk/
 ├── scripts/
 │   ├── ci/
 │   │   ├── ci-local.sh                        # Single-command local gate runner (GATE-C1..C11)
-│   │   ├── check-elf-16kb.sh                  # GATE-C4: readelf -l LOAD alignment >= 0x4000
-│   │   ├── check-zero-sve.sh                  # GATE-C5: llvm-objdump scan for SVE/SVE2 mnemonics
-│   │   ├── check-no-libvulkan.sh              # GATE-C6: readelf -d DT_NEEDED excludes libvulkan.so
+│   │   ├── apk_audit.py                       # Unified DevOps-verified binary audit (CHECKS=C4,C5,C6,APK)
+│   │   ├── check-elf-16kb.sh                  # Thin wrapper -> CHECKS=C4,APK apk_audit.py (GATE-C4)
+│   │   ├── check-zero-sve.sh                  # Thin wrapper -> CHECKS=C5 apk_audit.py (GATE-C5)
+│   │   ├── check-no-libvulkan.sh              # Thin wrapper -> CHECKS=C6 apk_audit.py (GATE-C6)
 │   │   ├── check-bridge-loc.sh                # GATE-C7: every emulator-core/src/main/cpp/bridges/*.cpp < 200 LOC
 │   │   ├── check-unsafe-safety.sh             # GATE-C8: every unsafe block has // SAFETY: + deny attribute
 │   │   ├── check-no-audiotrack.sh             # GATE-C9: APK dex/smali scan for AudioTrack == 0
 │   │   ├── check-no-internet-perm.sh          # NFR-14: merged AndroidManifest.xml excludes INTERNET & MANAGE_EXTERNAL_STORAGE
 │   │   ├── check-no-4kb-hardcode.sh           # EC-2: grep gate for 4096/0x1000 outside allowlisted emitter constant
-│   │   └── check-apk-determinism.sh           # GATE-C10: double-build unsigned APK SHA-256 identity check
+│   │   ├── repro_check.sh                     # GATE-C10: double-build unsigned APK SHA-256 identity check
+│   │   └── apk_diff.py                        # Explains any entry/CRC/mtime diff between two unsigned APKs
 │   └── pgo/
 │       └── ingest-profdata.sh                 # Merges user-supplied .profraw traces via llvm-profdata for PGO builds
 │

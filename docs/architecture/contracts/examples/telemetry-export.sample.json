@@ -40,7 +40,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 18432,
-      "pipeline_cache_hit_permille": 985
+      "pipeline_cache_hit_permille": 985,
+      "flags": 0
     },
     {
       "timestamp_ns": 1033333000,
@@ -59,7 +60,8 @@
       "audio_underruns_delta": 0,
       "io_read_stalls_delta": 0,
       "jit_cache_used_kib": 18464,
-      "pipeline_cache_hit_permille": 986
+      "pipeline_cache_hit_permille": 986,
+      "flags": 0
     }
   ]
 }
