@@ -18,7 +18,25 @@ fun interface AxisReader {
  */
 class GamepadEventRouter(private val bridge: InputEventBridge, private val playerIdx: Int = 0) {
     @Volatile
-    var enabled: Boolean = false
+    private var enabledFlag = false
+
+    @Volatile
+    private var padCount = 0
+
+    /** Turning this off marks the player disconnected natively so no button or stick stays held. */
+    var enabled: Boolean
+        get() = enabledFlag
+        set(value) {
+            if (enabledFlag == value) return
+            enabledFlag = value
+            bridge.setConnected(playerIdx, value && padCount > 0)
+        }
+
+    /** Called with the number of attached gamepads; the last one leaving clears the native slot. */
+    fun onGamepadsChanged(count: Int) {
+        padCount = count
+        if (enabledFlag) bridge.setConnected(playerIdx, count > 0)
+    }
 
     fun onKey(keyCode: Int, action: Int, source: Int, repeatCount: Int): Boolean {
         if (!enabled || !isGamepad(source) || keyCode in ControllerMapperViewModel.RESERVED_KEYS) return false

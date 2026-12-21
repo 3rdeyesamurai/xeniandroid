@@ -27,8 +27,22 @@ class RuntimeLifecycleTest {
         val l = lifecycle()
         assertEquals(XeStatus.OK, l.start())
         assertEquals(XeStatus.OK, l.start())
-        assertEquals(listOf("init(/files,/cache,user-turnip-abc,true)"), api.calls)
+        assertEquals(listOf("init(/files,/cache,user-turnip-abc,true)", "setThermalMode(false)"), api.calls)
         assertTrue(l.running)
+    }
+
+    @Test
+    fun theStoredThermalModeIsAppliedAfterInit() {
+        store.putBoolean(com.xenia.fold7.thermal.ThermalViewModel.KEY_THERMAL_MODE, true)
+        lifecycle().start()
+        assertEquals(listOf("init(/files,/cache,,false)", "setThermalMode(true)"), api.calls)
+    }
+
+    @Test
+    fun aFailedInitDoesNotTouchThermalMode() {
+        api.statusFor["init"] = XeStatus.INTERNAL_ERROR
+        lifecycle().start()
+        assertEquals(listOf("init(/files,/cache,,false)"), api.calls)
     }
 
     @Test

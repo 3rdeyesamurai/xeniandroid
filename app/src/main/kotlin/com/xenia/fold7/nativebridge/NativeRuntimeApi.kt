@@ -28,6 +28,14 @@ interface NativeRuntimeApi {
 
     fun stopTitle(): XeStatus
 
+    fun setPaused(paused: Boolean): XeStatus
+
+    /** Raw `xe_rt_core_status`: bit 0x100 = core linked, low byte = host state (see [com.xenia.fold7.emulation.CoreStatus]). */
+    fun coreStatus(): Int
+
+    /** Most recent launch or setup failure, or "" when there is none. */
+    fun lastError(): String
+
     fun updateSurface(surface: Surface?, widthPx: Int, heightPx: Int, posture: Int, flexSplitEnabled: Boolean): XeStatus
 
     fun setThermalMode(enabled: Boolean): XeStatus
@@ -67,6 +75,9 @@ interface NativeRuntimeApi {
     /** Native clamps to [0.0, 0.95]. */
     fun setInputDeadzone(playerIdx: Int, deadzone: Float): XeStatus
 
+    /** Marks the player slot connected or disconnected; disconnecting clears its state natively. */
+    fun setInputConnected(playerIdx: Int, connected: Boolean): XeStatus
+
     // ---- turnip_loader (driver_jni.cpp) ----
     fun driverListJson(): String
 
@@ -105,6 +116,12 @@ object JniNativeRuntimeApi : NativeRuntimeApi {
 
     override fun stopTitle() = NativeRuntime.stopTitle()
 
+    override fun setPaused(paused: Boolean) = NativeRuntime.setPaused(paused)
+
+    override fun coreStatus(): Int = NativeRuntime.coreStatus()
+
+    override fun lastError(): String = NativeRuntime.lastError()
+
     override fun updateSurface(surface: Surface?, widthPx: Int, heightPx: Int, posture: Int, flexSplitEnabled: Boolean) =
         NativeRuntime.updateSurface(surface, widthPx, heightPx, posture, flexSplitEnabled)
 
@@ -141,6 +158,8 @@ object JniNativeRuntimeApi : NativeRuntimeApi {
         NativeRuntime.setInputMapping(playerIdx, androidKeyCode, xinputButtonMask)
 
     override fun setInputDeadzone(playerIdx: Int, deadzone: Float) = NativeRuntime.setInputDeadzone(playerIdx, deadzone)
+
+    override fun setInputConnected(playerIdx: Int, connected: Boolean) = NativeRuntime.setInputConnected(playerIdx, connected)
 
     override fun driverListJson(): String = NativeRuntime.driverListJson()
 

@@ -91,6 +91,30 @@ class GameLayoutPlannerTest {
     }
 
     @Test
+    fun viewportIsTheLargestExact16x9IntegerRectangle() {
+        assertEquals(ViewportRect(4, 372, 2176, 1224), GameLayoutPlanner.viewport(2184, 1968)) // inner display, flat
+        assertEquals(ViewportRect(300, 0, 1920, 1080), GameLayoutPlanner.viewport(2520, 1080)) // cover
+        assertEquals(ViewportRect(220, 1, 1744, 981), GameLayoutPlanner.viewport(2184, 984)) // tabletop top half
+        assertEquals(ViewportRect(10, 0, 1280, 720), GameLayoutPlanner.viewport(1300, 720)) // generic: height-limited, centred
+    }
+
+    @Test
+    fun viewportAlwaysFitsAndIsExactly16x9() {
+        for ((w, h) in listOf(1080 to 2520, 2184 to 1968, 777 to 555, 16 to 9, 4000 to 100)) {
+            val r = GameLayoutPlanner.viewport(w, h)
+            assertTrue(r.left >= 0 && r.top >= 0 && r.left + r.width <= w && r.top + r.height <= h)
+            assertEquals(r.width * 9, r.height * 16)
+            assertEquals(0, r.width % 16)
+        }
+    }
+
+    @Test
+    fun noViewportWhenNothingFits() {
+        assertEquals(ViewportRect.EMPTY, GameLayoutPlanner.viewport(15, 1000))
+        assertEquals(ViewportRect.EMPTY, GameLayoutPlanner.viewport(0, 0))
+    }
+
+    @Test
     fun letterboxesWideContainer4x3() {
         val r = ViewportFit.fit(2000, 1000, 4, 3)
         assertEquals(ViewportRect(333, 0, 1333, 1000), r)

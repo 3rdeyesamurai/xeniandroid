@@ -1,6 +1,7 @@
 package com.xenia.fold7
 
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.net.Uri
 import android.os.Build
 import androidx.lifecycle.ViewModelProvider
@@ -21,9 +22,14 @@ import com.xenia.fold7.library.DocumentsContractLister
 import com.xenia.fold7.library.LibraryViewModel
 import com.xenia.fold7.library.SafFdHandoff
 import com.xenia.fold7.drivers.AssetBundledDriverAssets
+import com.xenia.fold7.emulation.AssetProfileSource
+import com.xenia.fold7.emulation.EmulationViewModel
+import com.xenia.fold7.emulation.TitlePauser
+import com.xenia.fold7.emulation.TitleLauncher
 import com.xenia.fold7.input.GamepadEventRouter
 import com.xenia.fold7.nativebridge.NativeBridges
 import com.xenia.fold7.nativebridge.NativeBridgesFactory
+import com.xenia.fold7.nativebridge.NativeFallbackPolicy
 import com.xenia.fold7.nativebridge.NativeDiagnosticsViewModel
 import com.xenia.fold7.nativebridge.NativeRuntimeApi
 import com.xenia.fold7.nativebridge.NativeRuntimeLoader
@@ -50,7 +56,11 @@ import java.io.InputStream
 class AppContainer(
     private val context: Context,
     private val nativeApi: NativeRuntimeApi? = NativeRuntimeLoader.load(),
+    debuggable: Boolean = (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0,
 ) {
+    /** A release build whose native library did not load must show a blocking error, not run on the fakes. */
+    val nativeBlocked: Boolean = NativeFallbackPolicy.mustBlock(nativeApi != null, debuggable)
+
     /** True when the real native library is in use (bridges, telemetry source and diagnostics are all real). */
     val usesRealNative: Boolean = nativeApi != null
 
@@ -62,6 +72,12 @@ class AppContainer(
     val runtimeLifecycle = RuntimeLifecycle(bridges.runtime, context.filesDir.absolutePath, context.cacheDir.absolutePath, store)
     val gamepadRouter = GamepadEventRouter(bridges.inputEvents)
     val gamepads: GamepadSource = InputManagerGamepadSource(context)
+    val titlePauser = TitlePauser(bridges.runtime)
+    private val titleLauncher = TitleLauncher(
+        bridges.runtime,
+        AssetProfileSource(context.assets),
+        File(context.filesDir, "xenia/config"),
+    )
 
     /** Native ring when linked (badge ON-DEVICE only for real frames on a physical device); otherwise the SIMULATED stream. */
     val telemetrySource: TelemetrySource = if (nativeApi != null) {
@@ -105,7 +121,16 @@ class AppContainer(
     }
 
     val viewModelFactory: ViewModelProvider.Factory = viewModelFactory {
-        initializer { LibraryViewModel(treeGateway, DocumentsContractLister(context), handoff, runtime = bridges.runtime) }
+        initializer {
+            LibraryViewModel(
+                treeGateway,
+                DocumentsContractLister(context),
+                handoff,
+                launcher = titleLauncher,
+                localGamesDir = context.getExternalFilesDir("games"),
+            )
+        }
+        initializer { EmulationViewModel(bridges.runtime) }
         initializer {
             DriverManagerViewModel(
                 bridges.drivers,

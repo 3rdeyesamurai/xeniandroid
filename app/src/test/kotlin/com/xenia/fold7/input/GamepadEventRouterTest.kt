@@ -15,6 +15,29 @@ class GamepadEventRouterTest {
     private val pad = InputDevice.SOURCE_GAMEPAD or InputDevice.SOURCE_JOYSTICK
 
     @Test
+    fun disablingTheRouterMarksThePlayerDisconnected() {
+        router.onGamepadsChanged(1)
+        router.enabled = false
+        router.enabled = false // no change, no second call
+        assertEquals(listOf(0 to true, 0 to false), bridge.connected.drop(1))
+    }
+
+    @Test
+    fun theLastPadLeavingDisconnectsWhileEnabled() {
+        router.onGamepadsChanged(1)
+        router.onGamepadsChanged(0)
+        assertEquals(0 to false, bridge.connected.last())
+    }
+
+    @Test
+    fun padChangesWhileDisabledDoNotTouchNative() {
+        router.enabled = false
+        val before = bridge.connected.size
+        router.onGamepadsChanged(0)
+        assertEquals(before, bridge.connected.size)
+    }
+
+    @Test
     fun gamepadKeysAreForwardedAndConsumed() {
         assertTrue(router.onKey(KeyEvent.KEYCODE_BUTTON_A, KeyEvent.ACTION_DOWN, pad, 0))
         assertTrue(router.onKey(KeyEvent.KEYCODE_BUTTON_A, KeyEvent.ACTION_UP, pad, 0))

@@ -45,6 +45,12 @@ class FakeRuntimeBridge : RuntimeBridge {
     val thermalModeCalls = mutableListOf<Boolean>()
     var thermalModeStatus: XeStatus = XeStatus.NOT_INITIALIZED
     var launched: String? = null
+    var launchStatus: XeStatus = XeStatus.OK
+    var stopStatus: XeStatus = XeStatus.OK
+    var coreStatusWord: Int = 0
+    var lastErrorText: String = ""
+    val pausedCalls = mutableListOf<Boolean>()
+    val launchRequests = mutableListOf<Pair<String, String>>()
     var initialised = false
     var initStatus: XeStatus = XeStatus.OK
     val diagnosticZips = mutableListOf<String>()
@@ -65,14 +71,24 @@ class FakeRuntimeBridge : RuntimeBridge {
     }
 
     override fun launchTitle(uriKey: String, overrideToml: String): XeStatus {
-        launched = uriKey
-        return XeStatus.OK
+        launchRequests += uriKey to overrideToml
+        if (launchStatus == XeStatus.OK) launched = uriKey
+        return launchStatus
     }
 
     override fun stopTitle(): XeStatus {
         launched = null
+        return stopStatus
+    }
+
+    override fun setPaused(paused: Boolean): XeStatus {
+        pausedCalls += paused
         return XeStatus.OK
     }
+
+    override fun coreStatus(): Int = coreStatusWord
+
+    override fun lastError(): String = lastErrorText
 
     override fun updateSurface(update: SurfaceUpdate): XeStatus {
         surfaceUpdates += update
@@ -149,6 +165,7 @@ class FakeTelemetryBridge : TelemetryBridge {
 class FakeInputEventBridge : InputEventBridge {
     val keys = mutableListOf<Triple<Int, Int, Boolean>>()
     val motions = mutableListOf<MotionAxes>()
+    val connected = mutableListOf<Pair<Int, Boolean>>()
 
     override fun pushKey(playerIdx: Int, keyCode: Int, pressed: Boolean): XeStatus {
         keys += Triple(playerIdx, keyCode, pressed)
@@ -157,6 +174,11 @@ class FakeInputEventBridge : InputEventBridge {
 
     override fun pushMotion(playerIdx: Int, deviceId: Int, axes: MotionAxes): XeStatus {
         motions += axes
+        return XeStatus.OK
+    }
+
+    override fun setConnected(playerIdx: Int, connected: Boolean): XeStatus {
+        this.connected += playerIdx to connected
         return XeStatus.OK
     }
 }
