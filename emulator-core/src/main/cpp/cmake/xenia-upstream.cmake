@@ -25,8 +25,15 @@ set_target_properties(xenia_fold7_host PROPERTIES
   CXX_EXTENSIONS ON  # upstream headers are built as gnu++20
   POSITION_INDEPENDENT_CODE ON
 )
-# Mirrors the definitions upstream compiles its own sources with.
+# The exact definitions the upstream archives are compiled with. Upstream
+# headers change class layouts and inline code on them, and the archives are
+# always a Release build, so NDEBUG is set for every variant of this app.
 target_compile_definitions(xenia_fold7_host PRIVATE
+  NDEBUG
+  IMGUI_DISABLE_DEFAULT_FONT_BITMAP
+  IMGUI_DISABLE_OBSOLETE_FUNCTIONS
+  IMGUI_USE_STB_SPRINTF
+  IMGUI_USE_WCHAR32
   USE_CPP17
   VULKAN_HPP_NO_TO_STRING
   _LIB

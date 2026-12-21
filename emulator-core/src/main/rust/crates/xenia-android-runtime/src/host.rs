@@ -114,8 +114,8 @@ pub fn start(storage_root: &str, cache_root: &str) -> i32 {
 
 /// Forwards the surface to the host; blocks until the host UI thread applied it.
 pub fn set_surface(native_window: usize, width_px: u32, height_px: u32) -> i32 {
-    // SAFETY: the window pointer is an ANativeWindow* owned by the caller for this call (or null
-    // to detach); the host takes its own reference before returning.
+    // A null window detaches the surface; the host takes its own reference before returning.
+    // SAFETY: the pointer is an ANativeWindow* the caller owns for the duration of this call.
     unsafe { ffi::xe_host_set_surface(native_window as *mut c_void, width_px, height_px) }
 }
 
