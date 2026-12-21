@@ -88,6 +88,9 @@ struct Host {
   // from just before a shutdown replaces it. Tick reads the graphics system
   // only while this holds.
   std::atomic<bool> graphics_attached{false};
+  // Held while the pause sweep reads the kernel's thread list and while the
+  // flag above is cleared, so the list is never read after the kernel goes.
+  std::mutex sweep_mutex;
 
   // Lifecycle. `guest_started` becomes true just before LaunchPath and means
   // the process has to be restarted before the next launch.
@@ -192,7 +195,10 @@ std::string LaunchFailureMessage(X_STATUS status) {
 // UI thread. Detaches the title's presenter from the window and releases the
 // drawer's use of it, while the graphics system is still alive.
 void DetachPresenterWiring(Host& h) {
-  h.graphics_attached.store(false, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> sweep(h.sweep_mutex);
+    h.graphics_attached.store(false, std::memory_order_release);
+  }
   if (h.imgui_drawer) {
     h.imgui_drawer->SetPresenterAndImmediateDrawer(nullptr, nullptr);
   }
@@ -570,8 +576,8 @@ using GuestThreadRef = xe::kernel::object_ref<xe::kernel::XThread>;
 // scheduler, which parks each at a safepoint before Suspend returns. A pass
 // can race a thread being created, so it repeats until one finds no thread it
 // has not tried. Host-routine threads refuse a suspend and are not recorded.
-// Returns false when the wanted state changed meanwhile; what was suspended
-// stays in `held`.
+// Returns false when the wanted state changed meanwhile or the graphics wiring
+// is detached for a relaunch; what was suspended stays in `held`.
 // SHORTCUT: threads the host owns (GPU command processor, audio worker, the
 // scheduler's dispatch thread) keep running while paused and idle without
 // guest work. Ceiling: a thread that never reaches a safepoint keeps
@@ -579,19 +585,22 @@ using GuestThreadRef = xe::kernel::object_ref<xe::kernel::XThread>;
 // waits behind it. Upgrade: a bounded wait with a report to the app when a
 // real title shows that case.
 bool SuspendGuest(Host& h, std::vector<GuestThreadRef>& held) {
-  // Between a relaunch's shutdown and its next launch the kernel is being
-  // replaced and the guest is not running.
-  if (!h.emulator || !h.graphics_attached.load(std::memory_order_acquire) ||
-      !h.emulator->kernel_state()) {
-    return true;
-  }
   std::unordered_set<xe::kernel::XThread*> tried;
   while (true) {
-    auto threads =
-        h.emulator->kernel_state()
-            ->object_table()
-            ->GetObjectsByType<xe::kernel::XThread>(
-                xe::kernel::XObject::Type::Thread);
+    std::vector<GuestThreadRef> threads;
+    {
+      // Between a relaunch's shutdown and its next launch the kernel is being
+      // replaced; nothing is suspended then and the sweep reports incomplete.
+      std::lock_guard<std::mutex> sweep(h.sweep_mutex);
+      if (!h.emulator || !h.graphics_attached.load(std::memory_order_acquire) ||
+          !h.emulator->kernel_state()) {
+        return false;
+      }
+      threads = h.emulator->kernel_state()
+                    ->object_table()
+                    ->GetObjectsByType<xe::kernel::XThread>(
+                        xe::kernel::XObject::Type::Thread);
+    }
     bool found_new = false;
     for (auto& thread : threads) {
       if (!tried.insert(thread.get()).second) {
@@ -647,10 +656,13 @@ void PauseWorkerMain(Host* host) {
         const bool still_running = h.state == XE_HOST_STATE_RUNNING;
         lock.unlock();
         if (still_running) {
-          // The wanted state changed while suspending.
+          // The wanted state changed while suspending, or the graphics wiring
+          // was detached for a relaunch; the sweep starts over when it is back.
           ResumeGuest(held);
           if (!h.want_paused.load()) {
             SetAudioOutputEnabled(true);
+          } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
           }
         } else {
           held.clear();
@@ -701,6 +713,13 @@ bool ValidateToml(const char* text, std::string* error) {
 
 int32_t LaunchChecked(Host& h, const std::string& path,
                       const char* config_toml) {
+  {
+    // A busy host reports that before it looks at the caller's profile.
+    std::lock_guard<std::mutex> lock(h.mutex);
+    if (h.state != XE_HOST_STATE_IDLE && h.state != XE_HOST_STATE_FAILED) {
+      return XE_STATUS_ALREADY_INITIALIZED;
+    }
+  }
   std::string toml_error;
   if (config_toml && !ValidateToml(config_toml, &toml_error)) {
     SetError(h, toml_error);
@@ -824,22 +843,16 @@ int32_t xe_host_launch(const char* host_path, const char* config_toml) {
 
 int32_t xe_host_set_paused(uint8_t paused) {
   Host& h = H();
-  bool resume_unapplied = false;
   {
     std::lock_guard<std::mutex> lock(h.mutex);
     if (h.state != XE_HOST_STATE_RUNNING && h.state != XE_HOST_STATE_PAUSED) {
       return XE_STATUS_NOT_INITIALIZED;
     }
     h.want_paused.store(paused != 0);
-    resume_unapplied = !paused && h.state == XE_HOST_STATE_RUNNING;
   }
+  // The worker mutes output first and parks the guest; the caller never waits
+  // on the audio stream lock.
   h.pause_cv.notify_one();
-  // Output follows the request at once; the worker parks the guest.
-  if (paused) {
-    fold7::SetAudioOutputEnabled(false);
-  } else if (resume_unapplied) {
-    fold7::SetAudioOutputEnabled(true);
-  }
   return XE_STATUS_OK;
 }
 

@@ -55,8 +55,8 @@ int32_t xe_host_launch(const char* host_path, const char* config_toml);
 // Records the wanted pause state and returns at once; it never waits for the
 // guest. XE_STATUS_OK when the request is accepted (state RUNNING or PAUSED,
 // also while an earlier request is still being applied),
-// XE_STATUS_NOT_INITIALIZED otherwise. Audio output is muted or unmuted
-// immediately. A host worker then suspends every fiber-backed guest thread at
+// XE_STATUS_NOT_INITIALIZED otherwise, including while the title is BOOTING.
+// A host worker mutes audio output, suspends every fiber-backed guest thread at
 // a safepoint and only then reports XE_HOST_STATE_PAUSED; resuming releases
 // exactly the threads it suspended and reports XE_HOST_STATE_RUNNING. Guest
 // time is the raw host clock, so a resumed title sees the elapsed time. A
