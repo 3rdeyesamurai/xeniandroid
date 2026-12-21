@@ -129,11 +129,19 @@ pub const fn map_android_keycode(key_code: i32) -> u32 {
 
 /// Maximum Android `AKEYCODE_*` index supported by the lock-free remapping table.
 pub const MAX_REMAPPABLE_KEYCODE: usize = 256;
+/// `AKEYCODE_BUTTON_L2`: reported as a full left trigger when no custom mapping applies.
+const KEYCODE_BUTTON_L2: i32 = 104;
+/// `AKEYCODE_BUTTON_R2`: reported as a full right trigger when no custom mapping applies.
+const KEYCODE_BUTTON_R2: i32 = 105;
+const TRIGGER_KEY_LEFT: u32 = 1;
+const TRIGGER_KEY_RIGHT: u32 = 2;
 /// Sentinel stored in `custom_key_map` indicating a keycode is explicitly unbound.
 const KEY_UNBOUND_SENTINEL: u32 = u32::MAX;
 
 struct PlayerSlot {
     key_buttons: AtomicU32,
+    /// `TRIGGER_KEY_*` bits held through the L2/R2 key events.
+    trigger_keys: AtomicU32,
     hat_buttons: AtomicU32,
     /// Packed triggers and left stick coordinates.
     triggers_and_left: AtomicU64,
@@ -150,6 +158,7 @@ impl PlayerSlot {
     const fn new() -> Self {
         Self {
             key_buttons: AtomicU32::new(0),
+            trigger_keys: AtomicU32::new(0),
             hat_buttons: AtomicU32::new(0),
             triggers_and_left: AtomicU64::new(0),
             right_stick: AtomicU32::new(0),
@@ -220,10 +229,18 @@ impl InputMapper {
         let Some(slot) = self.players.get(player_idx as usize) else {
             return false;
         };
+        let mut trigger_bit = 0;
         let bit = if let Ok(idx) = usize::try_from(key_code) {
             if let Some(entry) = slot.custom_key_map.get(idx) {
                 match entry.load(Ordering::Acquire) {
-                    0 => map_android_keycode(key_code),
+                    0 => {
+                        trigger_bit = match key_code {
+                            KEYCODE_BUTTON_L2 => TRIGGER_KEY_LEFT,
+                            KEYCODE_BUTTON_R2 => TRIGGER_KEY_RIGHT,
+                            _ => 0,
+                        };
+                        map_android_keycode(key_code)
+                    }
                     KEY_UNBOUND_SENTINEL => 0,
                     custom => custom,
                 }
@@ -234,6 +251,13 @@ impl InputMapper {
             0
         };
         slot.connected.store(true, Ordering::Release);
+        if trigger_bit != 0 {
+            if pressed {
+                slot.trigger_keys.fetch_or(trigger_bit, Ordering::Release);
+            } else {
+                slot.trigger_keys.fetch_and(!trigger_bit, Ordering::Release);
+            }
+        }
         if bit != 0 {
             if pressed {
                 slot.key_buttons.fetch_or(bit, Ordering::Release);
@@ -253,6 +277,7 @@ impl InputMapper {
         };
         if !connected {
             slot.key_buttons.store(0, Ordering::Release);
+            slot.trigger_keys.store(0, Ordering::Release);
             slot.hat_buttons.store(0, Ordering::Release);
             slot.triggers_and_left.store(0, Ordering::Release);
             slot.right_stick.store(0, Ordering::Release);
@@ -293,6 +318,9 @@ impl InputMapper {
             xinput_button_mask
         };
         entry.store(stored, Ordering::Release);
+        // A key held across the change would otherwise release through the new mapping.
+        slot.key_buttons.store(0, Ordering::Release);
+        slot.trigger_keys.store(0, Ordering::Release);
         true
     }
 
@@ -327,8 +355,10 @@ impl InputMapper {
         let packed_l = slot.triggers_and_left.load(Ordering::Acquire);
         let packed_r = slot.right_stick.load(Ordering::Acquire);
 
-        let lt = (packed_l & 0xFF) as u8;
-        let rt = ((packed_l >> 8) & 0xFF) as u8;
+        let trigger_keys = slot.trigger_keys.load(Ordering::Acquire);
+        let key_trigger = |bit: u32| if trigger_keys & bit != 0 { u8::MAX } else { 0 };
+        let lt = ((packed_l & 0xFF) as u8).max(key_trigger(TRIGGER_KEY_LEFT));
+        let rt = (((packed_l >> 8) & 0xFF) as u8).max(key_trigger(TRIGGER_KEY_RIGHT));
         #[allow(clippy::cast_possible_truncation)]
         let lx = i16::from_ne_bytes(((packed_l >> 16) as u16).to_ne_bytes());
         #[allow(clippy::cast_possible_truncation)]
@@ -458,5 +488,35 @@ mod tests {
         assert!(mapper.push_key(0, 96, true));
         assert_eq!(mapper.poll_state(0).expect("p0").buttons_mask, 0);
         assert!(mapper.poll_state(4).is_none());
+    }
+
+    #[test]
+    fn trigger_keys_report_full_trigger_while_held() {
+        let mapper = InputMapper::new();
+        assert!(mapper.push_key(0, 104, true));
+        let st = mapper.poll_state(0).expect("p0");
+        assert_eq!((st.left_trigger, st.right_trigger), (255, 0));
+        assert_eq!(st.buttons_mask, 0);
+        assert!(mapper.push_key(0, 105, true));
+        assert_eq!(mapper.poll_state(0).expect("p0").right_trigger, 255);
+        assert!(mapper.push_key(0, 104, false));
+        let st = mapper.poll_state(0).expect("p0");
+        assert_eq!((st.left_trigger, st.right_trigger), (0, 255));
+        assert!(mapper.set_connected(0, false));
+        assert_eq!(mapper.poll_state(0), Some(XeGamepadState::default()));
+    }
+
+    #[test]
+    fn mapping_change_releases_held_keys() {
+        let mapper = InputMapper::new();
+        assert!(mapper.push_key(0, 96, true));
+        assert!(mapper.push_key(0, 104, true));
+        assert!(mapper.set_mapping(0, 96, 0));
+        let st = mapper.poll_state(0).expect("p0");
+        assert_eq!(st.buttons_mask, 0);
+        assert_eq!(st.left_trigger, 0);
+        assert!(mapper.push_key(0, 97, true));
+        assert!(mapper.set_mapping(0, 97, XINPUT_X));
+        assert_eq!(mapper.poll_state(0).expect("p0").buttons_mask, 0);
     }
 }

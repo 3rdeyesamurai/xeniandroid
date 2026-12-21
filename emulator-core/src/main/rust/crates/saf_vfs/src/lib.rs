@@ -122,6 +122,17 @@ impl SafVfsRegistry {
         guard.by_handle.get(handle).map(|e| e.file.as_raw_fd())
     }
 
+    /// Duplicates the descriptor registered under `uri_key` with the standard library. The
+    /// duplicate stays open after `unregister_fd` or a re-registration of the key.
+    #[cfg(unix)]
+    #[must_use]
+    pub fn try_clone_fd(&self, uri_key: &str) -> Option<OwnedFd> {
+        let guard = self.inner.read().ok()?;
+        let handle = guard.by_uri.get(uri_key)?;
+        let entry = guard.by_handle.get(handle)?;
+        entry.file.try_clone().ok().map(OwnedFd::from)
+    }
+
     /// Returns registered size in bytes for `fd_handle`.
     #[must_use]
     pub fn size_bytes(&self, fd_handle: u64) -> Option<u64> {

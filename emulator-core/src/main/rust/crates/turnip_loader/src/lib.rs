@@ -888,6 +888,12 @@ fn record_load_error(reason: String) {
     }
 }
 
+/// Forgets the recorded failure reason; called at the start of each open attempt so a later
+/// failure that records no reason never reports an older one.
+pub fn clear_load_error() {
+    record_load_error(String::new());
+}
+
 /// Human-readable reason of the most recent driver or loader open failure (empty when none).
 #[must_use]
 pub fn last_load_error() -> String {
@@ -931,6 +937,7 @@ pub fn open_system_vulkan_loader() -> Result<*mut c_void, DriverError> {
         fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
         fn dlclose(handle: *mut c_void) -> c_int;
     }
+    clear_load_error();
     // SAFETY: the library name is a NUL-terminated literal.
     let handle = unsafe { dlopen(c"libvulkan.so".as_ptr(), RTLD_NOW | RTLD_LOCAL) };
     if handle.is_null() {
