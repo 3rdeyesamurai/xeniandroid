@@ -23,6 +23,9 @@ class TitlePauser(
     /** Reasons that asked for a pause while the title was still Booting. */
     private val wished = mutableSetOf<Reason>()
 
+    /** A resume was requested and the host may still report Paused. */
+    private var resuming = false
+
     @Synchronized
     fun onActivityStopped() = hide(Reason.Activity)
 
@@ -51,10 +54,24 @@ class TitlePauser(
     }
 
     private fun hide(reason: Reason) {
-        when (state()) {
-            CoreState.Running -> if (runtime.setPaused(true).isOk) paused += reason
-            // Someone already holds the title paused: this reason joins them so the resume waits for both.
-            CoreState.Paused -> if (paused.isNotEmpty()) paused += reason
+        val state = state()
+        dropStaleReasons(state)
+        when (state) {
+            CoreState.Running -> {
+                // Running with reasons still recorded means the pause they stood for is over.
+                paused.clear()
+                resuming = false
+                if (runtime.setPaused(true).isOk) paused += reason
+            }
+            CoreState.Paused -> when {
+                // A resume was requested but the host still reports Paused: pause again so the title does not run unseen.
+                resuming -> {
+                    resuming = false
+                    if (runtime.setPaused(true).isOk) paused += reason
+                }
+                // Someone already holds the title paused: this reason joins them so the resume waits for both.
+                paused.isNotEmpty() -> paused += reason
+            }
             CoreState.Booting -> {
                 val first = wished.isEmpty()
                 wished += reason
@@ -65,8 +82,18 @@ class TitlePauser(
     }
 
     private fun show(reason: Reason) {
+        dropStaleReasons(state())
         wished -= reason
-        if (paused.remove(reason) && paused.isEmpty()) runtime.setPaused(false)
+        if (paused.remove(reason) && paused.isEmpty()) resuming = runtime.setPaused(false).isOk
+    }
+
+    /** A title that is gone takes its pause reasons with it, so the next title starts clean. */
+    private fun dropStaleReasons(state: CoreState) {
+        if (state == CoreState.Idle || state == CoreState.Failed || state == CoreState.Stopping) {
+            paused.clear()
+            wished.clear()
+            resuming = false
+        }
     }
 
     private fun state(): CoreState = try {

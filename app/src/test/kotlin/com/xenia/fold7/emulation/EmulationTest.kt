@@ -253,6 +253,33 @@ class EmulationTest {
     }
 
     @Test
+    fun hidingAgainWhileAResumeIsStillInFlightPausesTheTitleAgain() {
+        val rt = FakeRuntimeBridge().apply { coreStatusWord = 0x102 }
+        val p = TitlePauser(rt)
+        p.onPlayHidden()
+        rt.coreStatusWord = 0x103
+        p.onPlayShown()
+        // the host still reports Paused: the resume has not completed yet
+        p.onPlayHidden()
+        assertEquals(listOf(true, false, true), rt.pausedCalls)
+        p.onPlayShown()
+        assertEquals(listOf(true, false, true, false), rt.pausedCalls)
+    }
+
+    @Test
+    fun pauseReasonsOfATitleThatEndedDoNotBlockTheNextTitle() {
+        val rt = FakeRuntimeBridge().apply { coreStatusWord = 0x102 }
+        val p = TitlePauser(rt)
+        p.onActivityStopped()
+        rt.coreStatusWord = 0x105
+        p.onPlayHidden()
+        rt.coreStatusWord = 0x102
+        p.onPlayHidden()
+        p.onPlayShown()
+        assertEquals(listOf(true, true, false), rt.pausedCalls)
+    }
+
+    @Test
     fun theFakeHostRejectsAPauseUnlessRunningOrPaused() {
         val rt = FakeRuntimeBridge()
         for ((word, ok) in listOf(0x100 to false, 0x101 to false, 0x102 to true, 0x103 to true, 0x104 to false, 0x105 to false)) {
