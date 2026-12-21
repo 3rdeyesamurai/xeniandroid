@@ -23,12 +23,18 @@ val xeniaUpstreamBuildDir: File =
 // SDK CMake to use; a host without the pinned package can pass the documented fallback.
 val xeniaCmakeVersion = (project.findProperty("xeniaCmakeVersion") as String?) ?: libs.versions.cmake.get()
 val isWindowsHost = System.getProperty("os.name").startsWith("Windows")
+// Emulator test builds only: the Android emulator's arm64 translator implements baseline
+// ARMv8.0, so -PxeniaBaselineCpu=true drops the Fold 7 CPU extensions from the Rust and the
+// upstream build. Give such a build its own -PxeniaUpstreamBuildDir.
+val xeniaBaselineCpu = (project.findProperty("xeniaBaselineCpu") as String?) == "true"
 
 fun makeRustFlags(crossLto: Boolean): String {
     val cargoHome = System.getenv("CARGO_HOME") ?: (System.getProperty("user.home") + "/.cargo")
     val rustupHome = System.getenv("RUSTUP_HOME") ?: (System.getProperty("user.home") + "/.rustup")
     val base = mutableListOf(
-        "-C", "target-feature=+crc,+dotprod,+fp16,+lse,-sve,-sve2",
+        // Cargo appends these to the workspace's .cargo/config.toml flags, so the baseline build
+        // has to switch the Fold 7 extensions off by name.
+        "-C", "target-feature=" + (if (xeniaBaselineCpu) "-crc,-dotprod,-fp16,-lse" else "+crc,+dotprod,+fp16,+lse") + ",-sve,-sve2",
         "-C", "link-arg=-Wl,-z,max-page-size=16384",
         "-C", "link-arg=-Wl,-z,common-page-size=16384",
         "--remap-path-prefix=${rootDir.absolutePath}=/src",
@@ -88,6 +94,9 @@ android {
                     "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",
                     "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
                 )
+                if (xeniaBaselineCpu) {
+                    arguments += "-DXENIA_ANDROID_MARCH=armv8-a"
+                }
                 if (xeniaUpstreamDir != null) {
                     arguments += listOf(
                         "-DXENIA_UPSTREAM_DIR=${xeniaUpstreamDir.invariantSeparatorsPath}",
@@ -183,6 +192,8 @@ val xeniaUpstreamBuild = xeniaUpstreamDir?.let { upstreamDir ->
             "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
             "-DXENIA_ENABLE_LTO=OFF",
             "-DXENIA_HOST_SHADER_CC=${shaderCc.invariantSeparatorsPath}",
+            // Upstream's own default is the Fold 7 target.
+            *(if (xeniaBaselineCpu) arrayOf("-DXENIA_ANDROID_MARCH=armv8-a") else emptyArray()),
         )
     }
     tasks.register<Exec>("xeniaUpstreamBuild") {

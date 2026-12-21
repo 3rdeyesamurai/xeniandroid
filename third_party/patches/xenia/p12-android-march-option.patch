@@ -1,0 +1,18 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 084568a..ada4209 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -369,8 +369,12 @@ else()
+     # Fold 7 (Oryon Gen 2): ARMv8.7-A + CRC/DotProd/FP16/LSE, strictly no SVE/SVE2 (ADR-0006).
+     # Zero direct libvulkan.so linkage (VK_NO_PROTOTYPES=1, ADR-0004).
+     # 16 KiB ELF LOAD alignment (ADR-0003).
++    # The Android emulator's arm64 translator implements baseline ARMv8.0
++    # only; a test build for it passes -DXENIA_ANDROID_MARCH=armv8-a.
++    set(XENIA_ANDROID_MARCH "armv8.7-a+crc+dotprod+fp16+lse" CACHE STRING
++        "Android -march value; the default is the Fold 7 target")
+     add_compile_options(
+-      -march=armv8.7-a+crc+dotprod+fp16+lse
++      -march=${XENIA_ANDROID_MARCH}
+       -ffile-prefix-map=${CMAKE_SOURCE_DIR}=/src
+     )
+     add_compile_definitions(VK_NO_PROTOTYPES=1)

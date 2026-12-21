@@ -6,8 +6,14 @@ add_compile_definitions(
   XE_ARCH_ARM64=1
 )
 
+# The Android emulator's arm64 translator implements baseline ARMv8.0 only; a
+# test build for it passes -DXENIA_ANDROID_MARCH=armv8-a (the upstream build
+# takes the same option).
+set(XENIA_ANDROID_MARCH "armv8.7-a+crc+dotprod+fp16+lse" CACHE STRING
+    "Android -march value; the default is the Fold 7 target")
+
 add_compile_options(
-  -march=armv8.7-a+crc+dotprod+fp16+lse
+  -march=${XENIA_ANDROID_MARCH}
   -ffile-prefix-map=${CMAKE_SOURCE_DIR}=/src
   -ffile-prefix-map=${CMAKE_BINARY_DIR}=/build
   -fdebug-prefix-map=${CMAKE_SOURCE_DIR}=/src
