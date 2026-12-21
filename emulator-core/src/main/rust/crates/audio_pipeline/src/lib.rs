@@ -171,6 +171,8 @@ pub struct AudioEngine {
     is_low_latency: AtomicBool,
     last_l_bits: AtomicU32,
     last_r_bits: AtomicU32,
+    submitted_frames: AtomicU64,
+    rendered_frames: AtomicU64,
 }
 
 impl AudioEngine {
@@ -199,6 +201,8 @@ impl AudioEngine {
             is_low_latency: AtomicBool::new(true),
             last_l_bits: AtomicU32::new(0),
             last_r_bits: AtomicU32::new(0),
+            submitted_frames: AtomicU64::new(0),
+            rendered_frames: AtomicU64::new(0),
         })
     }
 
@@ -227,6 +231,16 @@ impl AudioEngine {
         self.disconnected.store(false, Ordering::Release);
     }
 
+    /// Monotonic `(submitted, rendered)` frame counters: frames accepted into the ring and
+    /// frames the output stream consumed from it.
+    #[must_use]
+    pub fn position(&self) -> (u64, u64) {
+        (
+            self.submitted_frames.load(Ordering::Acquire),
+            self.rendered_frames.load(Ordering::Acquire),
+        )
+    }
+
     /// Producer submit of interleaved PCM frames (2ch or 6ch downmixed to stereo). Returns frames written.
     #[allow(clippy::similar_names, clippy::missing_errors_doc)]
     pub fn submit_interleaved(
@@ -243,8 +257,10 @@ impl AudioEngine {
             return Err(STATUS_INVALID_ARG);
         }
         if ch == 2 {
-            let written_samples = self.ring.push_slice(&interleaved[..needed]);
-            return Ok(written_samples / 2);
+            let written_frames = self.ring.push_slice(&interleaved[..needed]) / 2;
+            self.submitted_frames
+                .fetch_add(written_frames as u64, Ordering::Release);
+            return Ok(written_frames);
         }
         // 5.1 (6ch: FL, FR, FC, LFE, SL, SR) -> stereo downmix without heap alloc (stack chunking).
         let mut downmixed = [0.0f32; 128];
@@ -269,6 +285,8 @@ impl AudioEngine {
             }
             pos += batch;
         }
+        self.submitted_frames
+            .fetch_add(frames_written as u64, Ordering::Release);
         Ok(frames_written)
     }
 
@@ -277,6 +295,8 @@ impl AudioEngine {
     pub fn render_stereo_callback(&self, out_stereo: &mut [f32]) {
         let gain = self.volume();
         let read = self.ring.pop_slice(out_stereo);
+        self.rendered_frames
+            .fetch_add((read / 2) as u64, Ordering::Release);
         for s in &mut out_stereo[..read] {
             *s *= gain;
         }
@@ -432,7 +452,7 @@ pub extern "C" fn xe_audio_submit_f32(
             unsafe {
                 *out_written_frames = w32;
             }
-            if frame_count > 0 && w32 == 0 {
+            if w32 < frame_count {
                 STATUS_RING_FULL
             } else {
                 STATUS_OK
@@ -440,6 +460,28 @@ pub extern "C" fn xe_audio_submit_f32(
         }
         Err(status) => status,
     }
+}
+
+/// FFI export: reads the monotonic submitted and rendered frame counters since `xe_audio_init`.
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn xe_audio_get_position(
+    out_submitted_frames: *mut u64,
+    out_rendered_frames: *mut u64,
+) -> i32 {
+    if out_submitted_frames.is_null() || out_rendered_frames.is_null() {
+        return STATUS_INVALID_ARG;
+    }
+    let Some(guard) = acquire_audio_engine() else {
+        return STATUS_NOT_INITIALIZED;
+    };
+    let (submitted, rendered) = guard.as_ref().position();
+    // SAFETY: both out pointers were checked non-null and point to caller-owned u64 values.
+    unsafe {
+        *out_submitted_frames = submitted;
+        *out_rendered_frames = rendered;
+    }
+    STATUS_OK
 }
 
 /// FFI export: atomically updates master gain in `[0.0, 1.0]`.
@@ -516,6 +558,9 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::thread;
+
+    /// Serializes tests that swap the process-global audio engine.
+    static GLOBAL_ENGINE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn spsc_concurrent_transfer_miri_safe() {
@@ -594,6 +639,81 @@ mod tests {
     }
 
     #[test]
+    fn partial_submit_reports_ring_full_and_counters_track_frames() {
+        let _serial = GLOBAL_ENGINE_TEST_LOCK.lock().expect("test lock");
+        let cfg = XeAudioConfig {
+            ring_capacity_frames: 64,
+            ..XeAudioConfig::default()
+        };
+        assert_eq!(xe_audio_init(&raw const cfg), STATUS_OK);
+        let pcm = [0.5f32; 200];
+        let mut written = 0u32;
+        // 100 frames into a 64-frame ring: 64 accepted, the rest dropped.
+        assert_eq!(
+            xe_audio_submit_f32(pcm.as_ptr(), 100, &raw mut written),
+            STATUS_RING_FULL
+        );
+        assert_eq!(written, 64);
+        assert_eq!(
+            xe_audio_submit_f32(pcm.as_ptr(), 0, &raw mut written),
+            STATUS_OK
+        );
+
+        let (mut submitted, mut rendered) = (0u64, 0u64);
+        assert_eq!(
+            xe_audio_get_position(&raw mut submitted, &raw mut rendered),
+            STATUS_OK
+        );
+        assert_eq!((submitted, rendered), (64, 0));
+
+        let mut out = [0.0f32; 80];
+        assert_eq!(xe_audio_render_stereo_f32(out.as_mut_ptr(), 40), STATUS_OK);
+        assert_eq!(
+            xe_audio_get_position(&raw mut submitted, &raw mut rendered),
+            STATUS_OK
+        );
+        assert_eq!((submitted, rendered), (64, 40));
+        assert_eq!(
+            xe_audio_get_position(core::ptr::null_mut(), &raw mut rendered),
+            STATUS_INVALID_ARG
+        );
+        assert_eq!(xe_audio_shutdown(), STATUS_OK);
+    }
+
+    fn gcd(a: i64, b: i64) -> i64 {
+        if b == 0 {
+            a
+        } else {
+            gcd(b, a % b)
+        }
+    }
+
+    /// Fill of a ring fed 256 frames at every multiple of 256 and drained B frames at
+    /// `phase + k*B`, relative to its value at t = 0 (events at time t are applied).
+    fn fill(t: i64, phase: i64, b: i64) -> i64 {
+        256 * t.div_euclid(256) - b * (t - phase).div_euclid(b)
+    }
+
+    #[test]
+    fn worst_case_fill_swing_matches_w6_for_every_phase() {
+        for b in [96i64, 128, 192, 240, 256, 480] {
+            let lcm = 256 / gcd(256, b) * b;
+            let mut worst = 0;
+            for phase in 0..b {
+                let (mut lo, mut hi) = (i64::MAX, i64::MIN);
+                // One full period after the first one has passed (steady state).
+                for t in lcm..2 * lcm {
+                    let f = fill(t, phase, b);
+                    lo = lo.min(f);
+                    hi = hi.max(f);
+                }
+                worst = worst.max(hi - lo);
+            }
+            assert_eq!(worst, 256 + b - gcd(256, b), "B={b}");
+        }
+    }
+
+    #[test]
     fn audio_engine_rejects_excessive_ring_capacity() {
         let cfg = XeAudioConfig {
             sample_rate_hz: 48_000,
@@ -607,6 +727,7 @@ mod tests {
 
     #[test]
     fn lock_free_rt_callback_and_concurrent_shutdown_is_ub_free_under_miri() {
+        let _serial = GLOBAL_ENGINE_TEST_LOCK.lock().expect("test lock");
         let cfg = XeAudioConfig {
             sample_rate_hz: 48_000,
             channels: 2,

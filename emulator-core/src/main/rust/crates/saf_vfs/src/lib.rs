@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 #[cfg(unix)]
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 
@@ -110,6 +110,16 @@ impl SafVfsRegistry {
     pub fn resolve_handle(&self, uri_key: &str) -> Option<u64> {
         let guard = self.inner.read().ok()?;
         guard.by_uri.get(uri_key).copied()
+    }
+
+    /// Returns the raw descriptor registered under `uri_key`. The registry keeps ownership:
+    /// the descriptor stays open until `unregister_fd`.
+    #[cfg(unix)]
+    #[must_use]
+    pub fn raw_fd(&self, uri_key: &str) -> Option<i32> {
+        let guard = self.inner.read().ok()?;
+        let handle = guard.by_uri.get(uri_key)?;
+        guard.by_handle.get(handle).map(|e| e.file.as_raw_fd())
     }
 
     /// Returns registered size in bytes for `fd_handle`.
@@ -265,6 +275,11 @@ mod tests {
             )
             .expect("register");
         assert_eq!(reg.size_bytes(handle), Some(payload.len() as u64));
+        assert_eq!(
+            reg.raw_fd("content://com.android.externalstorage/game.iso"),
+            Some(fd)
+        );
+        assert_eq!(reg.raw_fd("content://missing"), None);
 
         let mut buf = [0u8; 7];
         let n = reg.pread(handle, 8, &mut buf).expect("pread");

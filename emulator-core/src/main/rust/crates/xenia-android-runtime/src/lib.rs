@@ -2,12 +2,15 @@
 #![warn(clippy::all, clippy::pedantic)]
 
 use core::ffi::{c_char, c_void};
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock, RwLock};
+use std::time::Instant;
+
+mod host;
 
 pub use adpf_governor::{AdpfGovernor, ThermalTier, XeFramePacingTarget};
 pub use audio_pipeline::{AudioEngine, AudioSpscRing, XeAudioConfig, XeAudioStats};
@@ -27,6 +30,8 @@ pub use xex_iso_reader::{BlockReader, PrefetchReader, XeTitleMeta};
 #[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum XeStatus {
+    /// Not an error: the title stopped but the process must restart before the next launch.
+    RestartRequired = 1,
     Ok = 0,
     InvalidArg = -1,
     NotInitialized = -2,
@@ -45,6 +50,7 @@ pub enum XeStatus {
     RingEmpty = -15,
     AudioStreamDisconnected = -16,
     UnsupportedPlatformApi = -17,
+    CoreNotLinked = -18,
     InternalError = -99,
 }
 
@@ -105,7 +111,69 @@ static RUNTIME_STATE: OnceLock<RwLock<Option<RuntimeState>>> = OnceLock::new();
 static GLOBAL_ADPF: AdpfGovernor = AdpfGovernor::new(30, false);
 static ADPF_INITIALIZED: AtomicBool = AtomicBool::new(false);
 static GLOBAL_INPUT: InputMapper = InputMapper::new();
-static FRAME_CLOCK_NS: AtomicU64 = AtomicU64::new(0);
+static LAST_ERROR: Mutex<String> = Mutex::new(String::new());
+static CLOCK_ANCHOR: OnceLock<Instant> = OnceLock::new();
+/// Custom driver handle (`dlopen`) that exports `vkGetInstanceProcAddr`; 0 when none is open.
+static CUSTOM_VK_HANDLE: AtomicUsize = AtomicUsize::new(0);
+/// Cached system Vulkan loader handle; 0 until first opened.
+static SYSTEM_VK_HANDLE: AtomicUsize = AtomicUsize::new(0);
+static SYSTEM_VK_OPEN_LOCK: Mutex<()> = Mutex::new(());
+
+/// Monotonic nanoseconds since the first call (the first call happens in `xe_rt_init`).
+#[allow(clippy::cast_possible_truncation)]
+fn monotonic_ns() -> u64 {
+    CLOCK_ANCHOR.get_or_init(Instant::now).elapsed().as_nanos() as u64
+}
+
+fn set_last_error(msg: &str) {
+    if let Ok(mut guard) = LAST_ERROR.lock() {
+        msg.clone_into(&mut guard);
+    }
+}
+
+fn clear_last_error() {
+    set_last_error("");
+}
+
+/// Copies `msg` into `out` as NUL-terminated printable ASCII (other bytes become `?`) and
+/// returns the full message length.
+fn copy_ascii_message(msg: &str, out: &mut [u8]) -> usize {
+    if let Some((last, body)) = out.split_last_mut() {
+        for (dst, b) in body.iter_mut().zip(msg.bytes()) {
+            *dst = if (0x20..0x7f).contains(&b) { b } else { b'?' };
+        }
+        let n = msg.len().min(body.len());
+        if n < body.len() {
+            body[n] = 0;
+        } else {
+            *last = 0;
+        }
+    }
+    msg.len()
+}
+
+/// Value of `TU_DEBUG` with the `sysmem` flag added to whatever is already set.
+fn tu_debug_with_sysmem(existing: Option<&str>) -> String {
+    match existing {
+        Some(v) if v.split(',').any(|f| f == "sysmem") => v.to_owned(),
+        Some(v) if !v.is_empty() => format!("{v},sysmem"),
+        _ => "sysmem".to_owned(),
+    }
+}
+
+/// Exports `TU_DEBUG=sysmem` so Mesa sees it when the driver library is first opened.
+fn export_tu_debug_sysmem() {
+    let merged = tu_debug_with_sysmem(std::env::var("TU_DEBUG").ok().as_deref());
+    std::env::set_var("TU_DEBUG", merged);
+}
+
+fn describe_host_failure(rc: i32, action: &str) -> String {
+    if rc == XeStatus::CoreNotLinked as i32 {
+        "the Xenia core is not linked into this build".to_owned()
+    } else {
+        format!("host {action} failed with status {rc}")
+    }
+}
 
 fn rt_slot() -> &'static RwLock<Option<RuntimeState>> {
     RUNTIME_STATE.get_or_init(|| RwLock::new(None))
@@ -141,14 +209,28 @@ pub extern "C" fn xe_rt_init(
         return XeStatus::InvalidArg as i32;
     };
 
+    let sysmem = tu_debug_sysmem != 0;
+    let storage_root = format!("{app_dir}/xenia");
+    let cache_root = format!("{cache_dir}/xenia");
+
     let Ok(mut guard) = rt_slot().write() else {
         return XeStatus::InternalError as i32;
     };
     if guard.is_some() {
         return XeStatus::AlreadyInitialized as i32;
     }
+    for dir in [&storage_root, &cache_root] {
+        if std::fs::create_dir_all(dir).is_err() {
+            set_last_error(&format!("cannot create directory {dir}"));
+            return XeStatus::IoError as i32;
+        }
+    }
+    clear_last_error();
+    if sysmem {
+        export_tu_debug_sysmem();
+    }
+    let _ = monotonic_ns();
 
-    let sysmem = tu_debug_sysmem != 0;
     *guard = Some(RuntimeState {
         _app_private_dir: app_dir.to_owned(),
         _cache_dir: cache_dir.to_owned(),
@@ -173,7 +255,19 @@ pub extern "C" fn xe_rt_init(
     telemetry_ring::set_session_metadata(meta);
     GLOBAL_ADPF.configure(30, false);
     ADPF_INITIALIZED.store(true, Ordering::Release);
-    XeStatus::Ok as i32
+    drop(guard);
+
+    // The host call runs without the runtime lock.
+    let rc = host::start(&storage_root, &cache_root);
+    if rc == XeStatus::Ok as i32 || rc == XeStatus::CoreNotLinked as i32 {
+        return XeStatus::Ok as i32;
+    }
+    set_last_error(&describe_host_failure(rc, "start"));
+    if let Ok(mut guard) = rt_slot().write() {
+        *guard = None;
+    }
+    ADPF_INITIALIZED.store(false, Ordering::Release);
+    rc
 }
 
 /// Control-plane runtime shutdown.
@@ -186,47 +280,154 @@ pub extern "C" fn xe_rt_shutdown() -> i32 {
         return XeStatus::NotInitialized as i32;
     }
     *guard = None;
+    clear_last_error();
     ADPF_INITIALIZED.store(false, Ordering::Release);
     let _ = audio_pipeline::xe_audio_shutdown();
     XeStatus::Ok as i32
 }
 
-/// Launches a registered SAF title URI with optional per-game TOML override.
+/// Resolves a title key to the host path: a key starting with `/` is a direct host path, any
+/// other key must be registered in the SAF fd registry (`raw_fd_of`) and becomes
+/// `/proc/self/fd/<fd>`.
+fn resolve_launch_path(
+    key: &str,
+    raw_fd_of: impl FnOnce(&str) -> Option<i32>,
+) -> Result<String, &'static str> {
+    if key.is_empty() {
+        return Err("title key is empty");
+    }
+    if key.contains('\0') {
+        return Err("title key contains a NUL byte");
+    }
+    if key.starts_with('/') {
+        return Ok(key.to_owned());
+    }
+    raw_fd_of(key)
+        .map(|fd| format!("/proc/self/fd/{fd}"))
+        .ok_or("title key is neither an absolute path nor a registered document")
+}
+
+fn is_initialized() -> Option<bool> {
+    rt_slot().read().ok().map(|g| g.is_some())
+}
+
+/// Launches a title (direct host path or registered SAF key) with the merged config TOML.
 #[no_mangle]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn xe_rt_launch_title(
     uri_key_utf8: *const u8,
     uri_key_len: usize,
-    _override_toml_utf8: *const u8,
-    _override_toml_len: usize,
+    override_toml_utf8: *const u8,
+    override_toml_len: usize,
 ) -> i32 {
+    let invalid = |msg: &str| {
+        set_last_error(msg);
+        XeStatus::InvalidArg as i32
+    };
     let Some(uri_key) = read_utf8_arg(uri_key_utf8, uri_key_len) else {
-        return XeStatus::InvalidArg as i32;
+        return invalid("title key is not valid UTF-8");
     };
-    if uri_key.is_empty() {
-        return XeStatus::InvalidArg as i32;
+    let Some(toml) = read_utf8_arg(override_toml_utf8, override_toml_len) else {
+        return invalid("config TOML is not valid UTF-8");
+    };
+    if toml.contains('\0') {
+        return invalid("config TOML contains a NUL byte");
     }
-    let Ok(mut guard) = rt_slot().write() else {
-        return XeStatus::InternalError as i32;
+    match is_initialized() {
+        Some(true) => {}
+        Some(false) => return XeStatus::NotInitialized as i32,
+        None => return XeStatus::InternalError as i32,
+    }
+    #[cfg(unix)]
+    let lookup = |key: &str| saf_vfs::global_registry().raw_fd(key);
+    #[cfg(not(unix))]
+    let lookup = |_key: &str| None;
+    let path = match resolve_launch_path(uri_key, lookup) {
+        Ok(p) => p,
+        Err(msg) => return invalid(msg),
     };
-    let Some(state) = guard.as_mut() else {
-        return XeStatus::NotInitialized as i32;
-    };
-    state.active_title_uri = Some(uri_key.to_owned());
+    clear_last_error();
+
+    // The host call returns at once but may take its own locks: never hold the runtime lock.
+    let rc = host::launch(&path, toml);
+    if rc != XeStatus::Ok as i32 {
+        if rc == XeStatus::CoreNotLinked as i32 || host::last_error().is_empty() {
+            set_last_error(&describe_host_failure(rc, "launch"));
+        }
+        return rc;
+    }
+    if let Ok(mut guard) = rt_slot().write() {
+        if let Some(state) = guard.as_mut() {
+            state.active_title_uri = Some(uri_key.to_owned());
+        }
+    }
     XeStatus::Ok as i32
 }
 
-/// Stops the active title cleanly.
+/// Stops the active title. Returns `RestartRequired` (1) when the process must restart before
+/// the next launch.
 #[no_mangle]
 pub extern "C" fn xe_rt_stop_title() -> i32 {
-    let Ok(mut guard) = rt_slot().write() else {
-        return XeStatus::InternalError as i32;
+    match is_initialized() {
+        Some(true) => {}
+        Some(false) => return XeStatus::NotInitialized as i32,
+        None => return XeStatus::InternalError as i32,
+    }
+    let rc = host::stop();
+    let ok = XeStatus::Ok as i32;
+    let restart = XeStatus::RestartRequired as i32;
+    if rc != ok && rc != restart && rc != XeStatus::CoreNotLinked as i32 {
+        return rc;
+    }
+    if let Ok(mut guard) = rt_slot().write() {
+        if let Some(state) = guard.as_mut() {
+            state.active_title_uri = None;
+        }
+    }
+    if rc == restart {
+        restart
+    } else {
+        ok
+    }
+}
+
+/// Suspends or resumes guest execution and audio output.
+#[no_mangle]
+pub extern "C" fn xe_rt_set_paused(paused: u8) -> i32 {
+    host::set_paused(paused != 0)
+}
+
+/// `(linked ? 0x100 : 0) | XeHostState`; never negative.
+#[no_mangle]
+pub extern "C" fn xe_rt_core_status() -> i32 {
+    if !host::is_linked() {
+        return 0;
+    }
+    let (rc, snapshot) = host::stats();
+    if rc == XeStatus::Ok as i32 {
+        0x100 | i32::from(snapshot.state)
+    } else {
+        0x100
+    }
+}
+
+/// Copies the runtime's last error (or, when it has none, the host's) as NUL-terminated printable
+/// ASCII and returns its full length.
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn xe_rt_last_error(out_ascii: *mut u8, cap: usize) -> usize {
+    let own = LAST_ERROR.lock().map(|g| g.clone()).unwrap_or_default();
+    let msg = if own.is_empty() {
+        host::last_error()
+    } else {
+        own
     };
-    let Some(state) = guard.as_mut() else {
-        return XeStatus::NotInitialized as i32;
-    };
-    state.active_title_uri = None;
-    XeStatus::Ok as i32
+    if out_ascii.is_null() || cap == 0 {
+        return msg.len();
+    }
+    // SAFETY: out_ascii is non-null and the caller guarantees cap writable bytes.
+    let out = unsafe { core::slice::from_raw_parts_mut(out_ascii, cap) };
+    copy_ascii_message(&msg, out)
 }
 
 /// Updates the active native window surface, dimensions, and Fold 7 posture.
@@ -238,22 +439,30 @@ pub extern "C" fn xe_rt_update_surface(update: *const XeSurfaceUpdate) -> i32 {
     }
     // SAFETY: update was checked non-null and points to caller-owned XeSurfaceUpdate.
     let u = unsafe { *update };
-    let Ok(mut guard) = rt_slot().write() else {
-        return XeStatus::InternalError as i32;
-    };
-    let Some(state) = guard.as_mut() else {
-        return XeStatus::NotInitialized as i32;
-    };
-    state.surface_window_ptr = u.native_window_ptr;
-    state.surface_width = u.width_px;
-    state.surface_height = u.height_px;
-    state.posture = match u.posture {
-        1 => FoldPosture::UnfoldedFlat,
-        2 => FoldPosture::HalfOpenedFlex,
-        _ => FoldPosture::Cover,
-    };
-    state.flex_split_enabled = u.flex_split_enabled != 0;
-    XeStatus::Ok as i32
+    {
+        let Ok(mut guard) = rt_slot().write() else {
+            return XeStatus::InternalError as i32;
+        };
+        let Some(state) = guard.as_mut() else {
+            return XeStatus::NotInitialized as i32;
+        };
+        state.surface_window_ptr = u.native_window_ptr;
+        state.surface_width = u.width_px;
+        state.surface_height = u.height_px;
+        state.posture = match u.posture {
+            1 => FoldPosture::UnfoldedFlat,
+            2 => FoldPosture::HalfOpenedFlex,
+            _ => FoldPosture::Cover,
+        };
+        state.flex_split_enabled = u.flex_split_enabled != 0;
+    }
+    // The host call blocks until its UI thread applied the surface: never under the lock.
+    let rc = host::set_surface(u.native_window_ptr, u.width_px, u.height_px);
+    if rc == XeStatus::CoreNotLinked as i32 {
+        XeStatus::Ok as i32
+    } else {
+        rc
+    }
 }
 
 /// Toggles Thermal Mode mid-session without restart.
@@ -276,9 +485,9 @@ pub extern "C" fn xe_rt_on_frame_presented(
     }
     // SAFETY: metrics was checked non-null.
     let m = unsafe { *metrics };
-    let now_ns = FRAME_CLOCK_NS
-        .fetch_add(m.frame_time_ns.max(1), Ordering::Relaxed)
-        .saturating_add(m.frame_time_ns.max(1));
+    // The host reports window averages about twice a second, so the clock is the monotonic
+    // wall time, not a sum of frame times: the governor's 30 s dwell keeps real time.
+    let now_ns = monotonic_ns();
     let target = GLOBAL_ADPF.step(m.cpu_work_ns.saturating_add(m.gpu_work_ns), now_ns);
 
     let headroom_x1000 = {
@@ -439,6 +648,20 @@ pub extern "C" fn xe_input_push_key(player_idx: u32, key_code: i32, pressed: u8)
     } else {
         XeStatus::InvalidArg as i32
     }
+}
+
+#[no_mangle]
+pub extern "C" fn xe_input_set_connected(player_idx: u32, connected: u8) -> i32 {
+    if GLOBAL_INPUT.set_connected(player_idx, connected != 0) {
+        XeStatus::Ok as i32
+    } else {
+        XeStatus::InvalidArg as i32
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn xe_input_connected_mask() -> u32 {
+    GLOBAL_INPUT.connected_mask()
 }
 
 #[no_mangle]
@@ -657,6 +880,9 @@ pub extern "C" fn xe_turnip_open_vulkan(
     let native_lib_dir = read_utf8_arg(native_lib_dir_utf8, native_lib_dir_len)
         .filter(|s| !s.is_empty())
         .map(Path::new);
+    if enable_sysmem_fallback != 0 {
+        export_tu_debug_sysmem();
+    }
     let Ok(mut guard) = turnip_loader::global_driver_manager().write() else {
         return XeStatus::InternalError as i32;
     };
@@ -664,14 +890,63 @@ pub extern "C" fn xe_turnip_open_vulkan(
         turnip_loader::dlopen_turnip_library_with_dir(so_path, native_lib_dir)
     }) {
         Ok(handle) => {
+            // The handle stays open for the process lifetime: Vulkan objects created through it
+            // reference the library, and the host does not report when it is done.
+            CUSTOM_VK_HANDLE.store(handle as usize, Ordering::Release);
             // SAFETY: out_dlopen_handle was checked non-null.
             unsafe {
                 *out_dlopen_handle = handle;
             }
             XeStatus::Ok as i32
         }
-        Err(e) => e.to_status_code(),
+        Err(e) => {
+            let reason = turnip_loader::last_load_error();
+            if !reason.is_empty() {
+                set_last_error(&reason);
+            }
+            e.to_status_code()
+        }
     }
+}
+
+/// The system Vulkan loader, opened once at run time (never linked).
+fn system_vulkan_handle() -> *mut c_void {
+    let cached = SYSTEM_VK_HANDLE.load(Ordering::Acquire);
+    if cached != 0 {
+        return cached as *mut c_void;
+    }
+    let Ok(_open) = SYSTEM_VK_OPEN_LOCK.lock() else {
+        return core::ptr::null_mut();
+    };
+    let cached = SYSTEM_VK_HANDLE.load(Ordering::Acquire);
+    if cached != 0 {
+        return cached as *mut c_void;
+    }
+    if let Ok(handle) = turnip_loader::open_system_vulkan_loader() {
+        SYSTEM_VK_HANDLE.store(handle as usize, Ordering::Release);
+        handle
+    } else {
+        set_last_error(&turnip_loader::last_load_error());
+        core::ptr::null_mut()
+    }
+}
+
+/// `dlopen` handle that exports `vkGetInstanceProcAddr`: the opened custom driver when it is a
+/// usable loader, otherwise the Android system loader.
+#[no_mangle]
+pub extern "C" fn xe_vulkan_get_injected_handle() -> *mut c_void {
+    let custom = CUSTOM_VK_HANDLE.load(Ordering::Acquire);
+    let custom_state = (custom != 0).then_some(true);
+    match turnip_loader::select_loader_source(custom_state) {
+        turnip_loader::LoaderSource::CustomDriver => custom as *mut c_void,
+        turnip_loader::LoaderSource::SystemLoader => system_vulkan_handle(),
+    }
+}
+
+/// `vkGetInstanceProcAddr` of the injected handle (null when none can be opened).
+#[no_mangle]
+pub extern "C" fn xe_vulkan_get_instance_proc_addr() -> *mut c_void {
+    turnip_loader::instance_proc_addr(xe_vulkan_get_injected_handle())
 }
 
 #[no_mangle]
@@ -965,16 +1240,21 @@ mod tests {
     use super::*;
     use core::ffi::CStr;
 
-    #[test]
-    fn hello_and_lifecycle_and_batched_frame_export() {
-        // SAFETY: xe_hello_from_rust returns a static NUL-terminated UTF-8 string.
-        let s = unsafe { CStr::from_ptr(xe_hello_from_rust()) }
-            .to_str()
-            .expect("utf8");
-        assert!(s.contains("hello_from_rust"));
+    /// Serializes tests that use the process-global runtime state.
+    static RT_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-        let app = b"/tmp/xenia_app";
-        let cache = b"/tmp/xenia_cache";
+    fn scratch_dirs(tag: &str) -> (String, String) {
+        let base = std::env::temp_dir().join(format!("xf7_rt_{tag}_{}", std::process::id()));
+        let app = base.join("files");
+        let cache = base.join("cache");
+        (
+            app.to_str().expect("utf8").to_owned(),
+            cache.to_str().expect("utf8").to_owned(),
+        )
+    }
+
+    fn init_rt(tag: &str, sysmem: u8) -> (String, String) {
+        let (app, cache) = scratch_dirs(tag);
         let drv = b"Turnip A8xx";
         assert_eq!(
             xe_rt_init(
@@ -984,10 +1264,37 @@ mod tests {
                 cache.len(),
                 drv.as_ptr(),
                 drv.len(),
-                0
+                sysmem
             ),
             XeStatus::Ok as i32
         );
+        (app, cache)
+    }
+
+    fn launch(key: &str, toml: &str) -> i32 {
+        xe_rt_launch_title(key.as_ptr(), key.len(), toml.as_ptr(), toml.len())
+    }
+
+    fn last_error_text() -> String {
+        let mut buf = [0u8; 256];
+        let n = xe_rt_last_error(buf.as_mut_ptr(), buf.len());
+        assert!(n < buf.len());
+        assert_eq!(buf[n], 0);
+        String::from_utf8(buf[..n].to_vec()).expect("ascii")
+    }
+
+    #[test]
+    fn hello_and_lifecycle_and_batched_frame_export() {
+        let _serial = RT_TEST_LOCK.lock().expect("test lock");
+        // SAFETY: xe_hello_from_rust returns a static NUL-terminated UTF-8 string.
+        let s = unsafe { CStr::from_ptr(xe_hello_from_rust()) }
+            .to_str()
+            .expect("utf8");
+        assert!(s.contains("hello_from_rust"));
+
+        let (app, cache) = init_rt("lifecycle", 0);
+        assert!(Path::new(&app).join("xenia").is_dir());
+        assert!(Path::new(&cache).join("xenia").is_dir());
 
         let update = XeSurfaceUpdate {
             native_window_ptr: 0xDEAD_BEEF,
@@ -1031,6 +1338,182 @@ mod tests {
         let _ = std::fs::remove_file(&zip_path);
 
         assert_eq!(xe_rt_shutdown(), XeStatus::Ok as i32);
+    }
+
+    #[test]
+    fn launch_key_resolution() {
+        let none = |_: &str| None;
+        assert_eq!(
+            resolve_launch_path("/data/x.xex", none),
+            Ok("/data/x.xex".to_owned())
+        );
+        assert_eq!(
+            resolve_launch_path("content://doc/1", |k| (k == "content://doc/1")
+                .then_some(42)),
+            Ok("/proc/self/fd/42".to_owned())
+        );
+        assert!(resolve_launch_path("content://unknown", none).is_err());
+        assert!(resolve_launch_path("", none).is_err());
+        assert!(resolve_launch_path("a\0b", |_| Some(3)).is_err());
+        assert!(resolve_launch_path("/a\0b", none).is_err());
+    }
+
+    #[test]
+    fn launch_forwards_to_host_and_records_title_only_on_success() {
+        let _serial = RT_TEST_LOCK.lock().expect("test lock");
+        assert_eq!(launch("/x.xex", ""), XeStatus::NotInitialized as i32);
+        init_rt("launch", 0);
+
+        assert_eq!(launch("", ""), XeStatus::InvalidArg as i32);
+        assert!(last_error_text().contains("empty"));
+        assert_eq!(launch("content://nope", ""), XeStatus::InvalidArg as i32);
+        assert!(last_error_text().contains("registered"));
+        assert_eq!(launch("a\0b", ""), XeStatus::InvalidArg as i32);
+        assert!(last_error_text().contains("NUL"));
+        assert_eq!(launch("/x.xex", "a = \"b\0\""), XeStatus::InvalidArg as i32);
+
+        // No core is linked on the test host: the host reports it and nothing is recorded.
+        assert_eq!(launch("/x.xex", "a = 1"), XeStatus::CoreNotLinked as i32);
+        assert_eq!(
+            last_error_text(),
+            "the Xenia core is not linked into this build"
+        );
+        let active = rt_slot()
+            .read()
+            .expect("lock")
+            .as_ref()
+            .expect("init")
+            .active_title_uri
+            .clone();
+        assert_eq!(active, None);
+
+        assert_eq!(xe_rt_set_paused(1), XeStatus::CoreNotLinked as i32);
+        assert_eq!(xe_rt_core_status(), 0);
+        assert_eq!(xe_rt_stop_title(), XeStatus::Ok as i32);
+        assert_eq!(xe_rt_shutdown(), XeStatus::Ok as i32);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saf_key_resolves_to_proc_fd_and_stays_registered() {
+        use std::os::fd::IntoRawFd as _;
+        let path = std::env::temp_dir().join(format!("xf7_rt_saf_{}.bin", std::process::id()));
+        std::fs::write(&path, b"synthetic").expect("write");
+        let fd = File::open(&path).expect("open").into_raw_fd();
+        let _ = std::fs::remove_file(&path);
+        let key = format!("content://xf7.test/{fd}");
+        assert_eq!(saf_vfs::saf_register_fd(&key, fd, 9), XeStatus::Ok as i32);
+        let resolved = resolve_launch_path(&key, |k| saf_vfs::global_registry().raw_fd(k));
+        assert_eq!(resolved, Ok(format!("/proc/self/fd/{fd}")));
+        assert!(saf_vfs::global_registry().resolve_handle(&key).is_some());
+        assert_eq!(saf_vfs::saf_unregister_fd(&key), XeStatus::Ok as i32);
+    }
+
+    #[test]
+    fn surface_update_maps_core_not_linked_to_ok() {
+        let _serial = RT_TEST_LOCK.lock().expect("test lock");
+        init_rt("surface", 0);
+        let update = XeSurfaceUpdate {
+            native_window_ptr: 0,
+            width_px: 2520,
+            height_px: 1080,
+            posture: 0,
+            flex_split_enabled: 0,
+            _pad: [0; 2],
+        };
+        assert_eq!(xe_rt_update_surface(&raw const update), XeStatus::Ok as i32);
+        assert_eq!(xe_rt_shutdown(), XeStatus::Ok as i32);
+    }
+
+    #[test]
+    fn last_error_is_ascii_nul_terminated_and_reports_full_length() {
+        let mut out = [0xFFu8; 8];
+        assert_eq!(copy_ascii_message("caf\u{e9} ok\n", &mut out), 9);
+        assert_eq!(&out, b"caf?? o\0");
+        let mut one = [0xFFu8; 1];
+        assert_eq!(copy_ascii_message("abc", &mut one), 3);
+        assert_eq!(one, [0]);
+        let mut roomy = [0xFFu8; 8];
+        assert_eq!(copy_ascii_message("abc", &mut roomy), 3);
+        assert_eq!(&roomy[..4], b"abc\0");
+        assert_eq!(copy_ascii_message("abc", &mut []), 3);
+        assert_eq!(
+            xe_rt_last_error(core::ptr::null_mut(), 0),
+            last_error_text_len()
+        );
+    }
+
+    fn last_error_text_len() -> usize {
+        LAST_ERROR.lock().map(|g| g.len()).unwrap_or_default()
+    }
+
+    #[test]
+    fn tu_debug_sysmem_is_merged_into_existing_value() {
+        assert_eq!(tu_debug_with_sysmem(None), "sysmem");
+        assert_eq!(tu_debug_with_sysmem(Some("")), "sysmem");
+        assert_eq!(tu_debug_with_sysmem(Some("noubwc")), "noubwc,sysmem");
+        assert_eq!(tu_debug_with_sysmem(Some("noubwc,sysmem")), "noubwc,sysmem");
+    }
+
+    #[test]
+    fn injected_handle_falls_back_to_system_loader_without_custom_driver() {
+        use turnip_loader::{select_loader_source, LoaderSource};
+        assert_eq!(select_loader_source(None), LoaderSource::SystemLoader);
+        assert_eq!(
+            select_loader_source(Some(false)),
+            LoaderSource::SystemLoader
+        );
+        assert_eq!(select_loader_source(Some(true)), LoaderSource::CustomDriver);
+    }
+
+    #[test]
+    fn frame_timestamps_follow_the_monotonic_clock() {
+        let _serial = RT_TEST_LOCK.lock().expect("test lock");
+        init_rt("clock", 0);
+        let metrics = XeFrameMetrics {
+            frame_index: 7,
+            frame_time_ns: 33_333_333,
+            cpu_work_ns: 33_333_333,
+            ..XeFrameMetrics::default()
+        };
+        let mut target = XeFramePacingTarget::default();
+        assert_eq!(
+            xe_rt_on_frame_presented(&raw const metrics, &raw mut target),
+            0
+        );
+        let first = telemetry_ring::global_ring()
+            .latest_slot()
+            .expect("slot")
+            .timestamp_ns;
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert_eq!(
+            xe_rt_on_frame_presented(&raw const metrics, &raw mut target),
+            0
+        );
+        let second = telemetry_ring::global_ring()
+            .latest_slot()
+            .expect("slot")
+            .timestamp_ns;
+        // Real elapsed time (>= 30 ms), not the 33 ms the frame time would add.
+        assert!(second > first);
+        assert!(second - first >= 30_000_000);
+        assert!(second - first < 10_000_000_000);
+        assert_eq!(xe_rt_shutdown(), XeStatus::Ok as i32);
+    }
+
+    #[test]
+    fn input_connection_ffi() {
+        assert_eq!(xe_input_set_connected(4, 1), XeStatus::InvalidArg as i32);
+        assert_eq!(xe_input_push_key(3, 96, 1), XeStatus::Ok as i32);
+        assert_ne!(xe_input_connected_mask() & 0b1000, 0);
+        assert_eq!(xe_input_set_connected(3, 0), XeStatus::Ok as i32);
+        assert_eq!(xe_input_connected_mask() & 0b1000, 0);
+        let mut st = XeGamepadState::default();
+        assert_eq!(xe_input_poll_state(3, &raw mut st), XeStatus::Ok as i32);
+        assert_eq!(st, XeGamepadState::default());
+        assert_eq!(xe_input_set_connected(3, 1), XeStatus::Ok as i32);
+        assert_ne!(xe_input_connected_mask() & 0b1000, 0);
+        assert_eq!(xe_input_set_connected(3, 0), XeStatus::Ok as i32);
     }
 
     #[test]

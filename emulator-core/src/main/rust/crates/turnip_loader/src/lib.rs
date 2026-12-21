@@ -13,7 +13,7 @@ use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 pub use sha256::{sha256_bytes, sha256_hex};
 pub use zip_safe::{
@@ -823,6 +823,7 @@ pub fn dlopen_turnip_library_with_dir(
         unsafe {
             let _ = dlclose(handle);
         }
+        record_load_error(missing_loader_symbol_reason(soname));
         return Err(DriverError::LoadFailed);
     }
     Ok(handle)
@@ -857,6 +858,7 @@ pub fn dlopen_turnip_library_with_dir(
         unsafe {
             let _ = dlclose(handle);
         }
+        record_load_error(missing_loader_symbol_reason(path_str));
         return Err(DriverError::LoadFailed);
     }
     Ok(handle)
@@ -868,6 +870,109 @@ pub fn dlopen_turnip_library_with_dir(
     _so_path: &Path,
     _native_lib_dir: Option<&Path>,
 ) -> Result<*mut c_void, DriverError> {
+    Err(DriverError::LoadFailed)
+}
+
+/// Reason recorded when a driver library cannot serve as a Vulkan loader.
+fn missing_loader_symbol_reason(library: &str) -> String {
+    format!(
+        "driver library {library} exports no vkGetInstanceProcAddr (a Mesa HAL module exports only HMI), so it cannot be used as a Vulkan loader"
+    )
+}
+
+static LAST_LOAD_ERROR: Mutex<String> = Mutex::new(String::new());
+
+fn record_load_error(reason: String) {
+    if let Ok(mut guard) = LAST_LOAD_ERROR.lock() {
+        *guard = reason;
+    }
+}
+
+/// Human-readable reason of the most recent driver or loader open failure (empty when none).
+#[must_use]
+pub fn last_load_error() -> String {
+    LAST_LOAD_ERROR
+        .lock()
+        .map_or_else(|_| String::new(), |g| g.clone())
+}
+
+/// Where the Vulkan handle injected into the emulator core comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoaderSource {
+    /// The opened custom driver library, which exports `vkGetInstanceProcAddr`.
+    CustomDriver,
+    /// The Android system loader opened with `dlopen("libvulkan.so")`.
+    SystemLoader,
+}
+
+/// Chooses the injected handle source. `custom_exports_loader_entry` is `None` when no custom
+/// driver is open and `Some(exports vkGetInstanceProcAddr)` otherwise; a library without the
+/// entry point cannot be a loader, so the system loader is used.
+#[must_use]
+pub const fn select_loader_source(custom_exports_loader_entry: Option<bool>) -> LoaderSource {
+    match custom_exports_loader_entry {
+        Some(true) => LoaderSource::CustomDriver,
+        Some(false) | None => LoaderSource::SystemLoader,
+    }
+}
+
+/// Opens the Android system Vulkan loader at run time (never linked, `GATE-C6`) and checks that
+/// it exports `vkGetInstanceProcAddr`.
+///
+/// # Errors
+/// `LoadFailed` when the library cannot be opened or lacks the entry point; the reason is
+/// available from `last_load_error`.
+#[cfg(unix)]
+pub fn open_system_vulkan_loader() -> Result<*mut c_void, DriverError> {
+    const RTLD_LOCAL: c_int = 0;
+    const RTLD_NOW: c_int = 2;
+    extern "C" {
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> c_int;
+    }
+    // SAFETY: the library name is a NUL-terminated literal.
+    let handle = unsafe { dlopen(c"libvulkan.so".as_ptr(), RTLD_NOW | RTLD_LOCAL) };
+    if handle.is_null() {
+        record_load_error("the system Vulkan loader libvulkan.so could not be opened".to_owned());
+        return Err(DriverError::LoadFailed);
+    }
+    // SAFETY: handle is a valid dlopen handle and the symbol name is NUL-terminated.
+    if unsafe { dlsym(handle, c"vkGetInstanceProcAddr".as_ptr()) }.is_null() {
+        // SAFETY: handle is valid and not yet closed.
+        unsafe {
+            let _ = dlclose(handle);
+        }
+        record_load_error(missing_loader_symbol_reason("libvulkan.so"));
+        return Err(DriverError::LoadFailed);
+    }
+    Ok(handle)
+}
+
+/// Resolves `vkGetInstanceProcAddr` from an open loader handle (null when absent).
+#[cfg(unix)]
+#[must_use]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub fn instance_proc_addr(handle: *mut c_void) -> *mut c_void {
+    extern "C" {
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+    if handle.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: handle is a non-null dlopen handle and the symbol name is NUL-terminated.
+    unsafe { dlsym(handle, c"vkGetInstanceProcAddr".as_ptr()) }
+}
+
+#[cfg(not(unix))]
+#[must_use]
+pub fn instance_proc_addr(_handle: *mut c_void) -> *mut c_void {
+    core::ptr::null_mut()
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::missing_errors_doc)]
+pub fn open_system_vulkan_loader() -> Result<*mut c_void, DriverError> {
     Err(DriverError::LoadFailed)
 }
 
@@ -887,6 +992,27 @@ pub fn global_driver_manager() -> &'static RwLock<DriverManager> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loader_source_choice_without_dlopen() {
+        assert_eq!(select_loader_source(None), LoaderSource::SystemLoader);
+        assert_eq!(
+            select_loader_source(Some(false)),
+            LoaderSource::SystemLoader
+        );
+        assert_eq!(select_loader_source(Some(true)), LoaderSource::CustomDriver);
+    }
+
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    #[test]
+    fn library_without_loader_entry_is_rejected_with_reason() {
+        // libc exports neither vkGetInstanceProcAddr nor any Vulkan symbol.
+        let rc = dlopen_turnip_library(Path::new("libc.so.6"));
+        assert_eq!(rc, Err(DriverError::LoadFailed));
+        let reason = last_load_error();
+        assert!(reason.contains("vkGetInstanceProcAddr"), "{reason}");
+        assert!(reason.contains("HMI"), "{reason}");
+    }
 
     #[allow(clippy::cast_possible_truncation)]
     fn make_stored_zip(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
