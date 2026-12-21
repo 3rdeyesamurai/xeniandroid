@@ -37,6 +37,9 @@ class LibraryViewModel(
     private val _state = MutableStateFlow(LibraryUiState(folders = permissions.persistedTrees()))
     val state: StateFlow<LibraryUiState> = _state.asStateFlow()
 
+    /** Set on the main thread while a handoff or launch runs; a second tap is ignored until it ends. */
+    private var handoffInFlight = false
+
     init {
         rescan()
     }
@@ -75,10 +78,35 @@ class LibraryViewModel(
     /** Opens the title read-only and hands the detached fd to Rust `saf_vfs` ahead of launch. Local files need no handoff. */
     fun prepareTitle(title: TitleEntry) {
         if (title.isLocal) return _state.update { it.copy(message = "${title.name} is in the app's games folder, nothing to open") }
+        if (!beginHandoff(title)) return
         viewModelScope.launch {
-            val result = withContext(ioDispatcher) { handoff.handOff(title.documentUri) }
-            _state.update { it.copy(lastHandoff = result, message = describe(title, result)) }
+            try {
+                val result = withContext(ioDispatcher) { handoff.handOff(title.documentUri) }
+                _state.update { it.copy(lastHandoff = result, message = describe(title, result)) }
+            } finally {
+                handoffInFlight = false
+            }
         }
+    }
+
+    /**
+     * Claims the single handoff slot. Refused, with a message where the user needs one, while another handoff or launch is in
+     * flight, while a title holds the host (a fresh descriptor would replace the one that title may reopen), and for a loose
+     * `.xex` from a picked folder.
+     */
+    private fun beginHandoff(title: TitleEntry): Boolean {
+        if (handoffInFlight) return false
+        val refusal = when {
+            title.format == TitleFormat.Xex && !title.isLocal -> TitleScanner.XEX_NEEDS_FOLDER_NOTE
+            launcher?.canStart() == false -> "A title is already running. Stop it on the Play tab first."
+            else -> null
+        }
+        if (refusal != null) {
+            _state.update { it.copy(message = refusal) }
+            return false
+        }
+        handoffInFlight = true
+        return true
     }
 
     /**
@@ -87,22 +115,28 @@ class LibraryViewModel(
      */
     fun launchTitle(title: TitleEntry) {
         val l = launcher ?: return _state.update { it.copy(message = "Native runtime is not available in this build") }
+        if (!beginHandoff(title)) return
         viewModelScope.launch {
-            val (handed, outcome) = withContext(ioDispatcher) {
-                if (title.isLocal) {
-                    null to l.launch(title.documentUri)
-                } else {
-                    val h = handoff.handOff(title.documentUri)
-                    h to if (h is HandoffResult.Registered) l.launch(title.documentUri) else null
+            try {
+                val (handed, outcome) = withContext(ioDispatcher) {
+                    if (title.isLocal) {
+                        null to l.launch(title.documentUri)
+                    } else {
+                        val h = handoff.handOff(title.documentUri)
+                        h to if (h is HandoffResult.Registered) l.launch(title.documentUri) else null
+                    }
                 }
-            }
-            val text = if (outcome != null) TitleLauncher.describe(title.name, outcome) else describe(title, handed!!)
-            _state.update {
-                it.copy(
-                    lastHandoff = handed ?: it.lastHandoff,
-                    message = text,
-                    openEmulation = outcome == LaunchOutcome.Launched,
-                )
+                val text = if (outcome != null) TitleLauncher.describe(title.name, outcome) else describe(title, handed!!)
+                _state.update {
+                    it.copy(
+                        lastHandoff = handed ?: it.lastHandoff,
+                        message = text,
+                        // Only consumeLaunch clears the flag, so a later result cannot cancel a navigation in progress.
+                        openEmulation = it.openEmulation || outcome == LaunchOutcome.Launched,
+                    )
+                }
+            } finally {
+                handoffInFlight = false
             }
         }
     }

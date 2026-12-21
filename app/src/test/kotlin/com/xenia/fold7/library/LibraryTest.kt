@@ -4,6 +4,7 @@ import com.xenia.fold7.nativebridge.fake.FakeSafVfsBridge
 import com.xenia.fold7.testutil.MainDispatcherRule
 import kotlinx.coroutines.Dispatchers
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -48,8 +49,51 @@ class LibraryTest {
     @Test
     fun scannerClassifiesByExtensionCaseInsensitivelyAndRecurses() {
         val titles = TitleScanner.scan("tree", lister)
-        assertEquals(listOf("Alpha.xex", "deep.iso", "zeta.ISO"), titles.map { it.name })
-        assertEquals(listOf(TitleFormat.Xex, TitleFormat.Iso, TitleFormat.Iso), titles.map { it.format })
+        assertEquals(listOf("deep.iso", "zeta.ISO"), titles.map { it.name })
+        assertEquals(listOf(TitleFormat.Iso, TitleFormat.Iso), titles.map { it.format })
+    }
+
+    @Test
+    fun aLooseXexIsListedOnlyFromTheAppsOwnGamesFolder() {
+        val local = TitleScanner.scan("/games", lister)
+        assertEquals(listOf("Alpha.xex", "deep.iso", "zeta.ISO"), local.map { it.name })
+        assertEquals(listOf(TitleFormat.Xex, TitleFormat.Iso, TitleFormat.Iso), local.map { it.format })
+    }
+
+    @Test
+    fun packagesAreFoundByMagicOnlyInExtensionlessFilesOfTheOwnGamesFolder() {
+        val tree = FakeLister(
+            mapOf(
+                null to listOf(
+                    TreeNode("4D5307E6", "/games/4D5307E6", false, 100),
+                    TreeNode("data0000", "/games/data0000", false, 100),
+                    TreeNode("notes.txt", "/games/notes.txt", false, 1),
+                    TreeNode("pkg", "/games/pkg", false, 100),
+                ),
+            ),
+        )
+        val probed = mutableListOf<String>()
+        val probe: (String) -> Boolean = { probed += it; it.endsWith("4D5307E6") }
+        val local = TitleScanner.scan("/games", tree, probe)
+        assertEquals(listOf("4D5307E6" to TitleFormat.Package), local.map { it.name to it.format })
+        assertEquals(listOf("/games/4D5307E6", "/games/data0000", "/games/pkg"), probed)
+        assertTrue(TitleScanner.scan("tree", tree, probe).isEmpty())
+    }
+
+    @Test
+    fun packageMagicReadsFourBytesAndRecognisesLivePirsAndCon() {
+        val dir = java.nio.file.Files.createTempDirectory("pkg").toFile()
+        try {
+            fun file(name: String, bytes: ByteArray) = java.io.File(dir, name).also { it.writeBytes(bytes) }.path
+            assertTrue(PackageMagic.isPackage(file("a", "LIVE....".toByteArray())))
+            assertTrue(PackageMagic.isPackage(file("b", "PIRS....".toByteArray())))
+            assertTrue(PackageMagic.isPackage(file("c", "CON ....".toByteArray())))
+            assertFalse(PackageMagic.isPackage(file("d", "CONX....".toByteArray())))
+            assertFalse(PackageMagic.isPackage(file("e", "LIV".toByteArray())))
+            assertFalse(PackageMagic.isPackage(java.io.File(dir, "missing").path))
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 
     @Test
@@ -89,7 +133,7 @@ class LibraryTest {
         v.onTreePicked("content://tree/A")
         assertEquals(listOf("content://tree/A"), g.taken)
         assertEquals(listOf("content://tree/A"), v.state.value.folders)
-        assertEquals(3, v.state.value.titles.size)
+        assertEquals(2, v.state.value.titles.size)
     }
 
     @Test
@@ -103,7 +147,7 @@ class LibraryTest {
     fun foldersComeFromPersistedGrantsSoTheySurviveRestart() {
         val v = vm(FakeGateway(listOf("content://tree/A")))
         assertEquals(listOf("content://tree/A"), v.state.value.folders)
-        assertEquals(3, v.state.value.titles.size)
+        assertEquals(2, v.state.value.titles.size)
     }
 
     @Test

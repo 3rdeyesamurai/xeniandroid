@@ -55,6 +55,7 @@ fun LibraryScreen(
                     OutlinedButton(onClick = { onRemoveFolder(folder) }) { Text("Remove") }
                 }
             }
+            Text(TitleScanner.XEX_NEEDS_FOLDER_NOTE, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Row(horizontalArrangement = Arrangement.spacedBy(t.spacing.sm.dp)) {
                 Button(onClick = onAddFolder) { Text("Add folder") }
                 OutlinedButton(onClick = onRescan, enabled = !state.scanning) { Text("Rescan") }

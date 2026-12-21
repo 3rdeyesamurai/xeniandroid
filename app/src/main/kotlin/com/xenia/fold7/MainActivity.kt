@@ -76,7 +76,8 @@ class MainActivity : ComponentActivity() {
     /** Starts the launcher activity in a fresh task, then exits so the next title gets a clean process. */
     private fun restartProcess() {
         startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
-        Runtime.getRuntime().exit(0)
+        // Runtime.exit would run native static destructors while emulator threads are alive; a kill skips them.
+        android.os.Process.killProcess(android.os.Process.myPid())
     }
 
     override fun onDestroy() {

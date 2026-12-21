@@ -137,6 +137,8 @@ fun XeniaApp(container: AppContainer, callbacks: ShellCallbacks, driverExpectedS
                     onSurfaceAttached = { attached ->
                         posture.setSurfaceAttached(attached)
                         container.gamepadRouter.enabled = attached
+                        // Leaving Play pauses the title (the surface is gone); coming back resumes only that pause.
+                        if (attached) container.titlePauser.onPlayShown() else container.titlePauser.onPlayHidden()
                     },
                     emulation = emulationState,
                     onRefresh = emulation::refresh,

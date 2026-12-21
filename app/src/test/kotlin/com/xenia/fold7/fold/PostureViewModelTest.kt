@@ -85,6 +85,24 @@ class PostureViewModelTest {
     }
 
     @Test
+    fun aSurfaceReleaseReachesNativeEvenWhenTheViewportIsEmpty() {
+        val v = vm()
+        v.setSurfaceAttached(true)
+        v.setViewport(1920, 1080)
+        // Surface has no public no-arg constructor and is only a token here, so allocate it without running a constructor.
+        val unsafe = sun.misc.Unsafe::class.java.getDeclaredField("theUnsafe").apply { isAccessible = true }.get(null) as sun.misc.Unsafe
+        val surface = unsafe.allocateInstance(android.view.Surface::class.java) as android.view.Surface
+        v.setSurface(surface)
+        assertEquals(surface, runtime.surfaceUpdates.last().surface)
+        val sent = runtime.surfaceUpdates.size
+        v.setViewport(0, 0)
+        assertEquals(sent, runtime.surfaceUpdates.size)
+        v.setSurface(null)
+        assertEquals(sent + 1, runtime.surfaceUpdates.size)
+        assertEquals(null, runtime.surfaceUpdates.last().surface)
+    }
+
+    @Test
     fun theViewportNotTheWindowSizeIsWhatNativeReceives() {
         val v = vm()
         v.setSurfaceAttached(true)

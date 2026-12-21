@@ -93,7 +93,9 @@ class PostureViewModel(
     private fun pushSurfaceUpdate() {
         if (!surfaceAttached) return
         val s = _state.value
-        if (s.viewportWidthPx <= 0 || s.viewportHeightPx <= 0) return
+        // A live surface needs a usable viewport; releasing a surface native still holds must always reach native.
+        val releasing = surface == null && lastSent?.surface != null
+        if (!releasing && (s.viewportWidthPx <= 0 || s.viewportHeightPx <= 0)) return
         val update = SurfaceUpdate(s.viewportWidthPx, s.viewportHeightPx, s.posture, s.flexSplitEnabled, surface)
         if (update == lastSent) return
         lastSent = update

@@ -10,9 +10,13 @@ enum class CoreState(val label: String) {
     Unknown("Unknown"),
 }
 
-/** One line for the emulation screen: booting, running, paused or failed with the native error. */
+/**
+ * One line for the emulation screen: booting, running, paused, failed with the native error, or stopping with the reason
+ * (a title that exits by itself leaves the host stopping until Stop restarts the app).
+ */
 fun CoreStatus.describe(error: String): String = when {
     state == CoreState.Failed -> if (error.isBlank()) "Failed" else "Failed: $error"
+    state == CoreState.Stopping && error.isNotBlank() -> "$error. Tap Stop to restart the app."
     !linked && state == CoreState.Idle -> "This build does not contain the emulator core"
     else -> state.label
 }
