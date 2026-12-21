@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 
+#include "jni_utf8.h"
 #include "xenia_android_ffi.h"
 
 extern "C" int32_t xe_vulkan_open_turnip_driver(
@@ -15,17 +16,8 @@ namespace {
 
 constexpr size_t kMaxDriverJsonBytes = 1024 * 1024;
 
-std::string jstring_to_utf8(JNIEnv* env, jstring s) {
-  if (!s) return {};
-  const char* chars = env->GetStringUTFChars(s, nullptr);
-  if (!chars) {
-    if (env->ExceptionCheck()) env->ExceptionClear();
-    return {};
-  }
-  std::string out(chars);
-  env->ReleaseStringUTFChars(s, chars);
-  return out;
-}
+using fold7_jni::JStringToUtf8;
+using fold7_jni::Utf8ToJString;
 
 }  // namespace
 
@@ -41,18 +33,18 @@ Java_com_xenia_fold7_nativebridge_NativeRuntime_nativeDriverList(
     rc = xe_driver_list(buf.data(), buf.size(), &out_len);
   }
   if (rc != XE_STATUS_OK) {
-    return env->NewStringUTF("[]");
+    return Utf8ToJString(env, "[]");
   }
   std::string json(reinterpret_cast<const char*>(buf.data()), out_len);
-  return env->NewStringUTF(json.c_str());
+  return Utf8ToJString(env, json);
 }
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_xenia_fold7_nativebridge_NativeRuntime_nativeDriverImportZip(
     JNIEnv* env, jclass /*clazz*/, jint zip_fd, jstring expected_sha256,
     jstring extract_root) {
-  const std::string sha = jstring_to_utf8(env, expected_sha256);
-  const std::string root = jstring_to_utf8(env, extract_root);
+  const std::string sha = JStringToUtf8(env, expected_sha256);
+  const std::string root = JStringToUtf8(env, extract_root);
   std::vector<uint8_t> buf(8192);
   size_t out_len = 0;
   const int32_t rc = xe_driver_import_zip_fd(
@@ -63,16 +55,16 @@ Java_com_xenia_fold7_nativebridge_NativeRuntime_nativeDriverImportZip(
   if (rc != XE_STATUS_OK) {
     const std::string err =
         std::string("{\"error_code\":") + std::to_string(rc) + "}";
-    return env->NewStringUTF(err.c_str());
+    return Utf8ToJString(env, err);
   }
   std::string json(reinterpret_cast<const char*>(buf.data()), out_len);
-  return env->NewStringUTF(json.c_str());
+  return Utf8ToJString(env, json);
 }
 
 extern "C" JNIEXPORT jint JNICALL
 Java_com_xenia_fold7_nativebridge_NativeRuntime_nativeDriverSelect(
     JNIEnv* env, jclass /*clazz*/, jstring driver_id) {
-  const std::string id = jstring_to_utf8(env, driver_id);
+  const std::string id = JStringToUtf8(env, driver_id);
   return xe_driver_select(reinterpret_cast<const uint8_t*>(id.data()),
                           id.size());
 }
@@ -80,7 +72,7 @@ Java_com_xenia_fold7_nativebridge_NativeRuntime_nativeDriverSelect(
 extern "C" JNIEXPORT jint JNICALL
 Java_com_xenia_fold7_nativebridge_NativeRuntime_nativeDriverDelete(
     JNIEnv* env, jclass /*clazz*/, jstring driver_id) {
-  const std::string id = jstring_to_utf8(env, driver_id);
+  const std::string id = JStringToUtf8(env, driver_id);
   return xe_driver_delete(reinterpret_cast<const uint8_t*>(id.data()),
                           id.size());
 }
@@ -89,8 +81,8 @@ extern "C" JNIEXPORT jint JNICALL
 Java_com_xenia_fold7_nativebridge_NativeRuntime_nativeOpenVulkanDriver(
     JNIEnv* env, jclass /*clazz*/, jstring driver_id, jstring native_lib_dir,
     jboolean enable_sysmem_fallback) {
-  const std::string id = jstring_to_utf8(env, driver_id);
-  const std::string lib_dir = jstring_to_utf8(env, native_lib_dir);
+  const std::string id = JStringToUtf8(env, driver_id);
+  const std::string lib_dir = JStringToUtf8(env, native_lib_dir);
   return xe_vulkan_open_turnip_driver(
       reinterpret_cast<const uint8_t*>(id.data()), id.size(),
       reinterpret_cast<const uint8_t*>(lib_dir.data()), lib_dir.size(),
