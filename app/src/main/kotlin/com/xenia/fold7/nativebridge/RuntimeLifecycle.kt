@@ -23,6 +23,14 @@ class RuntimeLifecycle(
     var running: Boolean = false
         private set
 
+    /**
+     * True once [stop] saw [XeStatus.RESTART_REQUIRED] from `stopTitle`: the guest threads outlive the runtime, so the
+     * process must end after the shutdown. The Android-facing caller does that; this class stays JVM-testable.
+     */
+    @Volatile
+    var restartRequired: Boolean = false
+        private set
+
     @Synchronized
     fun start(): XeStatus {
         if (running) return XeStatus.OK
@@ -49,12 +57,12 @@ class RuntimeLifecycle(
         return status
     }
 
-    /** Stops any running title, then shuts the runtime down. Safe to call when not running. */
+    /** Stops any running title, then shuts the runtime down; sets [restartRequired] when the title could not be torn down. Safe to call when not running. */
     @Synchronized
     fun stop(): XeStatus {
         if (!running) return XeStatus.OK
         val status = try {
-            runtime.stopTitle()
+            if (runtime.stopTitle() == XeStatus.RESTART_REQUIRED) restartRequired = true
             runtime.shutdown()
         } catch (e: LinkageError) {
             XeStatus.UNSUPPORTED_PLATFORM_API

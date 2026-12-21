@@ -40,12 +40,15 @@ class FakeSafVfsBridge(var registerStatus: XeStatus = XeStatus.OK) : SafVfsBridg
     }
 }
 
+private const val STATE_RUNNING = 2
+private const val STATE_PAUSED = 3
+
 class FakeRuntimeBridge : RuntimeBridge {
     val surfaceUpdates = mutableListOf<SurfaceUpdate>()
     val thermalModeCalls = mutableListOf<Boolean>()
     var thermalModeStatus: XeStatus = XeStatus.NOT_INITIALIZED
     var launched: String? = null
-    var launchStatus: XeStatus = XeStatus.OK
+    var launchStatus: XeStatus = XeStatus.CORE_NOT_LINKED
     var stopStatus: XeStatus = XeStatus.OK
     var coreStatusWord: Int = 0
     var lastErrorText: String = ""
@@ -81,9 +84,11 @@ class FakeRuntimeBridge : RuntimeBridge {
         return stopStatus
     }
 
+    /** Mirrors the host: a pause or resume is accepted only while the title is Running or Paused. */
     override fun setPaused(paused: Boolean): XeStatus {
         pausedCalls += paused
-        return XeStatus.OK
+        val state = coreStatusWord and 0xFF
+        return if (state == STATE_RUNNING || state == STATE_PAUSED) XeStatus.OK else XeStatus.NOT_INITIALIZED
     }
 
     override fun coreStatus(): Int = coreStatusWord

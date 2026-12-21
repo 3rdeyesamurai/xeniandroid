@@ -17,7 +17,7 @@ enum class ExitAction { RestartProcess, BackToLibrary }
 
 data class EmulationUiState(
     val status: CoreStatus = CoreStatus.UNKNOWN,
-    /** `lastError()` while the core is failed, else "". */
+    /** `lastError()` while the core is failed or stopping, else "". */
     val error: String = "",
     val stopping: Boolean = false,
     val message: String? = null,
@@ -39,7 +39,7 @@ class EmulationViewModel(
         } catch (e: LinkageError) {
             CoreStatus.UNKNOWN
         }
-        val error = if (status.state == CoreState.Failed) runtime.lastError() else ""
+        val error = if (status.state == CoreState.Failed || status.state == CoreState.Stopping) runtime.lastError() else ""
         _state.update { it.copy(status = status, error = error) }
     }
 

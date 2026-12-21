@@ -23,6 +23,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
@@ -41,7 +44,8 @@ import kotlinx.coroutines.delay
  * Emulation host layout. The game surface is a `SurfaceView` sized to the largest exact 16:9 integer rectangle that fits
  * ([GameLayoutPlanner.viewport]); its size, not the window's, goes to native. Flex split puts the game in the upper band and
  * controls/HUD in the lower band (FR-FOLD-5). **Nothing here rotates the surface**: the presenter cannot pre-rotate, so the
- * screen asks for sensor-landscape while it is shown and restores the previous request when it leaves.
+ * screen requests sensor-landscape while it is shown and restores the previous request when it leaves. Whether the system
+ * honours that request on the Fold 7 inner display is unverified on device.
  */
 @Composable
 fun EmulationScreen(
@@ -68,10 +72,14 @@ fun EmulationScreen(
         onDispose { lock?.restore() }
     }
     val currentRefresh by rememberUpdatedState(onRefresh)
-    LaunchedEffect(Unit) {
-        while (true) {
-            currentRefresh()
-            delay(STATUS_POLL_MS)
+    val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(lifecycleOwner) {
+        // The poll runs only while the activity is visible.
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                currentRefresh()
+                delay(STATUS_POLL_MS)
+            }
         }
     }
     val t = LocalDesignTokens.current

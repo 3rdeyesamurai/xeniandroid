@@ -62,16 +62,42 @@ class EmulationTest {
     }
 
     @Test
-    fun launchWritesPresetsAndPassesTheBaseProfile() {
-        val rt = FakeRuntimeBridge()
+    fun launchWritesMissingPresetsAndPassesTheBaseProfile() {
+        val rt = FakeRuntimeBridge().apply { launchStatus = XeStatus.OK }
         val dir = tmp.root.resolve("xenia/config")
         val launcher = TitleLauncher(rt, FakeProfileSource(), dir)
-        dir.mkdirs()
-        dir.resolve("4D5307D5.config.toml").writeText("stale")
         assertEquals(LaunchOutcome.Launched, launcher.launch("/games/a.iso"))
         assertEquals(listOf("4D5307D5.config.toml"), dir.list()!!.toList())
         assertEquals("[Profile]\ntitle_id = \"4D5307D5\"\n", dir.resolve("4D5307D5.config.toml").readText())
         assertEquals(listOf("/games/a.iso" to "[GPU]\nbase = true\n"), rt.launchRequests)
+    }
+
+    @Test
+    fun launchKeepsAPresetThatAlreadyExists() {
+        val rt = FakeRuntimeBridge().apply { launchStatus = XeStatus.OK }
+        val dir = tmp.root.resolve("xenia/config")
+        dir.mkdirs()
+        dir.resolve("4D5307D5.config.toml").writeText("edited by the user")
+        TitleLauncher(rt, FakeProfileSource(), dir).launch("/games/a.iso")
+        assertEquals("edited by the user", dir.resolve("4D5307D5.config.toml").readText())
+    }
+
+    @Test
+    fun aLaunchIsOnlyStartedFromAnIdleOrFailedHost() {
+        val rt = FakeRuntimeBridge()
+        val launcher = TitleLauncher(rt, FakeProfileSource(), tmp.root.resolve("c"))
+        for ((word, expected) in listOf(0x100 to true, 0x105 to true, 0x101 to false, 0x102 to false, 0x103 to false, 0x104 to false)) {
+            rt.coreStatusWord = word
+            assertEquals("status 0x${word.toString(16)}", expected, launcher.canStart())
+        }
+    }
+
+    @Test
+    fun theFakeCoreRefusesALaunchUnlessToldOtherwise() {
+        val rt = FakeRuntimeBridge()
+        val out = TitleLauncher(rt, FakeProfileSource(), tmp.root.resolve("c")).launch("k")
+        assertEquals(LaunchOutcome.CoreNotLinked, out)
+        assertNull(rt.launched)
     }
 
     @Test
@@ -96,6 +122,16 @@ class EmulationTest {
         rt.coreStatusWord = 0x105
         vm.refresh()
         assertEquals("stale", vm.state.value.error)
+    }
+
+    @Test
+    fun aTitleThatExitedByItselfShowsTheReasonAndTheRestartHint() {
+        val rt = FakeRuntimeBridge().apply { coreStatusWord = 0x104; lastErrorText = "The title exited" }
+        val vm = EmulationViewModel(rt, Dispatchers.Unconfined)
+        vm.refresh()
+        assertEquals("The title exited", vm.state.value.error)
+        assertEquals("The title exited. Tap Stop to restart the app.", vm.state.value.status.describe(vm.state.value.error))
+        assertEquals("Stopping", CoreStatus.decode(0x104).describe(""))
     }
 
     @Test
@@ -130,6 +166,99 @@ class EmulationTest {
         p.onActivityStarted()
         p.onActivityStarted()
         assertEquals(listOf(true, false), rt.pausedCalls)
+    }
+
+    @Test
+    fun aPauseWishedForWhileBootingIsAppliedOnceTheTitleRuns() {
+        val rt = FakeRuntimeBridge().apply { coreStatusWord = 0x101 }
+        val polls = mutableListOf<Runnable>()
+        val p = TitlePauser(rt) { polls += it }
+        p.onActivityStopped()
+        assertTrue("the host would reject a pause while booting", rt.pausedCalls.isEmpty())
+        assertEquals(1, polls.size)
+        polls.removeAt(0).run()
+        assertTrue(rt.pausedCalls.isEmpty())
+        assertEquals("keeps polling while booting", 1, polls.size)
+        rt.coreStatusWord = 0x102
+        polls.removeAt(0).run()
+        assertEquals(listOf(true), rt.pausedCalls)
+        assertTrue(polls.isEmpty())
+        p.onActivityStarted()
+        assertEquals(listOf(true, false), rt.pausedCalls)
+    }
+
+    @Test
+    fun aBootingWishIsDroppedWhenTheActivityStartsAgain() {
+        val rt = FakeRuntimeBridge().apply { coreStatusWord = 0x101 }
+        val polls = mutableListOf<Runnable>()
+        val p = TitlePauser(rt) { polls += it }
+        p.onActivityStopped()
+        p.onActivityStarted()
+        rt.coreStatusWord = 0x102
+        polls.removeAt(0).run()
+        assertTrue(rt.pausedCalls.isEmpty())
+    }
+
+    @Test
+    fun aBootingWishIsDroppedWhenTheTitleFails() {
+        val rt = FakeRuntimeBridge().apply { coreStatusWord = 0x101 }
+        val polls = mutableListOf<Runnable>()
+        val p = TitlePauser(rt) { polls += it }
+        p.onPlayHidden()
+        rt.coreStatusWord = 0x105
+        polls.removeAt(0).run()
+        assertTrue(polls.isEmpty())
+        assertTrue(rt.pausedCalls.isEmpty())
+    }
+
+    @Test
+    fun leavingPlayPausesTheTitleAndReturningResumesIt() {
+        val rt = FakeRuntimeBridge().apply { coreStatusWord = 0x102 }
+        val p = TitlePauser(rt)
+        p.onPlayHidden()
+        p.onPlayShown()
+        p.onPlayShown()
+        assertEquals(listOf(true, false), rt.pausedCalls)
+    }
+
+    @Test
+    fun showingPlayDoesNotResumeATitleTheActivityPausedAndTheReverse() {
+        val rt = FakeRuntimeBridge().apply { coreStatusWord = 0x102 }
+        val p = TitlePauser(rt)
+        p.onActivityStopped()
+        rt.coreStatusWord = 0x103
+        p.onPlayShown()
+        assertEquals(listOf(true), rt.pausedCalls)
+        p.onActivityStarted()
+        assertEquals(listOf(true, false), rt.pausedCalls)
+
+        val rt2 = FakeRuntimeBridge().apply { coreStatusWord = 0x102 }
+        val q = TitlePauser(rt2)
+        q.onPlayHidden()
+        rt2.coreStatusWord = 0x103
+        q.onActivityStopped()
+        q.onActivityStarted()
+        assertEquals("the tab pause still holds", listOf(true), rt2.pausedCalls)
+        q.onPlayShown()
+        assertEquals(listOf(true, false), rt2.pausedCalls)
+    }
+
+    @Test
+    fun aTitleSomeoneElsePausedIsNeverResumedByThePauser() {
+        val rt = FakeRuntimeBridge().apply { coreStatusWord = 0x103 }
+        val p = TitlePauser(rt)
+        p.onPlayHidden()
+        p.onPlayShown()
+        assertTrue(rt.pausedCalls.isEmpty())
+    }
+
+    @Test
+    fun theFakeHostRejectsAPauseUnlessRunningOrPaused() {
+        val rt = FakeRuntimeBridge()
+        for ((word, ok) in listOf(0x100 to false, 0x101 to false, 0x102 to true, 0x103 to true, 0x104 to false, 0x105 to false)) {
+            rt.coreStatusWord = word
+            assertEquals(ok, rt.setPaused(true) == XeStatus.OK)
+        }
     }
 
     @Test

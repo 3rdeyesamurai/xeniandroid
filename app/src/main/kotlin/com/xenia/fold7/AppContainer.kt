@@ -72,7 +72,8 @@ class AppContainer(
     val runtimeLifecycle = RuntimeLifecycle(bridges.runtime, context.filesDir.absolutePath, context.cacheDir.absolutePath, store)
     val gamepadRouter = GamepadEventRouter(bridges.inputEvents)
     val gamepads: GamepadSource = InputManagerGamepadSource(context)
-    val titlePauser = TitlePauser(bridges.runtime)
+    private val pausePoller = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "xenia-pause-poll").apply { isDaemon = true } }
+    val titlePauser = TitlePauser(bridges.runtime) { task -> pausePoller.schedule(task, PAUSE_POLL_MS, java.util.concurrent.TimeUnit.MILLISECONDS) }
     private val titleLauncher = TitleLauncher(
         bridges.runtime,
         AssetProfileSource(context.assets),
@@ -104,8 +105,12 @@ class AppContainer(
         lifecycleExecutor.execute { runtimeLifecycle.start() }
     }
 
+    /** Stops the title and the runtime; when the guest could not be torn down the process ends, so the next launch starts clean. */
     fun stopRuntimeAsync() {
-        lifecycleExecutor.execute { runtimeLifecycle.stop() }
+        lifecycleExecutor.execute {
+            runtimeLifecycle.stop()
+            if (runtimeLifecycle.restartRequired) android.os.Process.killProcess(android.os.Process.myPid())
+        }
     }
 
     private fun diagnosticZipPath(): String {
@@ -158,6 +163,7 @@ class AppContainer(
 
     companion object {
         const val DRIVER_MANIFEST_ASSET = "drivers/driver-manifest.json"
+        private const val PAUSE_POLL_MS = 250L
     }
 }
 

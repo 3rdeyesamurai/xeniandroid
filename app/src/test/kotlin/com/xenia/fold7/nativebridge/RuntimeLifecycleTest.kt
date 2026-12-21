@@ -79,6 +79,25 @@ class RuntimeLifecycleTest {
     }
 
     @Test
+    fun stopRecordsThatTheProcessMustRestartWhenTheTitleCouldNotBeTornDown() {
+        val l = lifecycle()
+        l.start()
+        api.statusFor["stopTitle"] = XeStatus.RESTART_REQUIRED
+        l.stop()
+        assertEquals(listOf("stopTitle", "shutdown"), api.calls.takeLast(2))
+        assertTrue(l.restartRequired)
+        assertFalse(l.running)
+    }
+
+    @Test
+    fun aCleanStopDoesNotAskForARestart() {
+        val l = lifecycle()
+        l.start()
+        l.stop()
+        assertFalse(l.restartRequired)
+    }
+
+    @Test
     fun missingLibraryNeverCrashesTheLifecycle() {
         val throwing = object : RecordingNativeRuntimeApi() {
             override fun init(appPrivateDir: String, cacheDir: String, activeDriverId: String, tuDebugSysmem: Boolean): XeStatus =
