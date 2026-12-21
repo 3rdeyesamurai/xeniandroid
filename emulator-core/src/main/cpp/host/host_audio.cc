@@ -30,6 +30,10 @@ std::atomic<bool> g_stream_claimed{false};
 std::atomic<bool> g_stream_live{false};
 std::atomic<bool> g_output_enabled{true};
 std::atomic<bool> g_needs_restart{false};
+// Serialises every AAudio stream open, close and restart decision, which the
+// emulator thread, the guest audio worker, the UI thread and the pause worker
+// all reach. Never held in the AAudio callback.
+std::mutex g_stream_mutex;
 
 constexpr uint32_t kSampleRate = AudioDriver::kFrameFrequencyDefault;
 constexpr uint32_t kChannels = AudioDriver::kFrameChannelsDefault;
@@ -55,8 +59,12 @@ class RustAudioDriver final : public AudioDriver {
     }
     initialized_ = true;
     pacing_thread_ = std::thread([this] { PacingLoop(); });
+    std::lock_guard<std::mutex> stream_lock(g_stream_mutex);
     g_stream_live.store(true, std::memory_order_release);
-    if (xe_aaudio_start(kSampleRate, kChannels) != XE_STATUS_OK) {
+    // A disabled output (paused) stays stopped until SetAudioOutputEnabled
+    // turns it on.
+    if (g_output_enabled.load(std::memory_order_acquire) &&
+        xe_aaudio_start(kSampleRate, kChannels) != XE_STATUS_OK) {
       // The 500 ms tick keeps retrying; the guest is paced by the wall clock
       // meanwhile.
       XELOGW("AAudio stream did not start; retrying from the host tick");
@@ -70,7 +78,10 @@ class RustAudioDriver final : public AudioDriver {
       return;
     }
     initialized_ = false;
-    g_stream_live.store(false, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> stream_lock(g_stream_mutex);
+      g_stream_live.store(false, std::memory_order_release);
+    }
     {
       std::lock_guard<std::mutex> lock(mutex_);
       stop_ = true;
@@ -79,7 +90,10 @@ class RustAudioDriver final : public AudioDriver {
     if (pacing_thread_.joinable()) {
       pacing_thread_.join();
     }
-    xe_aaudio_stop();
+    {
+      std::lock_guard<std::mutex> stream_lock(g_stream_mutex);
+      xe_aaudio_stop();
+    }
     xe_audio_shutdown();
     g_stream_claimed.store(false, std::memory_order_release);
   }
@@ -229,6 +243,7 @@ AudioDriver* RustAudioSystem::CreateDriver(xe::threading::Semaphore* semaphore,
 }
 
 void SetAudioOutputEnabled(bool enabled) {
+  std::lock_guard<std::mutex> stream_lock(g_stream_mutex);
   g_output_enabled.store(enabled, std::memory_order_release);
   if (!g_stream_live.load(std::memory_order_acquire)) {
     return;
@@ -241,6 +256,7 @@ void SetAudioOutputEnabled(bool enabled) {
 }
 
 void AudioTick() {
+  std::lock_guard<std::mutex> stream_lock(g_stream_mutex);
   if (!g_stream_live.load(std::memory_order_acquire) ||
       !g_output_enabled.load(std::memory_order_acquire)) {
     return;
