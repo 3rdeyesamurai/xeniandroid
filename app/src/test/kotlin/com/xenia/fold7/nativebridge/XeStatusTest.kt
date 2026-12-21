@@ -13,7 +13,8 @@ class XeStatusTest {
             XeStatus.DRIVER_SHA_MISMATCH to -8, XeStatus.DRIVER_ZIP_UNSAFE to -9, XeStatus.DRIVER_ELF_INVALID to -10,
             XeStatus.DRIVER_LOAD_FAILED to -11, XeStatus.CACHE_CORRUPT to -12, XeStatus.CACHE_STORAGE_LOW to -13,
             XeStatus.RING_FULL to -14, XeStatus.RING_EMPTY to -15, XeStatus.AUDIO_STREAM_DISCONNECTED to -16,
-            XeStatus.UNSUPPORTED_PLATFORM_API to -17, XeStatus.INTERNAL_ERROR to -99,
+            XeStatus.UNSUPPORTED_PLATFORM_API to -17, XeStatus.CORE_NOT_LINKED to -18, XeStatus.RESTART_REQUIRED to 1,
+            XeStatus.INTERNAL_ERROR to -99,
         )
         assertEquals(XeStatus.entries.size, expected.size)
         for ((s, code) in expected) {

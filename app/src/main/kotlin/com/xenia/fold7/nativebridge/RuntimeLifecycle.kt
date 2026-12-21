@@ -2,6 +2,7 @@ package com.xenia.fold7.nativebridge
 
 import com.xenia.fold7.core.KeyValueStore
 import com.xenia.fold7.drivers.DriverManagerViewModel
+import com.xenia.fold7.thermal.ThermalViewModel
 
 /**
  * Owns `xe_rt_init` / `xe_rt_shutdown` for the process. Idempotent and thread-safe: [start] may be called from the Application
@@ -37,6 +38,14 @@ class RuntimeLifecycle(
         }
         running = status == XeStatus.OK || status == XeStatus.ALREADY_INITIALIZED
         lastStatus = status
+        // The stored Thermal Mode choice is applied to the governor as soon as the runtime exists.
+        if (running) {
+            try {
+                runtime.setThermalMode(store.getBoolean(ThermalViewModel.KEY_THERMAL_MODE, false))
+            } catch (e: LinkageError) {
+                // The library vanished between init and this call; lastStatus already reports init.
+            }
+        }
         return status
     }
 

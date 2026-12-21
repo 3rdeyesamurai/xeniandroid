@@ -27,6 +27,9 @@ import androidx.compose.runtime.Composable
 import com.xenia.fold7.ui.components.LocalControlsBandTopPx
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.movableContentOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import com.xenia.fold7.ui.theme.XeniaSize
@@ -48,6 +51,8 @@ import com.xenia.fold7.drivers.DriverBadgeKind
 import com.xenia.fold7.drivers.DriverManagerScreen
 import com.xenia.fold7.drivers.DriverManagerViewModel
 import com.xenia.fold7.emulation.EmulationScreen
+import com.xenia.fold7.emulation.EmulationViewModel
+import com.xenia.fold7.emulation.ExitAction
 import com.xenia.fold7.emulation.FlexControlsPane
 import com.xenia.fold7.fold.GameLayout
 import com.xenia.fold7.fold.PostureViewModel
@@ -61,7 +66,7 @@ import com.xenia.fold7.thermal.PerformanceScreen
 import com.xenia.fold7.thermal.ThermalViewModel
 
 /** Pickers live in the Activity (ActivityResult APIs); the shell only asks for them. */
-class ShellCallbacks(val onPickGameFolder: () -> Unit, val onPickDriverZip: () -> Unit)
+class ShellCallbacks(val onPickGameFolder: () -> Unit, val onPickDriverZip: () -> Unit, val onRestartProcess: () -> Unit = {})
 
 @Composable
 fun XeniaApp(container: AppContainer, callbacks: ShellCallbacks, driverExpectedSha: (String) -> Unit) {
@@ -73,6 +78,7 @@ fun XeniaApp(container: AppContainer, callbacks: ShellCallbacks, driverExpectedS
     val mapper = viewModel<ControllerMapperViewModel>(factory = factory)
     val hud = viewModel<HudViewModel>(factory = factory)
     val nativeDiagnostics = viewModel<NativeDiagnosticsViewModel>(factory = factory)
+    val emulation = viewModel<EmulationViewModel>(factory = factory)
 
     val postureState by posture.state.collectAsStateWithLifecycle()
     val libraryState by library.state.collectAsStateWithLifecycle()
@@ -82,8 +88,14 @@ fun XeniaApp(container: AppContainer, callbacks: ShellCallbacks, driverExpectedS
     val hudState by hud.state.collectAsStateWithLifecycle()
     val nativeState by nativeDiagnostics.state.collectAsStateWithLifecycle()
     val nativeLive by nativeDiagnostics.live.collectAsStateWithLifecycle()
+    val emulationState by emulation.state.collectAsStateWithLifecycle()
 
-    LaunchedEffect(Unit) { container.gamepads.gamepads().collect { mapper.onGamepadsChanged(it) } }
+    LaunchedEffect(Unit) {
+        container.gamepads.gamepads().collect {
+            mapper.onGamepadsChanged(it)
+            container.gamepadRouter.onGamepadsChanged(it.size)
+        }
+    }
 
     val nav = rememberNavController()
     val backStack by nav.currentBackStackEntryAsState()
@@ -99,6 +111,20 @@ fun XeniaApp(container: AppContainer, callbacks: ShellCallbacks, driverExpectedS
             restoreState = true
         }
     }
+    LaunchedEffect(libraryState.openEmulation) {
+        if (libraryState.openEmulation) {
+            navigate(AppDestination.Play)
+            library.consumeLaunch()
+        }
+    }
+    LaunchedEffect(emulationState.exit) {
+        when (emulationState.exit) {
+            ExitAction.RestartProcess -> callbacks.onRestartProcess()
+            ExitAction.BackToLibrary -> navigate(AppDestination.Library)
+            null -> return@LaunchedEffect
+        }
+        emulation.consumeExit()
+    }
     val destinations: @Composable () -> Unit = {
         NavHost(nav, startDestination = AppDestination.Library.route) {
             composable(AppDestination.Library.route) {
@@ -112,6 +138,10 @@ fun XeniaApp(container: AppContainer, callbacks: ShellCallbacks, driverExpectedS
                         posture.setSurfaceAttached(attached)
                         container.gamepadRouter.enabled = attached
                     },
+                    emulation = emulationState,
+                    onRefresh = emulation::refresh,
+                    onStop = emulation::stop,
+                    onViewport = posture::setViewport,
                     onSurface = posture::setSurface,
                     driverBadge = driverState.registry.active?.let(DriverBadgeKind::of))
             }
@@ -159,10 +189,15 @@ fun XeniaApp(container: AppContainer, callbacks: ShellCallbacks, driverExpectedS
         }
     }
 
+    // One movable instance of the destinations, so entering or leaving tabletop moves the NavHost (and the game
+    // SurfaceView inside it) between the two shells instead of disposing and recreating it.
+    val latestDestinations by rememberUpdatedState(destinations)
+    val movableDestinations = remember { movableContentOf { latestDestinations() } }
+
     Surface(Modifier.fillMaxSize()) {
         val flex = postureState.layout as? GameLayout.FlexSplit
         if (flex != null) {
-            FlexShell(flex, current, navigate, destinations)
+            FlexShell(flex, current, navigate, movableDestinations)
         } else {
             Scaffold(bottomBar = { if (compact) ShellNavigationBar(current, navigate) }) { inner ->
                 Row(Modifier.fillMaxSize().padding(inner)) {
@@ -170,7 +205,7 @@ fun XeniaApp(container: AppContainer, callbacks: ShellCallbacks, driverExpectedS
                     Box(Modifier.weight(1f), contentAlignment = Alignment.TopCenter) {
                         // Play is full-bleed; every other screen is capped at the design system's content max width.
                         val maxWidth = if (current == AppDestination.Play) Dp.Unspecified else XeniaSize.contentMaxWidth
-                        Box(Modifier.widthIn(max = maxWidth)) { destinations() }
+                        Box(Modifier.widthIn(max = maxWidth)) { movableDestinations() }
                     }
                 }
             }

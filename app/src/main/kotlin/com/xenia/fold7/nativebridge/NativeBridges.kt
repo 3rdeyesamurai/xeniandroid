@@ -47,7 +47,16 @@ interface RuntimeBridge {
 
     fun launchTitle(uriKey: String, overrideToml: String): XeStatus
 
+    /** Returns [XeStatus.RESTART_REQUIRED] once the title is quiesced; the caller then restarts the process. */
     fun stopTitle(): XeStatus
+
+    fun setPaused(paused: Boolean): XeStatus
+
+    /** Raw core status word; decode with [com.xenia.fold7.emulation.CoreStatus.decode]. */
+    fun coreStatus(): Int
+
+    /** Most recent launch or setup failure, or "" when there is none. */
+    fun lastError(): String
 
     fun updateSurface(update: SurfaceUpdate): XeStatus
 
@@ -116,6 +125,9 @@ interface InputEventBridge {
     fun pushKey(playerIdx: Int, keyCode: Int, pressed: Boolean): XeStatus
 
     fun pushMotion(playerIdx: Int, deviceId: Int, axes: MotionAxes): XeStatus
+
+    /** `xe_input_set_connected`; disconnecting clears the slot's buttons and sticks natively. */
+    fun setConnected(playerIdx: Int, connected: Boolean): XeStatus
 }
 
 /** The twelve raw axes of `XeRawMotionAxes`, in the units Android reports them (sticks -1..1, y down positive). */
@@ -155,4 +167,6 @@ object NoopInputEventBridge : InputEventBridge {
     override fun pushKey(playerIdx: Int, keyCode: Int, pressed: Boolean): XeStatus = XeStatus.NOT_INITIALIZED
 
     override fun pushMotion(playerIdx: Int, deviceId: Int, axes: MotionAxes): XeStatus = XeStatus.NOT_INITIALIZED
+
+    override fun setConnected(playerIdx: Int, connected: Boolean): XeStatus = XeStatus.NOT_INITIALIZED
 }

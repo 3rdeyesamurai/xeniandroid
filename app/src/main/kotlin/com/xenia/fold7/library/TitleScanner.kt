@@ -12,7 +12,10 @@ data class TitleEntry(
     val documentUri: String,
     val sizeBytes: Long,
     val format: TitleFormat,
-)
+) {
+    /** A file in the app's own games folder: [documentUri] is an absolute path and needs no SAF registration. */
+    val isLocal: Boolean get() = documentUri.startsWith("/")
+}
 
 /** One file or directory reported by a tree lister. */
 data class TreeNode(val name: String, val documentUri: String, val isDirectory: Boolean, val sizeBytes: Long)
@@ -86,5 +89,16 @@ class DocumentsContractLister(private val context: Context) : TreeLister {
         } catch (e: IllegalArgumentException) {
         }
         return nodes
+    }
+}
+
+/**
+ * Lists a directory in the app's own external files dir. A node's [TreeNode.documentUri] is its absolute path, which
+ * starts with '/' and is passed to native directly as the launch key (no SAF registration).
+ */
+class FileTreeLister : TreeLister {
+    override fun children(parentUri: String?, treeUri: String): List<TreeNode> {
+        val dir = java.io.File(parentUri ?: treeUri)
+        return dir.listFiles().orEmpty().map { TreeNode(it.name, it.absolutePath, it.isDirectory, if (it.isDirectory) -1 else it.length()) }
     }
 }

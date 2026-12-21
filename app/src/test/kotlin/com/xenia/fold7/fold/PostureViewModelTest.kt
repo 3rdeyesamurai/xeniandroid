@@ -34,14 +34,16 @@ class PostureViewModelTest {
     fun attachingASurfacePushesCurrentGeometry() {
         val v = vm()
         v.onWindowChanged(flatWindow, 2184, 1968, density = 1f)
+        v.setViewport(2176, 1224)
         v.setSurfaceAttached(true)
-        assertEquals(listOf(SurfaceUpdate(2184, 1968, FoldPosture.UnfoldedFlat, true)), runtime.surfaceUpdates)
+        assertEquals(listOf(SurfaceUpdate(2176, 1224, FoldPosture.UnfoldedFlat, true)), runtime.surfaceUpdates)
     }
 
     @Test
     fun postureChangesWhileAttachedPushOneUpdateEach_withoutDuplicates() {
         val v = vm()
         v.setSurfaceAttached(true)
+        v.setViewport(1920, 1080)
         v.onWindowChanged(flatWindow, 2184, 1968, density = 1f)
         v.onWindowChanged(flatWindow, 2184, 1968, density = 1f) // identical: deduplicated
         v.onWindowChanged(flexWindow, 2184, 1968, density = 1f)
@@ -67,6 +69,7 @@ class PostureViewModelTest {
     fun detachResetsDedupeSoReattachResendsGeometry() {
         val v = vm()
         v.onWindowChanged(flatWindow, 2184, 1968, density = 1f)
+        v.setViewport(2176, 1224)
         v.setSurfaceAttached(true)
         v.setSurfaceAttached(false)
         v.setSurfaceAttached(true)
@@ -79,5 +82,15 @@ class PostureViewModelTest {
         v.setSurfaceAttached(true)
         v.onWindowChanged(flatWindow, 0, 0, density = 1f)
         assertTrue(runtime.surfaceUpdates.isEmpty())
+    }
+
+    @Test
+    fun theViewportNotTheWindowSizeIsWhatNativeReceives() {
+        val v = vm()
+        v.setSurfaceAttached(true)
+        v.onWindowChanged(coverWindow, 2520, 1080, density = 1f)
+        assertTrue(runtime.surfaceUpdates.isEmpty()) // no viewport reported yet
+        v.setViewport(1920, 1080)
+        assertEquals(listOf(1920 to 1080), runtime.surfaceUpdates.map { it.widthPx to it.heightPx })
     }
 }

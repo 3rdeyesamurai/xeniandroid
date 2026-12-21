@@ -17,6 +17,8 @@ open class RecordingNativeRuntimeApi : NativeRuntimeApi {
     var listJson: String = "[]"
     var importJson: String = "{\"error_code\":-99}"
     var hudJson: String = "{}"
+    var coreStatusWord: Int = 0
+    var lastErrorText: String = ""
     var safHandle: Long = -1
     var helloText: String = "hello_from_rust:recording"
     var pageSize: Long = 16384
@@ -44,6 +46,12 @@ open class RecordingNativeRuntimeApi : NativeRuntimeApi {
     override fun launchTitle(uriKey: String, overrideToml: String) = rec("launchTitle", uriKey, overrideToml)
 
     override fun stopTitle() = rec("stopTitle")
+
+    override fun setPaused(paused: Boolean) = rec("setPaused", paused)
+
+    override fun coreStatus(): Int = coreStatusWord.also { calls += "coreStatus" }
+
+    override fun lastError(): String = lastErrorText.also { calls += "lastError" }
 
     override fun updateSurface(surface: Surface?, widthPx: Int, heightPx: Int, posture: Int, flexSplitEnabled: Boolean) =
         rec("updateSurface", surface != null, widthPx, heightPx, posture, flexSplitEnabled)
@@ -79,6 +87,8 @@ open class RecordingNativeRuntimeApi : NativeRuntimeApi {
         rec("setInputMapping", playerIdx, androidKeyCode, xinputButtonMask)
 
     override fun setInputDeadzone(playerIdx: Int, deadzone: Float) = rec("setInputDeadzone", playerIdx, deadzone)
+
+    override fun setInputConnected(playerIdx: Int, connected: Boolean) = rec("setInputConnected", playerIdx, connected)
 
     override fun driverListJson(): String = listJson.also { calls += "driverList" }
 

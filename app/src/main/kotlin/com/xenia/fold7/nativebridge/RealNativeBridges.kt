@@ -36,6 +36,12 @@ class NativeRuntimeBridge(private val api: NativeRuntimeApi) : RuntimeBridge {
 
     override fun stopTitle(): XeStatus = api.stopTitle()
 
+    override fun setPaused(paused: Boolean): XeStatus = api.setPaused(paused)
+
+    override fun coreStatus(): Int = api.coreStatus()
+
+    override fun lastError(): String = api.lastError()
+
     override fun updateSurface(update: SurfaceUpdate): XeStatus =
         api.updateSurface(update.surface, update.widthPx, update.heightPx, update.posture.code, update.flexSplitEnabled)
 
@@ -180,6 +186,8 @@ class NativeInputEventBridge(private val api: NativeRuntimeApi) : InputEventBrid
     override fun pushMotion(playerIdx: Int, deviceId: Int, axes: MotionAxes): XeStatus = api.pushInputMotion(
         playerIdx, deviceId, axes.lx, axes.ly, axes.rx, axes.ry, axes.ltrigger, axes.rtrigger, axes.brake, axes.gas, axes.hatX, axes.hatY,
     )
+
+    override fun setConnected(playerIdx: Int, connected: Boolean): XeStatus = api.setInputConnected(playerIdx, connected)
 }
 
 object NativeBridgesFactory {

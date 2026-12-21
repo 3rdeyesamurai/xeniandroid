@@ -248,6 +248,18 @@ class RealNativeBridgesTest {
         assertEquals(listOf("pushInputKey(0,96,true)", "pushInputMotion(0,7,1.0,2.0,3.0,4.0,5.0,6.0,7.0,8.0,9.0,10.0)"), api.calls)
     }
 
+    @Test
+    fun pauseStatusErrorAndConnectionReachNative() {
+        api.coreStatusWord = 0x102
+        api.lastErrorText = "boom"
+        val b = NativeBridgesFactory.real(api, "/d")
+        assertEquals(XeStatus.OK, b.runtime.setPaused(true))
+        assertEquals(0x102, b.runtime.coreStatus())
+        assertEquals("boom", b.runtime.lastError())
+        assertEquals(XeStatus.OK, b.inputEvents.setConnected(0, false))
+        assertEquals(listOf("setPaused(true)", "coreStatus", "lastError", "setInputConnected(0,false)"), api.calls)
+    }
+
     // ---- factory + loader ----
     @Test
     fun factoryBuildsEveryBridgeOverTheSameApi() {
