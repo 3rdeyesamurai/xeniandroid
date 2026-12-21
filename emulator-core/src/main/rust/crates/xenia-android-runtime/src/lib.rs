@@ -892,6 +892,9 @@ pub extern "C" fn xe_driver_delete(driver_id_utf8: *const u8, driver_id_len: usi
     }
 }
 
+/// Opens the driver's Vulkan library. `enable_sysmem_fallback` is recorded in the driver manager,
+/// but the `TU_DEBUG` environment variable is exported only by `xe_rt_init`, so a changed toggle
+/// reaches Mesa at the next process start.
 #[no_mangle]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn xe_turnip_open_vulkan(
