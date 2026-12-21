@@ -6,6 +6,8 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::Instant;
@@ -93,13 +95,18 @@ pub struct XeSurfaceUpdate {
     pub _pad: [u8; 2],
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct RuntimeState {
     _app_private_dir: String,
     _cache_dir: String,
     _active_driver_id: String,
     _tu_debug_sysmem: bool,
     active_title_uri: Option<String>,
+    /// Duplicate of the registered SAF descriptor behind the launched title's
+    /// `/proc/self/fd/<n>` path; held until the next launch or shutdown replaces it.
+    #[cfg(unix)]
+    #[allow(dead_code)] // held only to keep the descriptor open
+    launch_fd: Option<OwnedFd>,
     surface_window_ptr: usize,
     surface_width: u32,
     surface_height: u32,
@@ -108,7 +115,9 @@ struct RuntimeState {
 }
 
 static RUNTIME_STATE: OnceLock<RwLock<Option<RuntimeState>>> = OnceLock::new();
-static GLOBAL_ADPF: AdpfGovernor = AdpfGovernor::new(30, false);
+/// Base presentation target: the console's maximum rate. The thermal tiers step down from it.
+const BASE_TARGET_FPS: u32 = 60;
+static GLOBAL_ADPF: AdpfGovernor = AdpfGovernor::new(BASE_TARGET_FPS, false);
 static ADPF_INITIALIZED: AtomicBool = AtomicBool::new(false);
 static GLOBAL_INPUT: InputMapper = InputMapper::new();
 static LAST_ERROR: Mutex<String> = Mutex::new(String::new());
@@ -161,7 +170,9 @@ fn tu_debug_with_sysmem(existing: Option<&str>) -> String {
     }
 }
 
-/// Exports `TU_DEBUG=sysmem` so Mesa sees it when the driver library is first opened.
+/// Exports `TU_DEBUG=sysmem` so Mesa sees it when the driver library is first opened. Only
+/// `xe_rt_init` calls it, before the host creates any thread: `setenv` races with `getenv` on
+/// native threads.
 fn export_tu_debug_sysmem() {
     let merged = tu_debug_with_sysmem(std::env::var("TU_DEBUG").ok().as_deref());
     std::env::set_var("TU_DEBUG", merged);
@@ -237,6 +248,8 @@ pub extern "C" fn xe_rt_init(
         _active_driver_id: driver_id.to_owned(),
         _tu_debug_sysmem: sysmem,
         active_title_uri: None,
+        #[cfg(unix)]
+        launch_fd: None,
         surface_window_ptr: 0,
         surface_width: 0,
         surface_height: 0,
@@ -253,7 +266,7 @@ pub extern "C" fn xe_rt_init(
         driver_id.clone_into(&mut meta.driver_name);
     }
     telemetry_ring::set_session_metadata(meta);
-    GLOBAL_ADPF.configure(30, false);
+    GLOBAL_ADPF.configure(BASE_TARGET_FPS, false);
     ADPF_INITIALIZED.store(true, Ordering::Release);
     drop(guard);
 
@@ -307,6 +320,16 @@ fn resolve_launch_path(
         .ok_or("title key is neither an absolute path nor a registered document")
 }
 
+/// Duplicate of the descriptor registered under a SAF title key (`None` for a direct path or an
+/// unregistered key). The duplicate keeps the file open however the registry entry changes.
+#[cfg(unix)]
+fn dup_registered_fd(key: &str) -> Option<OwnedFd> {
+    if key.starts_with('/') {
+        return None;
+    }
+    saf_vfs::global_registry().try_clone_fd(key)
+}
+
 fn is_initialized() -> Option<bool> {
     rt_slot().read().ok().map(|g| g.is_some())
 }
@@ -339,7 +362,9 @@ pub extern "C" fn xe_rt_launch_title(
         None => return XeStatus::InternalError as i32,
     }
     #[cfg(unix)]
-    let lookup = |key: &str| saf_vfs::global_registry().raw_fd(key);
+    let dup_fd = dup_registered_fd(uri_key);
+    #[cfg(unix)]
+    let lookup = |_key: &str| dup_fd.as_ref().map(AsRawFd::as_raw_fd);
     #[cfg(not(unix))]
     let lookup = |_key: &str| None;
     let path = match resolve_launch_path(uri_key, lookup) {
@@ -359,6 +384,10 @@ pub extern "C" fn xe_rt_launch_title(
     if let Ok(mut guard) = rt_slot().write() {
         if let Some(state) = guard.as_mut() {
             state.active_title_uri = Some(uri_key.to_owned());
+            #[cfg(unix)]
+            {
+                state.launch_fd = dup_fd;
+            }
         }
     }
     XeStatus::Ok as i32
@@ -391,7 +420,9 @@ pub extern "C" fn xe_rt_stop_title() -> i32 {
     }
 }
 
-/// Suspends or resumes guest execution and audio output.
+/// Requests that guest execution and audio output suspend or resume. `Ok` means the host accepted
+/// the request; the host parks or releases every guest thread afterwards, and the state change
+/// shows in `xe_rt_core_status` (`PAUSED` once parked, the running state once resumed).
 #[no_mangle]
 pub extern "C" fn xe_rt_set_paused(paused: u8) -> i32 {
     host::set_paused(paused != 0)
@@ -880,9 +911,7 @@ pub extern "C" fn xe_turnip_open_vulkan(
     let native_lib_dir = read_utf8_arg(native_lib_dir_utf8, native_lib_dir_len)
         .filter(|s| !s.is_empty())
         .map(Path::new);
-    if enable_sysmem_fallback != 0 {
-        export_tu_debug_sysmem();
-    }
+    turnip_loader::clear_load_error();
     let Ok(mut guard) = turnip_loader::global_driver_manager().write() else {
         return XeStatus::InternalError as i32;
     };
@@ -1324,7 +1353,7 @@ mod tests {
             xe_rt_on_frame_presented(&raw const metrics, &raw mut target),
             XeStatus::Ok as i32
         );
-        assert_eq!(target.target_fps, 30);
+        assert_eq!(target.target_fps, 60);
 
         let mut zip_path = std::env::temp_dir();
         zip_path.push(format!("xf7_diag_{}.zip", std::process::id()));
@@ -1409,6 +1438,27 @@ mod tests {
         assert_eq!(saf_vfs::saf_unregister_fd(&key), XeStatus::Ok as i32);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn launch_fd_duplicate_outlives_registry_entry() {
+        use std::os::fd::IntoRawFd as _;
+        let path = std::env::temp_dir().join(format!("xf7_rt_dup_{}.bin", std::process::id()));
+        std::fs::write(&path, b"synthetic").expect("write");
+        let fd = File::open(&path).expect("open").into_raw_fd();
+        let _ = std::fs::remove_file(&path);
+        let key = format!("content://xf7.test/dup/{fd}");
+        assert_eq!(saf_vfs::saf_register_fd(&key, fd, 9), XeStatus::Ok as i32);
+        assert!(dup_registered_fd("/direct/path.xex").is_none());
+        assert!(dup_registered_fd("content://xf7.test/unknown").is_none());
+
+        let dup = dup_registered_fd(&key).expect("duplicate");
+        assert_ne!(dup.as_raw_fd(), fd);
+        // The registry closes the original; the duplicate keeps the file readable.
+        assert_eq!(saf_vfs::saf_unregister_fd(&key), XeStatus::Ok as i32);
+        let proc_path = format!("/proc/self/fd/{}", dup.as_raw_fd());
+        assert_eq!(std::fs::read(proc_path).expect("read dup"), b"synthetic");
+    }
+
     #[test]
     fn surface_update_maps_core_not_linked_to_ok() {
         let _serial = RT_TEST_LOCK.lock().expect("test lock");
@@ -1427,6 +1477,7 @@ mod tests {
 
     #[test]
     fn last_error_is_ascii_nul_terminated_and_reports_full_length() {
+        let _serial = RT_TEST_LOCK.lock().expect("test lock");
         let mut out = [0xFFu8; 8];
         assert_eq!(copy_ascii_message("caf\u{e9} ok\n", &mut out), 9);
         assert_eq!(&out, b"caf?? o\0");
@@ -1456,14 +1507,13 @@ mod tests {
     }
 
     #[test]
-    fn injected_handle_falls_back_to_system_loader_without_custom_driver() {
-        use turnip_loader::{select_loader_source, LoaderSource};
-        assert_eq!(select_loader_source(None), LoaderSource::SystemLoader);
-        assert_eq!(
-            select_loader_source(Some(false)),
-            LoaderSource::SystemLoader
-        );
-        assert_eq!(select_loader_source(Some(true)), LoaderSource::CustomDriver);
+    fn injected_handle_is_the_open_custom_driver_handle() {
+        let _serial = RT_TEST_LOCK.lock().expect("test lock");
+        let sentinel = 0xABCD_0000usize;
+        CUSTOM_VK_HANDLE.store(sentinel, Ordering::Release);
+        let injected = xe_vulkan_get_injected_handle();
+        CUSTOM_VK_HANDLE.store(0, Ordering::Release);
+        assert_eq!(injected as usize, sentinel);
     }
 
     #[test]
@@ -1503,6 +1553,7 @@ mod tests {
 
     #[test]
     fn input_connection_ffi() {
+        let _serial = RT_TEST_LOCK.lock().expect("test lock");
         assert_eq!(xe_input_set_connected(4, 1), XeStatus::InvalidArg as i32);
         assert_eq!(xe_input_push_key(3, 96, 1), XeStatus::Ok as i32);
         assert_ne!(xe_input_connected_mask() & 0b1000, 0);
@@ -1518,6 +1569,7 @@ mod tests {
 
     #[test]
     fn input_ffi_roundtrip() {
+        let _serial = RT_TEST_LOCK.lock().expect("test lock");
         assert_eq!(xe_input_push_key(0, 96, 1), XeStatus::Ok as i32);
         let mut st = XeGamepadState::default();
         assert_eq!(xe_input_poll_state(0, &raw mut st), XeStatus::Ok as i32);
