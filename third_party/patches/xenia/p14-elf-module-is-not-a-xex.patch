@@ -1,0 +1,41 @@
+diff --git a/src/xenia/kernel/user_module.cc b/src/xenia/kernel/user_module.cc
+index 65c0c63..81bf31b 100644
+--- a/src/xenia/kernel/user_module.cc
++++ b/src/xenia/kernel/user_module.cc
+@@ -235,6 +235,11 @@ X_STATUS UserModule::LoadContinue() {
+   // LoadXexContinue: finishes loading XEX after a patch has been applied (or
+   // patch wasn't found)
+ 
++  // An ELF module is complete once LoadFromMemory returns.
++  if (module_format_ == kModuleFormatElf) {
++    return X_STATUS_SUCCESS;
++  }
++
+   if (!this->xex_module()) {
+     return X_STATUS_UNSUCCESSFUL;
+   }
+diff --git a/src/xenia/kernel/user_module.h b/src/xenia/kernel/user_module.h
+index f851558..b1e660a 100644
+--- a/src/xenia/kernel/user_module.h
++++ b/src/xenia/kernel/user_module.h
+@@ -50,13 +50,16 @@ class UserModule : public XModule {
+ 
+   ModuleFormat module_format() const { return module_format_; }
+ 
++  // Null unless the module is a XEX: an ELF module is a different type.
+   const xe::cpu::XexModule* xex_module() const {
+-    assert_true(module_format_ == kModuleFormatXex);
+-    return reinterpret_cast<xe::cpu::XexModule*>(processor_module_);
++    return module_format_ == kModuleFormatXex
++               ? reinterpret_cast<xe::cpu::XexModule*>(processor_module_)
++               : nullptr;
+   }
+   xe::cpu::XexModule* xex_module() {
+-    assert_true(module_format_ == kModuleFormatXex);
+-    return reinterpret_cast<xe::cpu::XexModule*>(processor_module_);
++    return module_format_ == kModuleFormatXex
++               ? reinterpret_cast<xe::cpu::XexModule*>(processor_module_)
++               : nullptr;
+   }
+ 
+   const xex2_header* xex_header() const { return xex_module()->xex_header(); }
