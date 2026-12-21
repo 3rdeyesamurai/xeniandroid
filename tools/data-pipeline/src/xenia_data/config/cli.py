@@ -7,6 +7,7 @@ import json
 import sys
 from pathlib import Path
 
+from xenia_data.config.cvars import build_schema
 from xenia_data.config.validator import (
     load_toml,
     merge_configs,
@@ -21,7 +22,6 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     res = validate_config_file(
         Path(args.input),
         schema_path=schema_path,
-        is_game_override=args.game_override,
         require_base_keys=args.base,
         strict_gmem_1x=args.strict_gmem_1x,
     )
@@ -53,6 +53,14 @@ def _cmd_validate_pack(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_write_schema(args: argparse.Namespace) -> int:
+    text = json.dumps(build_schema(), indent=2) + "\n"
+    for target in args.output:
+        Path(target).write_text(text, encoding="utf-8", newline="\n")
+        print(f"wrote {target}")
+    return 0
+
+
 def _cmd_merge(args: argparse.Namespace) -> int:
     base_data = load_toml(Path(args.base))
     game_data = load_toml(Path(args.game)) if args.game else None
@@ -62,7 +70,6 @@ def _cmd_merge(args: argparse.Namespace) -> int:
     res = validate_config_dict(
         merged,
         schema_path=schema_path,
-        is_game_override=game_data is not None,
         strict_gmem_1x=args.strict_gmem_1x,
     )
     for w in res.warnings:
@@ -86,7 +93,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_val.add_argument("input", help="Path to TOML file")
     p_val.add_argument("--schema", help="Override path to config.schema.json")
     p_val.add_argument("--base", action="store_true", help="Require all base config keys")
-    p_val.add_argument("--game-override", action="store_true", help="Validate as per-game profile")
     p_val.add_argument("--strict-gmem-1x", action="store_true")
     p_val.set_defaults(func=_cmd_validate)
 
@@ -95,6 +101,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_pack.add_argument("--schema", help="Override path to config.schema.json")
     p_pack.add_argument("--strict-gmem-1x", action="store_true")
     p_pack.set_defaults(func=_cmd_validate_pack)
+
+    p_schema = sub.add_parser("write-schema", help="Regenerate config.schema.json from cvars.py")
+    p_schema.add_argument("output", nargs="+", help="Schema file(s) to write")
+    p_schema.set_defaults(func=_cmd_write_schema)
 
     p_merge = sub.add_parser("merge", help="Merge base + optional game + optional user override")
     p_merge.add_argument("base", help="Path to base xenia-canary.config.toml")
