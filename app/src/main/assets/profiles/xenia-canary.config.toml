@@ -1,36 +1,33 @@
-# Base Configuration — Xenia Fold 7 APK (xenia-canary.config.toml)
+# Base profile: handed to Xenia as <filesDir>/xenia/xenia-edge.config.toml.
 # Upstream: has207/xenia-edge @ 8f8d7a3c70a388715e58161fdddbc98f921d0b8a
-# Precedence: user override > per-game profile > this base config.
+# Precedence: user override > per-title profile (games/<TITLEID>.toml) > this file.
 #
-# Note on Vulkan FBO path (UPSTREAM-AUDIT.md §2, system-design.md):
-# xenia-edge removed the legacy xenia-canary `render_target_path_vulkan = "fbo"` cvar;
-# FBO + VK_KHR_dynamic_rendering (`vulkan_dynamic_rendering = true`) is the sole Vulkan path.
+# Xenia reads each key from the [Category] table named by the cvar's DEFINE_* category
+# and ignores any other key, so a wrong section silently does nothing. Every key here
+# is listed in tools/data-pipeline/src/xenia_data/config/cvars.py with its upstream
+# definition (file:line). Paths below are relative to src/xenia.
+# Nothing here is measured on a device; figures marked est. come from the W-models.
 
 [CPU]
-writable_executable_memory = false  # Patch P3: strict W^X dual-mapped RW/RX JIT on Android
-clock_no_scaling = true             # Patch P9: inline CNTVCT_EL0 guarded on CNTFRQ_EL0 == 19.2 MHz
-clock_source_raw = true
-inline_loadclock = false            # Enable only after on-device Oryon benchmark verification
-context_promote_vec128 = true       # Default on in xenia-edge
+clock_no_scaling = true        # guest time read straight from the host clock, no scaling code (base/clock.cc:30)
+clock_source_raw = true        # CNTVCT_EL0 is the host time source (base/clock.cc:34)
+inline_loadclock = false       # off: mftb reads CNTVCT_EL0 inline when both clock keys above are true (cpu/backend/a64/a64_seq_memory.cc:651); on would read a cached tick that consecutive mftb reads can see unchanged
+context_promote_vec128 = true  # VMX context loads and stores become SSA values (cpu/compiler/passes/context_promotion_pass.cc:22)
+
+[Memory]
+writable_executable_memory = false  # strict W^X: the JIT uses dual-mapped RW/RX views (base/memory.cc:25, Patch P3)
 
 [GPU]
-gpu = "vulkan"
-draw_resolution_scale_x = 1         # 1x scale keeps 10 MiB eDRAM inside Adreno 830 12 MiB GMEM
+# W3 (est.): scale 1 keeps a 720p pass at 2 GMEM bins up to 2x MSAA; scale 2 triples the
+# bins and quadruples the traffic of a pass break (14 -> 56 MiB). gpu/texture_cache.cc:38, :51
+draw_resolution_scale_x = 1
 draw_resolution_scale_y = 1
-vulkan_dynamic_rendering = true     # FBO-only path in xenia-edge
-vulkan_mid_frame_submission_draws = 1300  # Patch P7 cvar (balances GMEM tile breaks vs latency)
-shared_memory_zero_copy = false     # Patch P9: Turnip lacks VK_EXT_external_memory_host
-enable_host_buffer = false          # Patch P9: disabled for Turnip bring-up
-vsync = true
+shared_memory_zero_copy = false  # off: dirty guest pages are uploaded to the shared-memory buffer; Turnip lacks VK_EXT_external_memory_host (gpu/gpu_flags.cc:25, Patch P9)
+enable_host_buffer = false       # off: memexport output and resolve readback go through a staging copy (gpu/gpu_flags.cc:41, Patch P9)
 
-[APU]
-apu = "android"                     # Patch P8: native AAudio/Oboe Exclusive SPSC ring
-mute = false
-
-[Android]
-target_fps = 30
-thermal_mode = false
-tu_debug_sysmem = false             # Fallback toggle if A830 GMEM glitches occur
-pipeline_cache_max_mib = 4096       # Adaptive cap = min(4 GiB, free_space - 2 GiB)
-flex_split_enabled = true
-hud_enabled = false
+[Vulkan]
+vulkan_dynamic_rendering = true  # VK_KHR_dynamic_rendering instead of render passes (gpu/vulkan/vulkan_command_processor.cc:43)
+# A mid-frame submission is only considered when the draw count is a multiple of 16
+# (vulkan_command_processor.cc:2685), so the value must be one: 1312 = 16 x 82.
+# W4 (est.): the best threshold is 976 at 2500 draws per frame and 1568 at 4000.
+vulkan_mid_frame_submission_draws = 1312

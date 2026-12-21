@@ -1,15 +1,7 @@
-# Provisional Per-Game Template — Gears of War (Title ID: 4D5307D5)
-# Per OQ-14 / G2-3: provisional template until user confirms exact Gears variant from their library.
+# Per-title profile: Gears of War (title ID 4D5307D5).
+# Copied to <filesDir>/xenia/config/4D5307D5.config.toml; its keys override the base profile
+# for this title only, and keys it omits keep the base value.
+# Provisional template; the exact variant (Gears 1, 2 or 3) is still to be confirmed from the user's library. Unverified on device.
 
-[Profile]
-title_id = "4D5307D5"
-title_name = "Gears of War (Provisional Template)"
-provisional = true
-notes = "Provisional template per OQ-14 (confirm Gears 1/2/3 Title ID from user library). Unverified on device until Fold 7 sideload."
-
-[GPU]
-vulkan_mid_frame_submission_draws = 1300
-
-[Android]
-target_fps = 30
-tu_debug_sysmem = false
+[Vulkan]
+vulkan_mid_frame_submission_draws = 1312  # multiple of 16, see the base profile
