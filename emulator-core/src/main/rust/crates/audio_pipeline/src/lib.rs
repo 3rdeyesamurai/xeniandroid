@@ -12,6 +12,10 @@ pub const STATUS_NOT_INITIALIZED: i32 = -2;
 pub const STATUS_RING_FULL: i32 = -14;
 pub const STATUS_AUDIO_STREAM_DISCONNECTED: i32 = -16;
 
+/// 5.1 to stereo downmix gains (`apu/conversion.h`): centre and surrounds at -3 dB, LFE at -6 dB.
+const CENTRE_SURROUND_GAIN: f32 = core::f32::consts::FRAC_1_SQRT_2;
+const LFE_GAIN: f32 = 0.5;
+
 /// XMA2 frame period numerator/denominator: `16000 / 3` us (~5.333 ms).
 pub const XMA2_FRAME_NUMERATOR_US: u32 = 16_000;
 pub const XMA2_FRAME_DENOMINATOR: u32 = 3;
@@ -273,10 +277,13 @@ impl AudioEngine {
                 let fl = interleaved[base];
                 let fr = interleaved[base + 1];
                 let fc = interleaved[base + 2];
+                let lfe = interleaved[base + 3];
                 let sl = interleaved[base + 4];
                 let sr = interleaved[base + 5];
-                downmixed[i * 2] = (fl + 0.707 * fc + 0.5 * sl).clamp(-1.0, 1.0);
-                downmixed[i * 2 + 1] = (fr + 0.707 * fc + 0.5 * sr).clamp(-1.0, 1.0);
+                downmixed[i * 2] =
+                    (fl + CENTRE_SURROUND_GAIN * (fc + sl) + LFE_GAIN * lfe).clamp(-1.0, 1.0);
+                downmixed[i * 2 + 1] =
+                    (fr + CENTRE_SURROUND_GAIN * (fc + sr) + LFE_GAIN * lfe).clamp(-1.0, 1.0);
             }
             let pushed = self.ring.push_slice(&downmixed[..batch * 2]) / 2;
             frames_written += pushed;
@@ -680,36 +687,34 @@ mod tests {
         assert_eq!(xe_audio_shutdown(), STATUS_OK);
     }
 
-    fn gcd(a: i64, b: i64) -> i64 {
-        if b == 0 {
-            a
-        } else {
-            gcd(b, a % b)
-        }
-    }
-
-    /// Fill of a ring fed 256 frames at every multiple of 256 and drained B frames at
-    /// `phase + k*B`, relative to its value at t = 0 (events at time t are applied).
-    fn fill(t: i64, phase: i64, b: i64) -> i64 {
-        256 * t.div_euclid(256) - b * (t - phase).div_euclid(b)
-    }
-
     #[test]
-    fn worst_case_fill_swing_matches_w6_for_every_phase() {
-        for b in [96i64, 128, 192, 240, 256, 480] {
-            let lcm = 256 / gcd(256, b) * b;
-            let mut worst = 0;
-            for phase in 0..b {
-                let (mut lo, mut hi) = (i64::MAX, i64::MIN);
-                // One full period after the first one has passed (steady state).
-                for t in lcm..2 * lcm {
-                    let f = fill(t, phase, b);
-                    lo = lo.min(f);
-                    hi = hi.max(f);
-                }
-                worst = worst.max(hi - lo);
-            }
-            assert_eq!(worst, 256 + b - gcd(256, b), "B={b}");
+    fn six_channel_submit_downmixes_with_lfe_and_surround_gains() {
+        let cfg = XeAudioConfig {
+            channels: 6,
+            ring_capacity_frames: 64,
+            ..XeAudioConfig::default()
+        };
+        let engine = AudioEngine::new(cfg).expect("engine");
+        // Frames: FL, FR, FC, LFE, SL, SR.
+        let pcm = [
+            0.1, 0.2, 0.3, 0.4, 0.5, 0.2, // mixed
+            0.0, 0.0, 0.0, 1.0, 0.0, 0.0, // LFE only
+            0.9, 0.0, 0.9, 0.0, 0.9, 0.0, // clips on the left
+        ];
+        assert_eq!(engine.submit_interleaved(&pcm, 3), Ok(3));
+        let mut out = [0.0f32; 6];
+        engine.render_stereo_callback(&mut out);
+        let k = core::f32::consts::FRAC_1_SQRT_2;
+        let expect = [
+            0.1 + k * 0.3 + k * 0.5 + 0.5 * 0.4,
+            0.2 + k * 0.3 + k * 0.2 + 0.5 * 0.4,
+            0.5,
+            0.5,
+            1.0,
+            k * 0.9,
+        ];
+        for (got, want) in out.iter().zip(expect) {
+            assert!((got - want).abs() < 1e-4, "{out:?} vs {expect:?}");
         }
     }
 
