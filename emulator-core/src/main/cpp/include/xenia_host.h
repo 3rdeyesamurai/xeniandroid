@@ -52,7 +52,15 @@ int32_t xe_host_set_surface(void* native_window, uint32_t width_px,
 // XE_STATUS_ALREADY_INITIALIZED when a title is running.
 int32_t xe_host_launch(const char* host_path, const char* config_toml);
 
-// Suspends or resumes guest execution and audio output.
+// Records the wanted pause state and returns at once; it never waits for the
+// guest. XE_STATUS_OK when the request is accepted (state RUNNING or PAUSED,
+// also while an earlier request is still being applied),
+// XE_STATUS_NOT_INITIALIZED otherwise, including while the title is BOOTING.
+// A host worker mutes audio output, suspends every fiber-backed guest thread at
+// a safepoint and only then reports XE_HOST_STATE_PAUSED; resuming releases
+// exactly the threads it suspended and reports XE_HOST_STATE_RUNNING. Guest
+// time is the raw host clock, so a resumed title sees the elapsed time. A
+// guest thread that never reaches a safepoint keeps the state at RUNNING.
 int32_t xe_host_set_paused(uint8_t paused);
 
 // Stops the running title. XE_STATUS_OK when it was torn down in-process,

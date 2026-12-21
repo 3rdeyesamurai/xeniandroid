@@ -57,9 +57,15 @@ void HostWindow::SetNativeWindow(ANativeWindow* window, uint32_t width,
   if (window && window == native_window_) {
     // The window is held by this object, so an equal pointer is the same
     // surface and only its size can have changed.
-    width = width ? width : uint32_t(ANativeWindow_getWidth(window));
-    height = height ? height : uint32_t(ANativeWindow_getHeight(window));
-    OnDesiredLogicalSizeUpdate(SizeToLogical(width), SizeToLogical(height));
+    if (!width || !height) {
+      const int32_t w = ANativeWindow_getWidth(window);
+      const int32_t h = ANativeWindow_getHeight(window);
+      width = width ? width : (w > 0 ? uint32_t(w) : 0);
+      height = height ? height : (h > 0 ? uint32_t(h) : 0);
+    }
+    if (width && height) {
+      OnDesiredLogicalSizeUpdate(SizeToLogical(width), SizeToLogical(height));
+    }
     WindowDestructionReceiver destruction_receiver(this);
     OnActualSizeUpdate(width, height, destruction_receiver);
     return;
