@@ -1,0 +1,68 @@
+#pragma once
+
+// Host UI plumbing: a WindowedAppContext pumped by a dedicated native thread
+// and a Window that presents on the ANativeWindow the app hands over. Upstream's
+// Android windowing classes are bound to a Java activity, so this host
+// implements the two small interfaces itself and makes no JNI calls.
+
+#include <android/native_window.h>
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <functional>
+#include <mutex>
+
+#include "xenia/ui/window.h"
+#include "xenia/ui/windowed_app_context.h"
+
+namespace fold7 {
+
+// Must be constructed on the thread that runs RunLoop: the base class treats
+// the constructing thread as the UI thread.
+class HostAppContext final : public xe::ui::WindowedAppContext {
+ public:
+  HostAppContext() = default;
+
+  // Executes pending UI functions until QuitFromUIThread, calling on_tick
+  // every tick_period on this thread.
+  void RunLoop(std::chrono::milliseconds tick_period,
+               const std::function<void()>& on_tick);
+
+ protected:
+  void NotifyUILoopOfPendingFunctions() override;
+  void PlatformQuitFromUIThread() override;
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  bool notified_ = false;
+  bool quit_ = false;
+};
+
+class HostWindow final : public xe::ui::Window {
+ public:
+  explicit HostWindow(xe::ui::WindowedAppContext& app_context)
+      : Window(app_context, "Xenia", 1280, 720) {}
+  ~HostWindow() override;
+
+  uint32_t GetMediumDpi() const override { return 160; }
+
+  // UI thread only. Replaces the surface the presenter draws to; null detaches.
+  // The window keeps its own ANativeWindow reference.
+  void SetNativeWindow(ANativeWindow* window, uint32_t width, uint32_t height);
+
+ protected:
+  bool OpenImpl() override { return true; }
+  void RequestCloseImpl() override;
+  std::unique_ptr<xe::ui::Surface> CreateSurfaceImpl(
+      xe::ui::Surface::TypeFlags allowed_types) override;
+  void RequestPaintImpl() override;
+
+ private:
+  ANativeWindow* native_window_ = nullptr;
+  std::atomic<bool> paint_pending_{false};
+};
+
+}  // namespace fold7
