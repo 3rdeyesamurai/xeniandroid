@@ -58,7 +58,7 @@ Layer 1  Android OS / HAL     SAF, AAudio, ADPF/AThermal, memfd, system Vulkan l
 
 Full diagram: [`docs/architecture/system-design.md`](docs/architecture/system-design.md).
 
-### Layer 4: 12 zero-dependency Rust crates
+### Layer 5: 12 zero-dependency Rust crates
 
 `emulator-core/src/main/rust/` is one Cargo workspace. `Cargo.lock` lists exactly these 12 workspace crates and no external crate. `xenia-android-runtime` is the facade that builds the `staticlib` linked into `libxenia_android_core.so`.
 
@@ -275,6 +275,8 @@ Checks ran on the build host, on an Android emulator and on one Galaxy Z Fold 7.
 
 The phone's overlay showed 30 FPS (the title's own rate) while the phone was cool, and 24 and 20 FPS when the thermal governor capped it. These are observations of one title in one scene. They are not a benchmark: do not read them as a compatibility result or as a claim for any other title.
 
+The thread bins and upstream patches P17 and P18 were measured in the same title's opening scene: the log writer's kernel time is gone, and the bins and P17 made no measurable difference there (section 8 of the verification record).
+
 Not checked on the phone: any other title, the custom-driver (Turnip) path, save and load, sessions longer than about 40 minutes, the foldable hinge postures, audio quality, and any measurement on battery power (the phone was on USB power throughout). The emulator run proves nothing about the Fold 7. All of that stays open until the checklist in [`docs/operations/fold7-sideload-verification.md`](docs/operations/fold7-sideload-verification.md) is run on a device.
 
 ---
@@ -302,7 +304,7 @@ Not checked on the phone: any other title, the custom-driver (Turnip) path, save
 
 | Path | Contents |
 |---|---|
-| `app/` | Layer 6, Compose app (`:app`) |
+| `app/` | Layer 7, Compose app (`:app`) |
 | `emulator-core/` | Layers 3-6 (`:emulator-core`): `src/main/rust` (12 crates), `src/main/cpp` (`bridges/`, `host/`, the `xenia_host.h` and `xenia_android_ffi.h` headers), Kotlin `NativeRuntime` |
 | `third_party/` | Pins and the Xenia patch queue (`patches/xenia/`, the numbered patch queue). The upstream tree and libadrenotools are not vendored. |
 | `contracts/` | JSON Schemas (driver manifest, config, telemetry ring) |

@@ -20,7 +20,7 @@ Galaxy Z Fold 7 runs a **16 KiB Linux kernel** on ARMv8.7-A (Oryon Gen 2) with A
 
 ## Consequences
 - **Positive:** Full 16 KiB compliance out of the box from `xenia-edge`; zero RWX mappings; Android ShadowCallStack safety; accurate alignment with upstream register and memory internals.
-- **Negative:** 16 KiB write-watch pages are 4x coarser than 4 KiB guest pages (mitigated by `writewatch_tracker` LSE/NEON range coalescing); 39-bit Android VA alias headroom (`1<<n`, `n <= 38`) and SELinux `memfd` RX behavior remain unverified on device until user sideload.
+- **Negative:** 16 KiB write-watch pages are 4x coarser than 4 KiB guest pages (mitigated by `writewatch_tracker` LSE/NEON range coalescing); 39-bit Android VA alias headroom (`1<<n`, `n <= 38`) and SELinux `memfd` RX behavior are verified only by the one title run on the test phone, which uses 4 KiB pages (`m4-verification.md`); a 16 KiB kernel is unverified.
 
 ## Alternatives Considered
 - **512 MiB physical-only `memfd`:** Rejected because upstream `memory.cc` maps both 4 GiB virtual and 512 MiB physical from one sparse `0x120000000` backing file; diverging would require rewriting `memory.cc`.

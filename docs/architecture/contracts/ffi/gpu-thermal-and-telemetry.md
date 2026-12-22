@@ -128,6 +128,8 @@ void    xe_adpf_ndk_stop(void);
 
 `xe_rt_on_frame_presented` calls the same `step` with `cpu_work_ns + gpu_work_ns` and returns the target. The host applies `target_fps` to upstream's `framerate_limit` only while the tier is above Cool, as `min(profile limit, target)`; at Cool it restores the profile's own limit (0 = unlimited).
 
+**Thread bins.** `void xe_rt_apply_thread_bins(void)` (`xenia_android_ffi.h`) is called by the host on the same 500 ms tick while a title boots or runs. On every fourth call the runtime reads the names and CPU time of the process's threads from `/proc/self/task` and restricts the service bin (threads named `GPU Commands`, `GPU Frame limit`, `Audio Worker`, `Audio Media Pla`, `Guest Scheduler`, `Guest I/O`, `Kernel Dispatch`) to the cores whose `cpu_capacity` is below the largest, with `sched_setaffinity`. A service thread at or above 720 per mille of one core over a scan is released to every core and bound again at or below 460. A thread outside the bin that carries the bin's core set inherited it from the thread that started it and gets the full set back. Guest processor threads and every other thread are not touched. When every core has the same capacity the call does nothing. The debug property `debug.xf7.thread_bins=0` releases every bound thread within one scan. The constants are W10 to W13 in `docs/architecture/wolfram-derivations.md`; Android and Linux only.
+
 ---
 
 ## 4. Crate: `telemetry_ring` (Lock-Free Ring & Export)
@@ -142,8 +144,11 @@ size_t  xe_telemetry_slot_size(void);     // 64
 int32_t xe_tel_push_record(const uint8_t* record_64b);
 
 /// [LOCK-FREE] Writes the compact latest-slot summary
-/// {"frame_index":N,"fps":F,"frame_time_us":N,"thermal_tier":0..2,"adpf_target_fps":N,"dropped_records":N}
-/// and truncates to buf_cap. An empty ring yields zeros.
+/// {"frame_index":N,"fps":F,"frame_time_us":N,"thermal_tier":0..2,"adpf_target_fps":N,"dropped_records":N,
+///  "thermal_headroom":F,"driver_name":"..."}
+/// and truncates to buf_cap. An empty ring yields zeros. "thermal_headroom" is left out until the
+/// system has reported one. "driver_name" is the session's driver: "System Vulkan driver" unless a
+/// custom driver's library is open.
 int32_t xe_tel_snapshot_hud(uint8_t* out_json_buf, size_t buf_cap, size_t* out_len);
 
 /// [CONTROL-PLANE] Drains the ring to JSON (format 0, telemetry_ring.schema.json) or CSV (format 1).

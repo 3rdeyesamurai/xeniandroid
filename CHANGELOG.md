@@ -21,6 +21,9 @@ M4: the patched Xenia core is built from source and linked into `libxenia_androi
 - Upstream patches P11 (FFmpeg for XMA), P12 (`XENIA_ANDROID_MARCH`), P13 (`vulkan_debug_utils` cvar, off on Android), P14 (an ELF module is not treated as a XEX) and P15 (descriptor-backed `/proc/self/fd/N` paths) (`cd925f7`, `302e0dc`, `8268eb4`, `733527a`).
 - Synthetic launch fixtures (`scripts/smoke/make_synthetic_guest.py`): a PowerPC ELF, disc images, a title-ID-only XEX header and an invalid file (`cd925f7`, `3a6ee9f`).
 - ADR-0011, `docs/architecture/m4-verification.md` and `docs/architecture/wolfram-derivations.md` (`9f84b43`).
+- Thread bins (`xe_rt_apply_thread_bins`, called from the host's tick): the graphics command, frame limiter, audio, guest scheduler, guest I/O and kernel dispatch threads are bound to the cores below the highest `cpu_capacity`; a thread that is busy for 72% of a core is released and is bound again below 46%. The guest processor threads keep every core. `setprop debug.xf7.thread_bins 0` turns it off. The constants are W10 to W13 in `docs/architecture/wolfram-derivations.md`. On the one phone and scene measured the bins made no measurable difference, because the kernel already placed these threads that way (`070c895`).
+- Upstream patches P17 (the idle graphics command thread spins 200 times and then blocks on its event, instead of 500 `sched_yield` calls) and P18 (the log writer blocks while idle). P18 removed the log writer's 4.1% of a core on the phone; P17 made no measurable difference in the scene measured (`5939eb9`).
+- The HUD snapshot carries `thermal_headroom` and `driver_name`, and the overlay shows both (`7baf80c`).
 
 ### Changed
 - The Vulkan loader handle for P1 comes from the Rust runtime and is the Android system loader opened at run time; `libvulkan.so` is never a `DT_NEEDED` entry (`baf3c35`, ADR-0011, amends ADR-0004 decision 4).
@@ -39,13 +42,16 @@ M4: the patched Xenia core is built from source and linked into `libxenia_androi
 - A launch is guarded against a busy host before bad TOML, the pause sweep stays off a replaced kernel and audio is muted on the worker (`4dc1545`).
 - The process ends after a failed teardown, and the app pauses when Play is left (`6a4c27e`).
 - The SDK directory is resolved through `androidComponents` (`2f70cd1`).
+- The overlay and the diagnostics export named a bundled driver as verified while the system driver was rendering, and the overlay showed no thermal headroom (`7baf80c`).
+- In landscape on the cover display the Library's heading and Folders card filled the screen and the game list under them could not be reached; they now scroll with the list (`f951a1c`).
 - A title crashed the process at its first guest stack switch on the Fold 7. Patch P16 registers each JIT function's unwind entry on its own, and the C++ runtime is linked statically (`-DANDROID_STL=c++_static`), so the APK holds one unwinder and does not contain `libc++_shared.so` (`4f460b6`).
 
 ### Removed
 - Patch P8 (an upstream audio driver). Audio output is the host's `RustAudioDriver`, which needs no upstream change; the queue has no P8 (`94dba65`).
 
 ### Known gaps
-- On-device framerate and behaviour are unverified beyond the single observation in [`README.md`](README.md#verified-and-unverified).
+- On-device framerate and behaviour are known for one title in one scene on one phone ([`docs/architecture/m4-verification.md`](docs/architecture/m4-verification.md), section 8). In that scene the Warm thermal tier is entered 7.5 s after the first frame and holds the title at 24 FPS.
+- The diagnostics export writes placeholders for the device model, the title ID and the verification status.
 - The bundled Turnip driver is unusable until a hooked loader (libadrenotools, not vendored) is added; the device's own Vulkan driver is used.
 - No touch controls (a gamepad is required), no rumble, no Xbox music player audio.
 - The pipeline cache store is not connected to the core.

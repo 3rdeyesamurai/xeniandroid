@@ -32,13 +32,13 @@ Optional PGO path (no producer in this build, see section 7):
 
 ### 2.1 The in-app HUD
 
-**Thermal -> Display -> Telemetry HUD** (off by default) draws the HUD at the top left of the Play screen. It reads the compact snapshot `xe_tel_snapshot_hud` every 250 ms, which carries `frame_index`, `fps`, `frame_time_us`, `thermal_tier`, `adpf_target_fps` and `dropped_records`.
+**Thermal -> Display -> Telemetry HUD** (off by default) draws the HUD at the top left of the Play screen. It reads the compact snapshot `xe_tel_snapshot_hud` every 250 ms, which carries `frame_index`, `fps`, `frame_time_us`, `thermal_tier`, `adpf_target_fps`, `dropped_records`, `thermal_headroom` (once the system has reported one) and `driver_name`.
 
 | Element | Content |
 |---|---|
 | Badge (first row) | `ON-DEVICE` when the frames come from the native ring on a physical device (the app judges "physical" from the build fingerprint, hardware and product strings), `SIMULATED DATA` otherwise. It is the app's own judgment, not a measurement; do not quote numbers shown under `SIMULATED DATA` |
 | Pills | `FPS` (window average, one decimal); `1% LOW` (`n/a` with the native snapshot, which has no percentiles; with a full record set it is 1000 / p99 frame time); `THERMAL` (`Cool T0`, `Warm T1` or `Throttled T2`); `GMEM default`, or `SYSMEM TU_DEBUG=sysmem` when the toggle is on |
-| Detail rows | frame time p95 / p99, ADPF target / actual, thermal headroom, shader stalls, pipeline cache hit and audio underruns (all `n/a` with the native snapshot), driver, page size, flags |
+| Detail rows | frame time p95 / p99 (`n/a` with the native snapshot), ADPF target / actual, thermal headroom, shader stalls, pipeline cache hit and audio underruns (the last three `n/a` with the native snapshot), driver (the snapshot's `driver_name`), page size, flags |
 | Empty states | `No frames in the native telemetry ring yet`; `Waiting for telemetry…` before the first snapshot |
 
 The HUD keeps updating when nobody exports, because it reads the latest slot through a seqlock snapshot independent of ring occupancy.
