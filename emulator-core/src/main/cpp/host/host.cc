@@ -177,6 +177,8 @@ const char* LaunchFailureReason(X_STATUS status) {
     case 0xC0000034:  // X_STATUS_OBJECT_NAME_NOT_FOUND
     case 0xC000000F:  // X_STATUS_NO_SUCH_FILE
       return "the file was not found";
+    case 0xC0000225:  // X_STATUS_NOT_FOUND
+      return "the title's executable is missing or could not be loaded";
     case 0xC0000001:  // X_STATUS_UNSUCCESSFUL
       return "the title could not be started";
     default:
