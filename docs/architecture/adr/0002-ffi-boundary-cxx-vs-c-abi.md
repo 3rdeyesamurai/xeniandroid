@@ -1,6 +1,6 @@
 # ADR-0002: FFI Boundary — `cxx` vs `#[repr(C)]` C ABI
 
-- **Status:** Proposed (Gate 2)
+- **Status:** Proposed (Gate 2). In the tree the control plane is `extern "C"` (`xe_rt_*`, `xenia_android_ffi.h`) and the emulator host is `xe_host_*` (`xenia_host.h`); no `cxx` crate is used. The audio hooks are the host's `RustAudioDriver` (`emulator-core/src/main/cpp/host/host_audio.cc`), not an upstream patch.
 - **Date:** 2026-12-20
 - **Inputs:** `PRD.md` v0.1 (`NG-10`, `NFR-3`, `GATE-C7`), `FIRM-EXECUTION-PLAN.md`
 
@@ -15,7 +15,7 @@ Use a **two-tier FFI boundary** inside `xenia-android-runtime`:
 1. **Control Plane (`#[cxx::bridge]`):** Used for structured, low-frequency calls (lifecycle init/launch/pause/stop, Driver Manager import/select/verify, SAF FD registration, TOML config loading, diagnostic bundle export, posture/surface updates). `cxx` generates compile-time type-checked C++ headers and prevents ABI mismatch without boilerplate.
 2. **Data Plane / Hot Paths (`#[repr(C)] extern "C"`):** Used exclusively for:
    - `on_frame_presented(const XeFrameMetrics* metrics, XeFramePacingTarget* out)` (1 batched call per frame)
-   - `audio_pipeline` XMA2 submit & AAudio callback hooks (Patch P8, zero-alloc SPSC)
+   - `audio_pipeline` AAudio callback hooks (zero-alloc SPSC; the host's `RustAudioDriver` feeds the ring, with no upstream patch)
    - `exception_bridge` async-signal-safe `SIGSEGV` registration & dirty-page mark
    - `writewatch_tracker` batched dirty-range drain (`XeDirtyRange*` caller-provided buffer)
    - `pipeline_cache_store` lookup / async-enqueue blob handles

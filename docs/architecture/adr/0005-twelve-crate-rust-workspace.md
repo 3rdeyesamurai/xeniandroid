@@ -50,11 +50,11 @@ flowchart BT
 
 | # | Crate | `unsafe` Policy | Miri Eligibility | Primary Role |
 |---|---|---|---|---|
-| 1 | `xenia-android-runtime` | Minimal FFI pointer checks only | FFI validation unit tests | Top-level `cxx` & `#[repr(C)]` facade, lifecycle, panic-free `XeStatus` |
-| 2 | `adpf_governor` | `#![forbid(unsafe_code)]` (NDK calls via trait) | Pure-Rust state machine under Miri | 1 Hz `AThermal` + ADPF two-tier hysteresis ladder |
-| 3 | `audio_pipeline` | SPSC atomics + Oboe FFI seam | **Mandatory Miri** on SPSC ring | Exclusive LowLatency AAudio/Oboe, 16000/3 µs pump, underrun fade, BT reconnect |
+| 1 | `xenia-android-runtime` | Minimal FFI pointer checks only | FFI validation unit tests | Top-level `extern "C"` (`xe_rt_*`) facade, lifecycle, panic-free `XeStatus` |
+| 2 | `adpf_governor` | `#![forbid(unsafe_code)]` (NDK calls via trait) | Pure-Rust state machine under Miri | `AThermal` headroom (polled every 500 ms by the host tick) + ADPF two-tier hysteresis ladder |
+| 3 | `audio_pipeline` | SPSC atomics + AAudio FFI seam | **Mandatory Miri** on SPSC ring | Exclusive LowLatency AAudio, 16000/3 µs pump, underrun fade, BT reconnect |
 | 4 | `saf_vfs` | `pread`/`memfd` libc FFI only | Host mock-FD tests | SAF detached FD -> `pread` & `memfd` wrappers |
-| 5 | `turnip_loader` | `adrenotools_open_libvulkan` FFI only | Pure-Rust ZIP/SHA-256/ELF tests | SHA-256 verify, Zip-Slip guard, `TU_DEBUG=sysmem`, isolated ns load |
+| 5 | `turnip_loader` | `memfd` + `android_dlopen_ext` FFI only | Pure-Rust ZIP/SHA-256/ELF tests | SHA-256 verify, Zip-Slip guard, `TU_DEBUG=sysmem`, isolated ns load |
 | 6 | `page_size` | `sysconf`/`memfd_create`/`mmap` only | Pure-Rust alignment math under Miri | Runtime page size, 4.5 GiB sparse guest & dual-mapped W^X JIT `memfd` |
 | 7 | `exception_bridge` | Minimal audited `sigaction`/`sigaltstack` | Host signal harness (OS-level) | Async-signal-safe `SIGSEGV` wrapper delegating ESR decode to C++ |
 | 8 | `writewatch_tracker` | Safe LSE atomics + audited NEON intrinsics | **Mandatory Miri** on scalar bitmap & coalescer | Lock-free dirty-page bitmap & contiguous range merger |

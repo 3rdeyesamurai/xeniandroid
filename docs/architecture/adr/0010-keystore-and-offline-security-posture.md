@@ -16,7 +16,7 @@ Xenia Fold 7 APK is an offline, local-only sideloaded emulator that executes JIT
 4. **Supply-Chain & Legal Hygiene:**
    - `cargo-audit` and `gitleaks` run in `ci-local.sh` (`GATE-C11`).
    - Zero copyrighted ROMs/BIOS/keys in repo, tests, or APK (`NG-2`).
-   - `THIRD_PARTY_NOTICES.md` and an in-app Notices screen attribute Xenia (BSD-3), Mesa Turnip (MIT), `libadrenotools`, Oboe (Apache-2.0), and Rust crates (`NFR-13`).
+   - `THIRD_PARTY_NOTICES.md` and an in-app Notices screen attribute Xenia (BSD-3), Mesa Turnip (MIT), and Rust crates (`NFR-13`); `libadrenotools` and Oboe are not in the tree. `THIRD_PARTY_NOTICES.md` is not in the tree.
 
 ## Consequences
 - **Positive:** Strong user privacy guarantee verifiable by inspecting the APK manifest; clean separation of dev/RC vs production signing keys; verifiable reproducible builds.
