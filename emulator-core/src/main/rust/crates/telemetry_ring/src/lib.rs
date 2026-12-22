@@ -604,6 +604,33 @@ pub extern "C" fn xe_tel_push_record(record_64b: *const u8) -> i32 {
     }
 }
 
+/// Compact HUD summary of one slot. `driver_name` is the driver that renders, from the session
+/// metadata. The governor's headroom is exactly zero until the platform has given a reading, so a
+/// zero is left out and never shown as a measurement.
+fn format_hud_json(slot: &TelemetrySlot, dropped_records: u64, driver_name: &str) -> String {
+    let fps = if slot.frame_time_us > 0 {
+        1_000_000.0 / f64::from(slot.frame_time_us)
+    } else {
+        0.0
+    };
+    let headroom = if slot.thermal_headroom_x1000 > 0 {
+        format!(
+            ",\"thermal_headroom\":{:.3}",
+            f64::from(slot.thermal_headroom_x1000) / 1000.0
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "{{\"frame_index\":{},\"fps\":{fps:.1},\"frame_time_us\":{},\"thermal_tier\":{},\"adpf_target_fps\":{},\"dropped_records\":{dropped_records}{headroom},\"driver_name\":\"{}\"}}",
+        slot.frame_index,
+        slot.frame_time_us,
+        slot.thermal_tier.min(2),
+        normalize_target_fps(slot.adpf_target_fps),
+        json_escape(driver_name),
+    )
+}
+
 /// FFI export: writes a compact JSON HUD summary snapshot of the latest telemetry slot.
 #[no_mangle]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -616,19 +643,10 @@ pub extern "C" fn xe_tel_snapshot_hud(
         return STATUS_INVALID_ARG;
     }
     let ring = global_ring();
-    let slot = ring.latest_slot().unwrap_or_default();
-    let fps = if slot.frame_time_us > 0 {
-        1_000_000.0 / f64::from(slot.frame_time_us)
-    } else {
-        0.0
-    };
-    let json = format!(
-        "{{\"frame_index\":{},\"fps\":{fps:.1},\"frame_time_us\":{},\"thermal_tier\":{},\"adpf_target_fps\":{},\"dropped_records\":{}}}",
-        slot.frame_index,
-        slot.frame_time_us,
-        slot.thermal_tier.min(2),
-        normalize_target_fps(slot.adpf_target_fps),
+    let json = format_hud_json(
+        &ring.latest_slot().unwrap_or_default(),
         ring.dropped_records(),
+        &get_session_metadata().driver_name,
     );
     let bytes = json.as_bytes();
     let copy_len = usize::min(bytes.len(), buf_cap);
@@ -668,6 +686,24 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::thread;
+
+    #[test]
+    fn hud_json_names_the_driver_and_omits_a_missing_headroom() {
+        let mut slot = TelemetrySlot {
+            frame_index: 7,
+            frame_time_us: 33_333,
+            thermal_tier: 1,
+            adpf_target_fps: 24,
+            ..TelemetrySlot::default()
+        };
+        assert_eq!(
+            format_hud_json(&slot, 0, "System \"Vulkan\" driver"),
+            "{\"frame_index\":7,\"fps\":30.0,\"frame_time_us\":33333,\"thermal_tier\":1,\"adpf_target_fps\":24,\"dropped_records\":0,\"driver_name\":\"System \\\"Vulkan\\\" driver\"}"
+        );
+        slot.thermal_headroom_x1000 = 937;
+        assert!(format_hud_json(&slot, 2, "x")
+            .contains("\"dropped_records\":2,\"thermal_headroom\":0.937,"));
+    }
 
     #[test]
     fn ring_push_pop_wrap_and_drop() {

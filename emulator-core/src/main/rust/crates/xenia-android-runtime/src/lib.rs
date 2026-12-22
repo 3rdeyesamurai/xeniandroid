@@ -257,15 +257,7 @@ pub extern "C" fn xe_rt_init(
         flex_split_enabled: false,
     });
 
-    let mut meta = SessionMetadata {
-        host_page_size_bytes: host_page_size(),
-        tu_debug_sysmem: sysmem,
-        ..SessionMetadata::default()
-    };
-    if !driver_id.is_empty() {
-        driver_id.clone_into(&mut meta.driver_name);
-    }
-    telemetry_ring::set_session_metadata(meta);
+    telemetry_ring::set_session_metadata(initial_session_metadata(sysmem));
     GLOBAL_ADPF.configure(BASE_TARGET_FPS, false);
     ADPF_INITIALIZED.store(true, Ordering::Release);
     drop(guard);
@@ -925,6 +917,14 @@ pub extern "C" fn xe_turnip_open_vulkan(
             // The handle stays open for the process lifetime: Vulkan objects created through it
             // reference the library, and the host does not report when it is done.
             CUSTOM_VK_HANDLE.store(handle as usize, Ordering::Release);
+            let opened = guard.active_driver_id().map(str::to_owned);
+            if let Some(info) = guard
+                .list()
+                .into_iter()
+                .find(|d| Some(&d.driver_id) == opened.as_ref())
+            {
+                name_session_driver(&info);
+            }
             // SAFETY: out_dlopen_handle was checked non-null.
             unsafe {
                 *out_dlopen_handle = handle;
@@ -943,6 +943,42 @@ pub extern "C" fn xe_turnip_open_vulkan(
             e.to_status_code()
         }
     }
+}
+
+/// Name the telemetry session gives the device's own Vulkan driver.
+const SYSTEM_VULKAN_DRIVER: &str = "System Vulkan driver";
+
+/// Session metadata for a runtime start. The device's own driver renders until a selected driver
+/// has been opened (`xe_turnip_open_vulkan`), so a driver that is only selected is never named.
+/// A driver opened earlier in this process stays open and stays named.
+fn initial_session_metadata(sysmem: bool) -> SessionMetadata {
+    let mut meta = SessionMetadata {
+        host_page_size_bytes: host_page_size(),
+        tu_debug_sysmem: sysmem,
+        driver_name: SYSTEM_VULKAN_DRIVER.to_owned(),
+        driver_status: "Unverified".to_owned(),
+        ..SessionMetadata::default()
+    };
+    if CUSTOM_VK_HANDLE.load(Ordering::Acquire) != 0 {
+        let open = telemetry_ring::get_session_metadata();
+        meta.driver_name = open.driver_name;
+        meta.driver_sha256 = open.driver_sha256;
+        meta.driver_status = open.driver_status;
+    }
+    meta
+}
+
+/// Records `info` as the driver that renders, once its library has been opened.
+fn name_session_driver(info: &turnip_loader::DriverInfo) {
+    let mut meta = telemetry_ring::get_session_metadata();
+    info.driver_id.clone_into(&mut meta.driver_name);
+    // The export contract takes 64 lower-case hex digits; any other digest keeps the zero filler.
+    if info.sha256_hex.len() == 64 && info.sha256_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        meta.driver_sha256 = info.sha256_hex.to_ascii_lowercase();
+    }
+    let verified = info.status == turnip_loader::DriverVerifyStatus::Verified;
+    if verified { "Verified" } else { "Unverified" }.clone_into(&mut meta.driver_status);
+    telemetry_ring::set_session_metadata(meta);
 }
 
 /// The system Vulkan loader, opened once at run time (never linked).

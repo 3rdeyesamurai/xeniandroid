@@ -69,6 +69,30 @@ class NativeHudSnapshotParserTest {
     }
 
     @Test
+    fun aDriverThatIsOnlySelectedIsNeverShownAsTheOneThatRenders() {
+        val doc = realDoc.dropLast(1) + ",\"thermal_headroom\":0.937,\"driver_name\":\"System Vulkan driver\"}"
+        val s = ok(doc, physical = true)
+        assertEquals("System Vulkan driver", s.driverName)
+        assertEquals("", s.driverStatus)
+        assertFalse(s.tuDebugSysmem)
+        assertEquals(0.937f, s.thermalHeadroom!!, 0.0005f)
+        val model = HudModel.from(s, null, DriverBadgeKind.Verified)
+        val details = model.details.associate { it.label to it.value }
+        assertEquals("System Vulkan driver", details["Driver"])
+        assertEquals("0.94", details["Thermal headroom"])
+        assertEquals("GMEM", model.pills.last().label)
+    }
+
+    @Test
+    fun theSelectedDriverKeepsItsBadgeWhenNativeSaysItRenders() {
+        val doc = realDoc.dropLast(1) + ",\"driver_name\":\"user-turnip-27e400a39cae\"}"
+        val s = ok(doc, physical = true)
+        assertTrue(s.tuDebugSysmem)
+        val driver = HudModel.from(s, null, DriverBadgeKind.Verified).details.single { it.label == "Driver" }
+        assertEquals("user-turnip-27e400a39cae, Verified", driver.value)
+    }
+
+    @Test
     fun anEmptyRingIsAFailureNotAZeroFilledMeasurement() {
         val empty = "{\"frame_index\":0,\"fps\":0.0,\"frame_time_us\":0,\"thermal_tier\":0,\"adpf_target_fps\":30,\"dropped_records\":0}"
         val r = NativeHudSnapshotParser.parse(empty, session, true)
