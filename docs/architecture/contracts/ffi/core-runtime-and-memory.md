@@ -1,81 +1,147 @@
 # FFI Contracts: Core Runtime & Memory Crates
 
-Covers: **`xenia-android-runtime`**, **`page_size`**, **`exception_bridge`**, **`writewatch_tracker`**.
+Covers: **`xenia-android-runtime`** (the `xe_rt_*` facade and the host C ABI it calls), **`page_size`**, **`exception_bridge`**, **`writewatch_tracker`**.
+
+Every function in this file is a plain `extern "C"` symbol declared in `emulator-core/src/main/cpp/include/xenia_android_ffi.h` (Rust-owned) or `xenia_host.h` (host-owned). There is no `cxx` bridge. Layers, top to bottom: Kotlin app, JNI bridges (`emulator-core/src/main/cpp/bridges/`), Rust runtime (`xe_rt_*`), host C ABI (`xe_host_*`), C++ emulator host (`emulator-core/src/main/cpp/host/`), patched Xenia core. The decision record is [ADR-0011](../../adr/0011-emulator-host-and-vulkan-loader-baseline.md); commands and measured results are in [m4-verification.md](../../m4-verification.md).
 
 ---
 
 ## 1. Crate: `xenia-android-runtime` (Facade & Lifecycle)
-- **Bridge files:** `lifecycle_jni.cpp` (< 200 LOC), `surface_jni.cpp` (< 200 LOC).
-- **Thread safety:** `[CONTROL-PLANE]` for `cxx::bridge`; `[LOCK-FREE]` for `xe_rt_on_frame_presented`.
+- **Bridge files:** `lifecycle_jni.cpp`, `surface_jni.cpp`, `xenia_telemetry_bridge.cpp` (each < 200 LOC).
+- **Thread safety:** `[CONTROL-PLANE]`; `xe_rt_on_frame_presented` is called from the host UI thread and allocates nothing (it holds the ring's producer mutex briefly). The runtime never holds its own lock across a call into the host.
+- **Not-linked build:** without an upstream tree the library links `host/host_stub.cc`, every `xe_host_*` call returns `XE_STATUS_CORE_NOT_LINKED` (-18), `xe_rt_init` and `xe_rt_update_surface` still return `XE_STATUS_OK`, and `xe_rt_core_status()` is `0`.
 
-```rust
-#[cxx::bridge(namespace = "xe::android")]
-mod ffi {
-    enum FoldPosture { Cover = 0, UnfoldedFlat = 1, HalfOpenedFlex = 2 }
+```c
+// Unified status codes (XeStatus). 1 is not an error. The values are part of the C ABI.
+XE_STATUS_RESTART_REQUIRED = 1   // the title stopped; the process must restart before the next launch
+XE_STATUS_OK = 0
+XE_STATUS_INVALID_ARG = -1          XE_STATUS_NOT_INITIALIZED = -2
+XE_STATUS_ALREADY_INITIALIZED = -3  XE_STATUS_OUT_OF_MEMORY = -4
+XE_STATUS_IO_ERROR = -5             XE_STATUS_PERMISSION_DENIED = -6
+XE_STATUS_JIT_WX_MAPPING_DENIED = -7
+XE_STATUS_DRIVER_SHA_MISMATCH = -8  XE_STATUS_DRIVER_ZIP_UNSAFE = -9
+XE_STATUS_DRIVER_ELF_INVALID = -10  XE_STATUS_DRIVER_LOAD_FAILED = -11
+XE_STATUS_CACHE_CORRUPT = -12       XE_STATUS_CACHE_STORAGE_LOW = -13
+XE_STATUS_RING_FULL = -14           XE_STATUS_RING_EMPTY = -15
+XE_STATUS_AUDIO_STREAM_DISCONNECTED = -16
+XE_STATUS_UNSUPPORTED_PLATFORM_API = -17
+XE_STATUS_CORE_NOT_LINKED = -18     // the Xenia core is not part of this build
+XE_STATUS_INTERNAL_ERROR = -99
+```
 
-    struct RuntimeInitConfig {
-        app_private_dir: String,
-        cache_dir: String,
-        active_driver_id: String,
-        tu_debug_sysmem: bool,
-        base_config_toml: String,
-    }
+```c
+int32_t xe_rt_init(const uint8_t* app_dir, size_t app_dir_len,
+                   const uint8_t* cache_dir, size_t cache_dir_len,
+                   const uint8_t* driver_id, size_t driver_id_len,
+                   uint8_t tu_debug_sysmem);
+int32_t xe_rt_shutdown(void);
+int32_t xe_rt_launch_title(const uint8_t* uri, size_t uri_len,
+                           const uint8_t* override_toml, size_t override_len);
+int32_t xe_rt_stop_title(void);
+int32_t xe_rt_set_paused(uint8_t paused);
+int32_t xe_rt_core_status(void);
+size_t  xe_rt_last_error(char* out_ascii, size_t cap);
+int32_t xe_rt_update_surface(const XeSurfaceUpdate* update);
+int32_t xe_rt_set_thermal_mode(uint8_t enabled);
+int32_t xe_rt_export_diagnostic_zip(const uint8_t* path, size_t path_len);
+int32_t xe_rt_on_frame_presented(const XeFrameMetrics* metrics, XeFramePacingTarget* out_target);
+```
 
-    struct SurfaceUpdate {
-        native_window_ptr: usize, // ANativeWindow* (borrowed for duration of surface)
-        width_px: u32,
-        height_px: u32,
-        posture: FoldPosture,
-        flex_split_enabled: bool,
-    }
+Behaviour the app relies on:
 
-    extern "Rust" {
-        fn rt_init(cfg: &RuntimeInitConfig) -> i32; // XeStatus
-        fn rt_shutdown() -> i32;
-        fn rt_launch_title(uri_key: &str, override_toml: &str) -> i32;
-        fn rt_stop_title() -> i32;
-        fn rt_update_surface(update: &SurfaceUpdate) -> i32;
-        fn rt_set_thermal_mode(enabled: bool) -> i32;
-        fn rt_export_diagnostic_zip(out_zip_path: &str) -> i32;
-    }
-}
+| Function | Contract |
+|---|---|
+| `xe_rt_init` | Creates `<app_dir>/xenia` and `<cache_dir>/xenia`, exports `TU_DEBUG=sysmem` into the process environment once when `tu_debug_sysmem != 0` (before the host creates any thread, so a changed toggle reaches the driver at the next process start), records session metadata for the telemetry export, configures the governor with a base target of 60 fps, then calls `xe_host_start(<app_dir>/xenia, <cache_dir>/xenia)`. `XE_STATUS_ALREADY_INITIALIZED` on a second call, `XE_STATUS_INVALID_ARG` for a non-UTF-8 argument, `XE_STATUS_IO_ERROR` when a directory cannot be created. A host that is not linked is not an error. |
+| `xe_rt_launch_title` | `uri` is a title key. A key starting with `/` is a host path and is passed through. Any other key must have been registered with `xe_saf_register_fd`; the runtime duplicates that descriptor, passes `/proc/self/fd/<fd>` to the host and keeps the duplicate open until the next launch or shutdown replaces it. A key that is neither returns `XE_STATUS_INVALID_ARG` with a readable last error. `override_toml` is the merged base profile; an empty string keeps the file the host already has. Returns the host's result: `XE_STATUS_OK` once the emulator thread has been started (the launch itself finishes asynchronously and is observed through the status word), `XE_STATUS_ALREADY_INITIALIZED` while a title holds the host, `XE_STATUS_INVALID_ARG` with a readable error when the TOML does not parse, `XE_STATUS_NOT_INITIALIZED` before `xe_rt_init`, `XE_STATUS_CORE_NOT_LINKED` without the core. |
+| `xe_rt_core_status` | `(core linked ? 0x100 : 0) \| XeHostState`. Never negative. `0` when the core is not linked. The app polls it every 250 ms while the activity is at least `STARTED`. |
+| `xe_rt_set_paused` | Forwards to `xe_host_set_paused` (section 2): the result says whether the request was accepted, and the state change shows in the status word. |
+| `xe_rt_stop_title` | Calls `xe_host_stop`. Returns `XE_STATUS_OK` or `XE_STATUS_RESTART_REQUIRED` (the guest was started, so the process must restart before the next launch; the app then restarts its own process). A not-linked build returns `XE_STATUS_OK`. |
+| `xe_rt_last_error` | Copies the runtime's last error, or the host's when the runtime has none, as NUL-terminated printable ASCII (other bytes become `?`) and returns the full length. A launch failure reads like `Launching the title failed: the file is not a disc image, package or executable the emulator can launch (status C00000BB)`. |
+| `xe_rt_update_surface` | Records the surface and posture, then calls `xe_host_set_surface`, which blocks until the host UI thread applied it. A null `native_window_ptr` detaches. |
+| `xe_rt_set_thermal_mode` | Sets the governor's Thermal Mode flag; takes effect on the next frame report. |
+| `xe_rt_on_frame_presented` | Called by the host about twice a second with window averages (not per frame). Pushes one 64-byte `TelemetrySlot` into the ring and returns the governor's pacing target. See section 2.2. |
+| `xe_rt_export_diagnostic_zip` | Drains the ring into an uncompressed ZIP with `telemetry.json` and `runtime_info.txt`. |
 
-/// Single batched per-frame FFI crossing (replaces any per-draw crossing, NG-10).
-#[repr(C)]
-pub struct XeFrameMetrics {
-    pub frame_index: u64,
-    pub frame_time_ns: u64,
-    pub cpu_work_ns: u64,
-    pub gpu_work_ns: u64,
-    pub draw_calls: u32,
-    pub gmem_loads: u32,
-    pub gmem_stores: u32,
-    pub fbo_switches: u32,
-    pub shader_compile_stalls: u32,
-    pub jit_cache_used_bytes: u64,
-    pub jit_cache_cap_bytes: u64,
-}
+```c
+typedef struct XeFrameMetrics {
+    uint64_t frame_index, frame_time_ns, cpu_work_ns, gpu_work_ns;
+    uint32_t draw_calls, gmem_loads, gmem_stores, fbo_switches, shader_compile_stalls;
+    uint64_t jit_cache_used_bytes, jit_cache_cap_bytes;
+} XeFrameMetrics;
 
-#[repr(C)]
-pub struct XeFramePacingTarget {
-    pub target_fps: u32,         // 30, 24, or 20
-    pub max_worker_threads: u32, // capped in Tier 2
-    pub thermal_tier: u8,        // 0 = Cool, 1 = Warm (T1), 2 = Throttled (T2)
-    pub hud_downsample: u8,      // 1 = full rate, 2/4 = shed HUD work in T1
-    pub _pad: [u8; 2],
-}
-
-/// [LOCK-FREE] Pushes metrics to telemetry_ring and queries adpf_governor in one call.
-#[no_mangle]
-pub extern "C" fn xe_rt_on_frame_presented(
-    metrics: *const XeFrameMetrics,
-    out_target: *mut XeFramePacingTarget,
-) -> i32;
+typedef struct XeFramePacingTarget {
+    uint32_t target_fps;         // 60 base; 24 in tier 1; 20 in tier 2 (min(base, ...))
+    uint32_t max_worker_threads; // 6, 4 or 2 by tier
+    uint8_t  thermal_tier;       // 0 = Cool, 1 = Warm (T1), 2 = Throttled (T2)
+    uint8_t  hud_downsample;     // 1 = full rate, 2 / 4 = shed HUD work in T1 / T2
+    uint8_t  _pad[2];
+} XeFramePacingTarget;
 ```
 
 ---
 
-## 2. Crate: `page_size` (16 KiB Compliance & `memfd` Helpers)
+## 2. Emulator host C ABI (`xe_host_*`, `xenia_host.h`)
+
+The Rust runtime owns policy and calls down into this interface. `host/host.cc`, `host_ui.cc`, `host_audio.cc` and `host_input.cc` implement it when the patched core is linked (`-PxeniaUpstreamDir`); `host/host_stub.cc` implements it otherwise. Every function is callable from any thread and returns an `XeStatus` unless stated.
+
+```c
+typedef enum XeHostState {   // part of the C ABI; never renumbered
+    XE_HOST_STATE_IDLE = 0,      // no title
+    XE_HOST_STATE_BOOTING = 1,   // the emulator thread is setting up or launching
+    XE_HOST_STATE_RUNNING = 2,
+    XE_HOST_STATE_PAUSED = 3,
+    XE_HOST_STATE_STOPPING = 4,
+    XE_HOST_STATE_FAILED = 5,    // the last launch failed; see xe_host_last_error
+} XeHostState;
+
+typedef struct XeHostStats {
+    uint64_t frame_count;  // guest swaps since launch
+    uint32_t fps_milli;    // 1000 * guest frames per second, 500 ms window
+    uint32_t title_id;     // 0 until the title module is loaded
+    uint8_t  state;        // XeHostState
+    uint8_t  _pad[7];
+} XeHostStats;             // 24 bytes, 8-byte aligned
+
+int32_t xe_host_is_linked(void);                       // 1 with the core, else 0
+int32_t xe_host_start(const char* storage_root, const char* cache_root);
+int32_t xe_host_set_surface(void* native_window, uint32_t width_px, uint32_t height_px);
+int32_t xe_host_launch(const char* host_path, const char* config_toml);
+int32_t xe_host_set_paused(uint8_t paused);
+int32_t xe_host_stop(void);
+int32_t xe_host_get_stats(XeHostStats* out_stats);
+size_t  xe_host_last_error(char* out_utf8, size_t cap);
+```
+
+| Function | Contract |
+|---|---|
+| `xe_host_start` | One-time process setup: creates `<storage_root>`, `<storage_root>/content` and `<cache_root>`, initialises the Android base layer and starts the host UI thread. Idempotent. Paths are NUL-terminated UTF-8 app-private directories. |
+| `xe_host_set_surface` | Attaches the `ANativeWindow` the presenter draws to, or detaches with NULL. Blocks until the host UI thread applied the change, so the caller may release its own reference on return; the host holds its own. `XE_STATUS_NOT_INITIALIZED` before `xe_host_start`. |
+| `xe_host_launch` | Starts a title on the emulator thread and returns at once. `host_path` is a host file path (`/proc/self/fd/N` for a Storage Access Framework document). `config_toml` is validated first (`XE_STATUS_INVALID_ARG` plus a readable error), then written to `<storage_root>/xenia-edge.config.toml` before the emulator is created; NULL or empty keeps the existing file. `XE_STATUS_ALREADY_INITIALIZED` while the state is anything but IDLE or FAILED. A failure after this call returns is reported through the state (FAILED) and `xe_host_last_error`. A launch that fails before the guest starts leaves the process usable for the next launch. |
+| `xe_host_set_paused` | Records the wanted pause state and returns at once; it never waits for the guest. `XE_STATUS_OK` when the request is accepted (state RUNNING or PAUSED, also while an earlier request is still being applied), `XE_STATUS_NOT_INITIALIZED` otherwise, including while the title is BOOTING. A host worker mutes audio output, suspends every guest thread at a safepoint through the core's cooperative guest scheduler and only then reports PAUSED; resuming releases exactly the threads it suspended. Guest time is the raw host clock (`clock_no_scaling = true`), so a resumed title sees the elapsed time. A guest thread that never reaches a safepoint keeps the state at RUNNING. |
+| `xe_host_stop` | `XE_STATUS_OK` when nothing had reached the guest (a launch in progress backs out on its own); `XE_STATUS_RESTART_REQUIRED` (1) once a guest has started: one title runs per process, so the process must restart before the next launch. |
+| `xe_host_get_stats` | Frame counter, window-average frame rate, title ID and state. |
+| `xe_host_last_error` | Copies the last launch or setup error as NUL-terminated UTF-8 and returns the full length in bytes (0 when none). While STOPPING after a title ended by itself, the text is the reason (`The title exited`, `The title ended`, `The next title could not be launched`). |
+
+### 2.1 State transitions
+
+IDLE -> BOOTING on `xe_host_launch`; BOOTING -> RUNNING when the title module is loaded; BOOTING -> FAILED on a launch error; RUNNING <-> PAUSED through `xe_host_set_paused`; RUNNING or PAUSED -> STOPPING on `xe_host_stop` or when the title ends. BOOTING -> STOPPING on `xe_host_stop`; STOPPING -> IDLE when no guest had started (the process stays usable). Once a guest has started, the next launch from STOPPING needs a new process. The host acquires the thermal manager when the state first reaches RUNNING.
+
+### 2.2 Calls the host makes back into the Rust runtime
+
+| Symbol | Used for |
+|---|---|
+| `xe_audio_init`, `xe_audio_shutdown`, `xe_audio_submit_f32`, `xe_audio_set_volume`, `xe_audio_get_position`, `xe_aaudio_start`, `xe_aaudio_stop` | Audio output. The audio driver class `RustAudioDriver` (and `RustAudioSystem`, which creates it) lives in `host/host_audio.cc`; the host injects it into `Emulator::Setup`, so no upstream patch is involved. See [media-and-io.md](media-and-io.md). |
+| `xe_input_connected_mask`, `xe_input_poll_state` | The host's `AndroidInputDriver` (`host_input.cc`) reports the pad state that the app pushed with `xe_input_push_*`. |
+| `xe_rt_on_frame_presented` | Every 500 ms on the host UI thread, with the window-average frame time (`cpu_work_ns` carries the whole average; the CPU/GPU split is not measured). Skipped when the window had no swap. The returned target is applied to upstream's `framerate_limit` only while `thermal_tier != 0`, as `min(profile limit, target_fps)`; at tier 0 the profile's own limit (0 = unlimited) is restored. The limit throttles presentation in the GPU command processor; guest vblank timing is unchanged. |
+| `xe_adpf_ndk_start(NULL, 0, 0)`, `xe_adpf_ndk_poll_headroom`, `xe_adpf_ndk_stop` | Thermal headroom polling every 500 ms while the title runs; no performance hint session is created. See [gpu-thermal-and-telemetry.md](gpu-thermal-and-telemetry.md). |
+| `xe_vulkan_get_injected_handle` | Called by upstream patch P1 and, before the graphics system is created, by the host: a handle that exports `vkGetInstanceProcAddr` and `vkDestroyInstance`. A launch fails with a reason when the handle is null or lacks either symbol. See [gpu-thermal-and-telemetry.md](gpu-thermal-and-telemetry.md). |
+| `xe_mem_create_guest_memfd` | Called by upstream patch P2 for the guest memory file (section 3). |
+
+The host also votes for the display rate with `ANativeWindow_setFrameRate` (60, the console's video output rate, or the active frame limit), so the 120 Hz panel can settle on an exact multiple. It is a hint to the compositor.
+
+---
+
+## 3. Crate: `page_size` (Page-Size Helpers & `memfd` Helpers)
 - **Bridge file:** `xenia_memory_bridge.cpp` (< 200 LOC, shared with `exception_bridge` & `writewatch_tracker`).
 - **Ownership:** Caller owns returned `XeWxMapping` until `xe_mem_unmap_wx_jit` is called.
 
@@ -89,7 +155,7 @@ pub struct XeWxMapping {
     pub size_bytes: usize,
 }
 
-/// [LOCK-FREE] Cached sysconf(_SC_PAGESIZE) (16384 on Fold 7).
+/// [LOCK-FREE] Cached sysconf(_SC_PAGESIZE) (4096 on the verified Fold 7; 16384 on a 16 KiB kernel).
 #[no_mangle]
 pub extern "C" fn xe_page_size_bytes() -> usize;
 
@@ -97,13 +163,15 @@ pub extern "C" fn xe_page_size_bytes() -> usize;
 #[no_mangle]
 pub extern "C" fn xe_page_align_up(value: usize) -> usize;
 
-/// [CONTROL-PLANE] Patch P2: creates 4.5 GiB (0x120000000 + page_size) sparse guest memfd.
-/// Returns fd >= 0 on success, or negative XeStatus.
+/// [CONTROL-PLANE] Patch P2: creates the sparse guest memory file. Patch P2 passes the length of
+/// the file mapping the core creates for its guest memory arena (a sparse file). Returns XE_STATUS_OK and writes the
+/// descriptor to out_fd, or a negative XeStatus (the upstream caller then falls back to ASharedMemory).
 #[no_mangle]
 pub extern "C" fn xe_mem_create_guest_memfd(size_bytes: u64, out_fd: *mut i32) -> i32;
 
-/// [CONTROL-PLANE] Patch P3: creates dual-mapped RW/RX JIT memfd (never RWX).
+/// [CONTROL-PLANE] Creates a dual-mapped RW/RX JIT memfd (never RWX).
 /// Returns XeStatus::JitWxMappingDenied (-7) if SELinux rejects PROT_READ|PROT_EXEC.
+/// Exported and covered by host tests; no host code or upstream patch calls it.
 #[no_mangle]
 pub extern "C" fn xe_mem_map_wx_jit(
     size_bytes: usize,
@@ -119,8 +187,9 @@ pub extern "C" fn xe_mem_unmap_wx_jit(mapping: *mut XeWxMapping) -> i32;
 
 ---
 
-## 3. Crate: `exception_bridge` (Async-Signal-Safe `SIGSEGV` Wrapper)
+## 4. Crate: `exception_bridge` (Async-Signal-Safe `SIGSEGV` Wrapper)
 - **Design note (`UPSTREAM-AUDIT.md`):** Upstream `exception_handler_posix.cc` retains ARM64 `esr_context` decoding; `exception_bridge` installs the `sigaltstack` + `SA_SIGINFO` trampoline, routes write-watch marks to `writewatch_tracker`, and chains unhandled faults.
+- **Callers:** none in the host or in an upstream patch; the functions are exported and covered by host tests.
 
 ```rust
 /// Callback invoked inside SIGSEGV/SIGBUS handler to delegate ARM64 ESR decoding to C++.
@@ -149,11 +218,14 @@ pub extern "C" fn xe_exc_install_trampoline(
 pub extern "C" fn xe_exc_uninstall_trampoline() -> i32;
 ```
 
+`xe_exc_bind_writewatch(size_t writewatch_handle)` is also declared in `xenia_android_ffi.h`; it binds a `writewatch_tracker` handle to the trampoline.
+
 ---
 
-## 4. Crate: `writewatch_tracker` (LSE/NEON Dirty-Page Bitmap & Coalescer)
-- **Granularity:** Host page size (`page_size::host_page_size()`, 16 KiB on Fold 7).
+## 5. Crate: `writewatch_tracker` (LSE/NEON Dirty-Page Bitmap & Coalescer)
+- **Granularity:** Host page size (`page_size::host_page_size()`; 4096 bytes on the verified Fold 7).
 - **Miri:** Scalar bitmap & coalescer verified under `cargo miri test`.
+- **Callers:** none in the host or in an upstream patch; the functions are exported and covered by host tests.
 
 ```rust
 #[repr(C)]
