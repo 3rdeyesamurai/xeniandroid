@@ -7,14 +7,14 @@
 
 ## 1. Project Identity & Non-Negotiable Invariants
 
-- **Target:** Samsung Galaxy Z Fold 7 (`arm64-v8a` only, Snapdragon 8 Elite / Oryon Gen 2, Adreno 830, 16 KiB Linux kernel).
+- **Target:** Samsung Galaxy Z Fold 7 (`arm64-v8a` only, Snapdragon 8 Elite / Oryon Gen 2, Adreno 830; the test phone's kernel uses 4 KiB pages, and the build is 16 KiB aligned so it loads on either).
 - **Locked Toolchain (`toolchain-matrix.md`, `ADR-0006`):** NDK r29 (`29.0.14206865`, Clang 21.0.0), `minSdk = 35` / `compileSdk = 36` / `targetSdk = 36`, AGP `9.5.3` (explicit `ndkVersion`), Gradle `9.9.4`, Temurin JDK `21.0.13.1+2`, SDK CMake `4.4.5` (`-DCMAKE_POLICY_VERSION_MINIMUM=3.5`; fallback `3.31.6`), Rust `1.94.1` (LLVM 21.1.8) + `cargo-ndk 4.1.2` (`-P 35`), provisioned under `/workspace/toolchains/`. Always pass `-ffile-prefix-map` (C/C++) and `--remap-path-prefix` (Rust) for reproducible unsigned APKs.
-- **Upstream Base (`ADR-0001`):** `has207/xenia-edge`, branch `edge`, pinned commit `8f8d7a3c70a388715e58161fdddbc98f921d0b8a` with minimal patch queue (`third_party/patches/xenia/`, P1–P10). **M0 First Gate:** NDK r29 `arm64-v8a` compile spike of `xenia-core` + `cpu` + `gpu-vulkan` MUST pass before full M0 scaffold.
+- **Upstream Base (`ADR-0001`):** `has207/xenia-edge`, branch `edge`, pinned commit `8f8d7a3c70a388715e58161fdddbc98f921d0b8a` with minimal patch queue (`third_party/patches/xenia/`; its `README.md` lists the patches). The upstream tree is fetched and patched at build time, not vendored. **M0 First Gate:** NDK r29 `arm64-v8a` compile spike of `xenia-core` + `cpu` + `gpu-vulkan` MUST pass before full M0 scaffold.
 - **ARM64 Register & Clock Invariants:** Adopt upstream register assignment (`x19`=A64BackendContext, `x20`=PPCContext*, `x21`=membase, `x22–x28` allocatable); **forbid `x18/w18`** (ShadowCallStack). Guard inline `CNTVCT_EL0` 125/48 clock ratio on `CNTFRQ_EL0 == 19.2 MHz`.
 - **Zero Copyrighted Content (`NG-2`):** Never commit game ROMs, ISOs, GOD packages, XEX files, console keys, BIOS/NAND dumps, or copyrighted cover art. All test fixtures must be synthetic.
 - **Zero SVE / SVE2 (`NG-3`, `GATE-C5`):** Oryon Gen 2 does not implement SVE/SVE2. All Rust, C++, linked third-party binaries, and emitted JIT code must contain **zero** SVE/SVE2 instructions (verified by `llvm-objdump` + Capstone JIT test).
-- **Zero Direct `libvulkan.so` Linkage (`NG-5`, `GATE-C6`):** Always compile with `VK_NO_PROTOTYPES=1`. No shipped `.so` may list `libvulkan.so` in `DT_NEEDED`. Vulkan is loaded exclusively via `turnip_loader` (`adrenotools_open_libvulkan`, Patch P1). Disable `shared_memory_zero_copy` & `enable_host_buffer` for Turnip bring-up (P9).
-- **Zero Java/Kotlin `AudioTrack` (`NG-4`, `GATE-C9`):** All audio output goes through native AAudio/Oboe in `audio_pipeline` (Patch P8).
+- **Zero Direct `libvulkan.so` Linkage (`NG-5`, `GATE-C6`):** Always compile with `VK_NO_PROTOTYPES=1`. No shipped `.so` may list `libvulkan.so` in `DT_NEEDED`. Vulkan is opened at run time by the Rust runtime (`dlopen("libvulkan.so")` for the system loader, or a driver through `turnip_loader`) and handed to the core by Patch P1 (`xe_vulkan_get_injected_handle()`); libadrenotools is not vendored, so the bundled Turnip package is not usable (`ADR-0011`). Disable `shared_memory_zero_copy` & `enable_host_buffer` for Turnip bring-up (P9).
+- **Zero Java/Kotlin `AudioTrack` (`NG-4`, `GATE-C9`):** All audio output goes through native AAudio in `audio_pipeline`, fed by the host's `RustAudioDriver` (`emulator-core/src/main/cpp/host/host_audio.cc`; no upstream patch).
 - **Zero `INTERNET` & Zero `MANAGE_EXTERNAL_STORAGE` (`NFR-14`, `FR-LIB-5`):** Merged `AndroidManifest.xml` must not declare either permission.
 - **16 KiB Page-Size Agnostic (`NG-6`, `GATE-C4`):** Never hardcode `4096` or `0x1000` for host allocation, protection, guard pages, or write-watch stride. Always use `page_size::host_page_size()`. The **only** permitted `0x1000` constant is the conditional `0xE0000000` guest physical-remap emitter offset (`NeedsPhysicalRemap()`, `ADR-0003`), tagged with `// ALLOW_4KB_GUEST_OFFSET: ADR-0003`.
 - **Strict W^X (`EC-3`):** Never create a `PROT_READ | PROT_WRITE | PROT_EXEC` mapping. Patch P3 sets `writable_executable_memory = false` by default on Android; JIT uses dual-mapped RW/RX `memfd` aliases + `FlushCodeRange` on both RW and RX (P4). Guest RAM uses a single 4.5 GiB sparse `memfd` (P2).
@@ -44,7 +44,8 @@
   `xenia-android-runtime`, `adpf_governor`, `audio_pipeline`, `saf_vfs`, `turnip_loader`, `page_size`, `exception_bridge`, `writewatch_tracker`, `pipeline_cache_store`, `xex_iso_reader`, `input_mapper`, `telemetry_ring`.
   Do not add new crates or introduce cyclic dependencies (`ADR-0005`).
 - **C++ bridge cap:** Every file under `emulator-core/src/main/cpp/bridges/` MUST be **strictly `< 200` lines** (CI enforces `wc -l < 200`). No business logic, state machines, ZIP parsing, or thermal math in C++ bridges — keep that in Rust.
-- **Upstream Xenia minimality (`NFR-17`):** Keep all changes to `third_party/xenia/` as minimal, numbered patch files in `third_party/patches/xenia/` (P1–P10). Keep `exception_handler_posix.cc`, `memory.cc`, and `code_cache_base.h` in C++. Never hardcode developer machine paths.
+- **Upstream Xenia minimality (`NFR-17`):** Keep all changes to the upstream Xenia tree as minimal, numbered patch files in `third_party/patches/xenia/` (the `README.md` there lists them). Keep `exception_handler_posix.cc`, `memory.cc`, and `code_cache_base.h` in C++. Never hardcode developer machine paths.
+- **Layering:** Kotlin app → JNI bridges (`bridges/`) → Rust runtime (`xe_rt_*` facade) → C ABI `xe_host_*` (`include/xenia_host.h`) → C++ emulator host (`emulator-core/src/main/cpp/host/`) → patched Xenia core. Without an upstream tree the host is `host_stub.cc` and every host call returns `XE_STATUS_CORE_NOT_LINKED`. `XE_STATUS` and `XeHostState` values are part of the C ABI: never renumber them.
 - **Batched FFI (`NG-10`):** Zero per-instruction or per-draw-call FFI crossings.
 
 ---
@@ -86,7 +87,7 @@ Every check must exit 0:
 
 ---
 
-## 7. Honesty Rule (No Physical Fold 7 Over ADB)
+## 7. Honesty Rule (Device Claims)
 
-- **Never fabricate or imply on-device measurements.** Without a physical Galaxy Z Fold 7 connected via ADB, on-device FPS, 1% lows, 38–43 °C thermal cliff calibration, live Adreno 830 Turnip rendering (GMEM vs `TU_DEBUG=sysmem`), Oryon `CNTFRQ_EL0` verification, 39-bit VA guest alias headroom, SELinux AVC absence, Bluetooth audio reconnect, and PGO speedups MUST be reported as **unverified on device (pending user sideload)**.
+- **Never fabricate or imply on-device measurements.** Report as observed on a Galaxy Z Fold 7 only what the root `README.md` section "Verified and unverified" lists. Everything else, including on-device FPS and 1% lows beyond that observation, 38–43 °C thermal cliff calibration, live Adreno 830 Turnip rendering (GMEM vs `TU_DEBUG=sysmem`), Oryon `CNTFRQ_EL0` verification, 39-bit VA guest alias headroom, SELinux AVC absence, Bluetooth audio reconnect, and PGO speedups MUST be reported as **unverified on device**.
 - Report only what was actually executed and observed (host unit tests, Miri, Capstone JIT checks, ELF/objdump/readelf scans, deterministic APK build hashes).

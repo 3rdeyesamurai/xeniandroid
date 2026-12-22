@@ -1,24 +1,28 @@
 # Xenia Fold 7 APK
 
-An Android (Kotlin / Jetpack Compose) front end, a Rust runtime and a thin C++ NDK bridge layer, built to run a patched [`has207/xenia-edge`](https://github.com/has207/xenia-edge) Xbox 360 emulator core on one device: the **Samsung Galaxy Z Fold 7**.
+An Android (Kotlin / Jetpack Compose) front end, a Rust runtime, a thin C++ NDK bridge layer and a C++ emulator host, built to run a patched [`has207/xenia-edge`](https://github.com/has207/xenia-edge) Xbox 360 emulator core on one device: the **Samsung Galaxy Z Fold 7**.
 
-> **Release status: `v0.1.0-rc1` (2026-12-20). Host-verified, not yet device-verified.**
-> Everything in this repository has been built and tested on a Linux host. **Nothing has been run on a physical Galaxy Z Fold 7 yet** (see [Verified on Host vs. Unverified on Device](#verified-on-host-vs-unverified-on-device-pending-sideload)).
-> The Xenia C++ core is **not yet linked** into `libxenia_android_core.so` in this release (QA `M-2`, scheduled for M4 integration). The v0.1 APK is the control plane: shell UI, driver manager, runtime, telemetry and the P1-P10 patch queue. It does **not** execute Xbox 360 guest code yet.
+> **Milestone M4. Verified on the build host, on an Android emulator and, for one title in one scene, on a Galaxy Z Fold 7.**
+> With an upstream tree prepared (see [Build with the emulator core](#build-with-the-emulator-core)), `libxenia_android_core.so` contains the patched Xenia core and the app launches a title. Without one, the library builds with a stub host and the app says the core is not linked. The phone run is a single observation, not a benchmark or a compatibility result. Everything else on the device is unverified. What was and was not checked: [Verified and unverified](#verified-and-unverified). Commands and results: [`docs/architecture/m4-verification.md`](docs/architecture/m4-verification.md).
 
 This project ships no games, BIOS/NAND dumps, keys or copyrighted art (`NG-2`). Every test fixture is synthetic.
+
+Decision record for the emulator host and the Vulkan loader: [ADR-0011](docs/architecture/adr/0011-emulator-host-and-vulkan-loader-baseline.md). Derived constants: [`docs/architecture/wolfram-derivations.md`](docs/architecture/wolfram-derivations.md). Checklist for running a build on a device: [`docs/operations/fold7-sideload-verification.md`](docs/operations/fold7-sideload-verification.md).
 
 ---
 
 ## Contents
 
 1. [Target hardware and runtime constraints](#target-hardware-and-runtime-constraints)
-2. [Architecture (6 layers)](#architecture-6-layers)
+2. [Architecture (7 layers)](#architecture-7-layers)
 3. [Build, test and reproducibility](#build-test-and-reproducibility)
-4. [Turnip A8xx Driver Manager and user ZIP import](#turnip-a8xx-driver-manager-and-user-zip-import)
-5. [Verified on Host vs. Unverified on Device (Pending Sideload)](#verified-on-host-vs-unverified-on-device-pending-sideload)
-6. [Per-game profiles](#per-game-profiles)
-7. [Repository map and further reading](#repository-map-and-further-reading)
+4. [Build with the emulator core](#build-with-the-emulator-core)
+5. [Install, game files and controls](#install-game-files-and-controls)
+6. [Turnip A8xx Driver Manager and user ZIP import](#turnip-a8xx-driver-manager-and-user-zip-import)
+7. [Verified and unverified](#verified-and-unverified)
+8. [Known gaps](#known-gaps)
+9. [Per-title presets](#per-title-presets)
+10. [Repository map and further reading](#repository-map-and-further-reading)
 
 ---
 
@@ -28,27 +32,28 @@ This project ships no games, BIOS/NAND dumps, keys or copyrighted art (`NG-2`). 
 |---|---|
 | Device | Samsung Galaxy Z Fold 7 (cover display, unfolded flat, half-opened Flex posture) |
 | SoC / CPU | Snapdragon 8 Elite (Oryon Gen 2). **No SVE/SVE2/SME**: all shipped code is built with `-sve,-sve2` and audited for zero such instructions (`GATE-C5`) |
-| GPU | Adreno 830, driven by a Mesa **Turnip A8xx** Vulkan driver loaded at runtime. The APK never links `libvulkan.so` (`GATE-C6`, `NG-5`) |
+| GPU | Adreno 830, driven through the device's own Vulkan driver. The Android system loader is opened at run time (`dlopen("libvulkan.so")`); the APK never links `libvulkan.so` (`GATE-C6`, `NG-5`). The bundled Mesa Turnip A8xx package cannot be used without a hooked loader (see [Turnip](#turnip-a8xx-driver-manager-and-user-zip-import)) |
 | ABI | `arm64-v8a` only |
-| Android | `minSdk 35`, `compileSdk 36`, `targetSdk 36` (Android 15/16) |
-| Page size | **16 KiB**. Every ELF `PT_LOAD` is aligned to `0x4000`, the APK is `zipalign -P 16`, and no host allocation hardcodes 4 KiB (`page_size::host_page_size()`, `GATE-C4`, `EC-2`) |
+| Android | `minSdk 35`, `compileSdk 36`, `targetSdk 36`. The test phone runs Android 17 (API 37) |
+| Page size | The test phone's kernel uses **4 KiB** pages. The build is 16 KiB aligned so it also loads on 16 KiB kernels: every ELF `PT_LOAD` is aligned to `0x4000`, the APK is `zipalign -P 16`, and no host allocation hardcodes a page size (`page_size::host_page_size()`, `GATE-C4`, `EC-2`) |
 | Memory model | Strict W^X (`EC-3`): no `PROT_READ|PROT_WRITE|PROT_EXEC` mapping. Guest RAM is one sparse 4.5 GiB `memfd` (Patch P2); JIT uses dual-mapped RW/RX `memfd` aliases (Patches P3, P4) |
-| Audio | Native AAudio only; zero `android.media.AudioTrack` (`GATE-C9`, Patch P8) |
-| Permissions | Zero `INTERNET`, zero `MANAGE_EXTERNAL_STORAGE` (`NFR-14`); games are opened through the Storage Access Framework |
+| Audio | Native AAudio only; zero `android.media.AudioTrack` (`GATE-C9`). The host's `RustAudioDriver` (`host/host_audio.cc`) feeds the Rust ring; no upstream patch is involved |
+| Permissions | Zero `INTERNET`, zero `MANAGE_EXTERNAL_STORAGE` (`NFR-14`); games come from the app's own folder or from a folder picked through the Storage Access Framework |
 | Toolchain | NDK r29 (`29.0.14206865`, Clang 21), Rust 1.94.1 (LLVM 21.1.8) + cargo-ndk 4.1.2, AGP 9.5.3, Gradle 9.9.4, Temurin JDK 21, Miri `nightly-2026-12-16`; pins in `scripts/ci/toolchain-pins.env`, installed under `/workspace/toolchains/` |
-| Upstream | `has207/xenia-edge @ 8f8d7a3c70a388715e58161fdddbc98f921d0b8a` plus patches `p01`-`p10` in `third_party/patches/xenia/` (all 10 apply cleanly to the pinned commit) |
+| Upstream | `has207/xenia-edge @ 8f8d7a3c70a388715e58161fdddbc98f921d0b8a` plus the numbered patch queue in `third_party/patches/xenia/` (its [README](third_party/patches/xenia/README.md) lists the patches, notes that there is no P8, and gives the resulting tree hash). The source tree is fetched and patched at build time, not vendored |
 
 ---
 
-## Architecture (6 layers)
+## Architecture (7 layers)
 
 ```text
-Layer 6  Android shell        :app            Kotlin / Jetpack Compose (Fold 7 UI)
-Layer 5  JNI / NDK bridges    emulator-core   10 C++ files, each < 200 lines
-Layer 4  Rust runtime         emulator-core   12 crates, zero external dependencies
-Layer 3  FFI boundary         xenia_android_ffi.h  (extern "C" / #[repr(C)])
-Layer 2  Xenia core           third_party     has207/xenia-edge + patch queue P1-P10  (not linked in v0.1.0-rc1)
-Layer 1  Android OS / HAL     SAF, AAudio, ADPF/AThermal, memfd, Turnip Vulkan ICD, input
+Layer 7  Android shell        :app            Kotlin / Jetpack Compose (Fold 7 UI)
+Layer 6  JNI / NDK bridges    emulator-core   11 files in bridges/ (10 .cpp, 1 header), each < 200 lines
+Layer 5  Rust runtime         emulator-core   12 crates, zero external dependencies; facade functions xe_rt_*
+Layer 4  C ABI                xenia_host.h    xe_host_* (extern "C"); xenia_android_ffi.h for the runtime
+Layer 3  C++ emulator host    emulator-core   host/: host.cc, host_ui.cc, host_audio.cc, host_input.cc (host_stub.cc without a core)
+Layer 2  Xenia core           third_party     has207/xenia-edge + patch queue, built from source as static libraries
+Layer 1  Android OS / HAL     SAF, AAudio, ADPF/AThermal, memfd, system Vulkan loader, input
 ```
 
 Full diagram: [`docs/architecture/system-design.md`](docs/architecture/system-design.md).
@@ -59,7 +64,7 @@ Full diagram: [`docs/architecture/system-design.md`](docs/architecture/system-de
 
 | Crate | Role |
 |---|---|
-| `xenia-android-runtime` | C ABI facade, lifecycle, status codes, driver-import FFI (`xe_driver_import_zip_fd`) |
+| `xenia-android-runtime` | C ABI facade (`xe_rt_*`): lifecycle, title launch through the host (`xe_host_*`), status word, last error, driver-import FFI (`xe_driver_import_zip_fd`) |
 | `page_size` | Host page size, alignment helpers, guest-arena and JIT `memfd` backing |
 | `exception_bridge` | Async-signal-safe `SIGSEGV`/`SIGBUS` trampoline with `sigaltstack`; Bionic LP64 `sigaction` layout |
 | `writewatch_tracker` | Lock-free dirty-page bitmap and range coalescer (`xe_ww_*`) |
@@ -69,36 +74,41 @@ Full diagram: [`docs/architecture/system-design.md`](docs/architecture/system-de
 | `input_mapper` | Gamepad event merging, deadzones, remapping (`#![forbid(unsafe_code)]`) |
 | `adpf_governor` | ADPF hint loop and thermal ladder (`#![forbid(unsafe_code)]`) |
 | `telemetry_ring` | Cache-line-aligned telemetry ring, latest-slot seqlock, JSON/CSV export |
-| `pipeline_cache_store` | Authenticated on-disk Vulkan pipeline-cache store with async flush queue |
+| `pipeline_cache_store` | Authenticated on-disk Vulkan pipeline-cache store with async flush queue (not connected to the core; upstream keeps its own shader storage under the cache directory) |
 | `turnip_loader` | Driver manager: SHA-256, ZIP/ELF validation, atomic extraction, registry, sealed-`memfd` + `sphal` loading |
 
-### Layer 5: 10 thin C++ NDK bridges
+### Layer 6: 11 thin NDK bridge files
 
-`emulator-core/src/main/cpp/bridges/`. `GATE-C7` (`scripts/ci/check-bridge-loc.sh`) requires every file to be under 200 lines. The shared header `include/xenia_android_ffi.h` (242 lines) is outside `bridges/` and is a tracked QA note (`m-4`).
+`emulator-core/src/main/cpp/bridges/`. `GATE-C7` (`scripts/ci/check-bridge-loc.sh`) requires every file to be under 200 lines. The shared header `include/xenia_android_ffi.h` (260 lines) is outside `bridges/` and is a tracked QA note (`m-4`).
 
 | File | Lines | Role |
 |---|---:|---|
-| `lifecycle_jni.cpp` | 90 | Runtime lifecycle and title launch JNI (`xe_rt_*`) |
+| `lifecycle_jni.cpp` | 109 | Runtime lifecycle, title launch, status, pause and stop JNI (`xe_rt_*`) |
 | `surface_jni.cpp` | 38 | `ANativeWindow` hand-off for the game surface |
-| `saf_fd_jni.cpp` | 46 | SAF file-descriptor hand-off |
-| `input_ndk_bridge.cpp` | 51 | `AInputEvent` forwarding to `input_mapper` |
+| `saf_fd_jni.cpp` | 41 | SAF file-descriptor hand-off |
+| `input_ndk_bridge.cpp` | 59 | `AInputEvent` forwarding to `input_mapper` |
 | `xenia_memory_bridge.cpp` | 53 | Guest-arena `memfd`, W^X JIT mapping, thread `sigaltstack` and fault-trampoline install |
-| `xenia_telemetry_bridge.cpp` | 44 | Telemetry snapshot (`xe_tel_snapshot_hud`) and export |
+| `xenia_telemetry_bridge.cpp` | 43 | Telemetry snapshot (`xe_tel_snapshot_hud`) and export |
 | `aaudio_bridge.cpp` | 111 | AAudio stream and real-time callback into `audio_pipeline` |
 | `adpf_ndk_bridge.cpp` | 107 | `APerformanceHint` / `AThermal` access |
-| `vulkan_loader_bridge.cpp` | 55 | Opens the Turnip ICD via `turnip_loader`, exposes `vkGetInstanceProcAddr` for Patch P1 |
-| `driver_jni.cpp` | 98 | Driver list/import/select/delete JNI |
+| `vulkan_loader_bridge.cpp` | 17 | Forwards the driver-open request to `turnip_loader`; the Rust runtime owns the loader handle that Patch P1 reads |
+| `driver_jni.cpp` | 90 | Driver list/import/select/delete JNI |
+| `jni_utf8.h` | 113 | Java string to standard UTF-8 conversion shared by the bridges |
 
-### Layer 6: Compose Fold 7 UI
+### Layers 3 and 4: C++ emulator host and its C ABI
+
+`emulator-core/src/main/cpp/host/` implements `include/xenia_host.h` (`xe_host_*`) on top of the patched Xenia core: a UI thread and window over the app's `ANativeWindow`, an ImGui drawer for guest dialogs, the emulator thread, an audio system that feeds the Rust ring, an input driver that reads the Rust input mapper, and the pause and stop machinery. The Rust runtime calls it; the host calls back for audio, input, frame pacing, the Vulkan loader handle and the guest memory file. Without an upstream tree, `host_stub.cc` answers every call with `XE_STATUS_CORE_NOT_LINKED`. Rationale: [ADR-0011](docs/architecture/adr/0011-emulator-host-and-vulkan-loader-baseline.md).
+
+### Layer 7: Compose Fold 7 UI
 
 `app/src/main/kotlin/com/xenia/fold7/`. The shell has five destinations in this order: **Library, Drivers, Thermal, Controller, Play** (`ui/AppDestination.kt`). The theme is dark-only with WCAG-checked design tokens (`ui/theme/`).
 
 | Package | Responsibility |
 |---|---|
-| `library/` | SAF tree picker, title scanner, detached-fd hand-off |
+| `library/` | Title scanner for the app's games folder and for folders picked through the SAF, detached-fd hand-off |
 | `drivers/` | Driver Manager: manifest parser, SHA-256 verifier, badges, registry, import/rollback/delete UI |
 | `fold/` | Posture mapping (Cover / Flat / Flex) from Jetpack WindowManager, a synthesised 32 dp hinge safe band, game/controls layout planner, pre-rotation transform |
-| `emulation/` | Game `SurfaceView` host (`EmulationScreen.kt`) |
+| `emulation/` | Game `SurfaceView` host (`EmulationScreen.kt`), title launch (`TitleLauncher`), status polling every 250 ms, pause on activity stop and when Play is left (`TitlePauser`), stop with process restart |
 | `telemetry/` | HUD overlay and native snapshot parser with a mandatory data-source badge |
 | `thermal/` | Thermal Mode and bypass-charging guidance |
 | `input/` | Controller mapping UI and gamepad event routing |
@@ -150,13 +160,65 @@ cd ../..
 ./scripts/ci/ci-local.sh --audit app/build/outputs/apk/release/app-release-unsigned.apk
 ```
 
-Release builds default to the `release-fat-fallback` Cargo profile (fat LTO). Pass `-PxeniaReleaseProfile=cross-lto` for Cross-Language ThinLTO (`gradle.properties`, ADR-0006). Reproducible builds use `-ffile-prefix-map` / `--remap-path-prefix` and `SOURCE_DATE_EPOCH`; the QA-recorded run at `67fa0df` produced the same unsigned release APK in both clean builds (SHA-256 `9fed2ac842f70a89e6c2ad237a415033adb9ecd8a62a0a57c75968e28c7a2e60`).
+Release builds default to the `release-fat-fallback` Cargo profile (fat LTO). Pass `-PxeniaReleaseProfile=cross-lto` for Cross-Language ThinLTO (`gradle.properties`, ADR-0006). Reproducible builds use `-ffile-prefix-map` / `--remap-path-prefix` and `SOURCE_DATE_EPOCH`; `ci-local.sh --repro` compares two clean builds of the unsigned release APK.
+
+The commands above are the Linux gate runner. The M4 build with the emulator core was done on a Windows 11 host; its toolchain and the commands that were run are in [`docs/architecture/m4-verification.md`](docs/architecture/m4-verification.md).
+
+---
+
+## Build with the emulator core
+
+Without an upstream tree, `./gradlew :app:assembleDebug` builds `libxenia_android_core.so` with `host/host_stub.cc`: every host call returns `XE_STATUS_CORE_NOT_LINKED` (-18) and the app says the core is not linked. To link the core, prepare a patched upstream checkout and point Gradle at it.
+
+1. Prepare upstream (the resulting tree hash is in the [patch queue README](third_party/patches/xenia/README.md)):
+
+   ```bash
+   git clone https://github.com/has207/xenia-edge.git <dir>
+   git -C <dir> checkout 8f8d7a3c70a388715e58161fdddbc98f921d0b8a
+   git -C <dir> submodule update --init --recursive
+   for p in third_party/patches/xenia/p*.patch; do git -C <dir> apply --index "$PWD/$p"; done
+   git -C <dir> write-tree   # compare with the hash in the patch queue README
+   ```
+
+2. Build with Gradle properties (all optional except the first):
+
+   | Property | Meaning |
+   |---|---|
+   | `-PxeniaUpstreamDir=<path>` | Patched upstream checkout. Required to link the core. |
+   | `-PxeniaUpstreamBuildDir=<path>` | Build tree for the upstream static libraries; reused when it exists. Use a separate directory per CPU baseline. |
+   | `-PxeniaCmakeVersion=3.31.6` | SDK CMake version to use. |
+   | `-PxeniaBaselineCpu=true` | Test build for the Android emulator: plain ARMv8.0. The x86_64 emulator image runs arm64 code through a native bridge that does not implement the instruction-set extensions the Fold 7 build uses. Never ship this build to a device as the performance build. |
+   | `-PxeniaSideloadSigning=true` | Signs the release build with the machine's Android debug key so it can be sideloaded. The default release output is unsigned (ADR-0010). |
+   | `-PxeniaReleaseProfile=cross-lto` | Rust/C++ cross-language LTO profile (default `fat-fallback`). |
+
+   Example, optimized and sideloadable:
+
+   ```bash
+   gradlew :app:assembleRelease -PxeniaUpstreamDir=C:/dev/xf7/xenia-edge -PxeniaUpstreamBuildDir=C:/dev/xf7/build/xenia-arm64 -PxeniaCmakeVersion=3.31.6 -PxeniaSideloadSigning=true
+   ```
+
+The build host also needs the Slang shader compiler from the Vulkan SDK (`SLANGC_PATH`); `scripts/xenia-shader-cc.cmd` is the Windows wrapper for the shader compiler script. Rust host tests run under WSL on Windows.
+
+### Debug and release variants
+
+`debug` links the Rust runtime from the unoptimized `debug` profile and compiles the host glue without optimization; only the upstream archives are optimized. `release` uses the Rust `release-fat-fallback` profile and an optimized host. **Judge framerate on `release`**, never on `debug`. Outputs: `app/build/outputs/apk/debug/app-debug.apk`, and with `-PxeniaSideloadSigning=true` `app/build/outputs/apk/release/app-release.apk`. Package `com.xenia.fold7`, `minSdk 35`, `targetSdk 36`, `arm64-v8a` only.
+
+---
+
+## Install, game files and controls
+
+- **Sideload:** `adb install -r <apk>`. Android refuses to update an installed build signed with a different key (`INSTALL_FAILED_UPDATE_INCOMPATIBLE`); uninstall it first with `adb uninstall com.xenia.fold7`. Uninstalling deletes the app's data, including the games folder, so move game files out first. The device checklist is in [`docs/operations/fold7-sideload-verification.md`](docs/operations/fold7-sideload-verification.md).
+- **Game files:** put your own `.iso`, `.xex` or Games on Demand / Arcade package files in `Android/data/com.xenia.fold7/files/games/` on shared storage. You can also pick a folder through the system file picker in the Library; from a picked folder only `.iso` files are offered, because a document reaches the core as an open descriptor and a loose `.xex` or a package needs its sibling files. This project ships no game content.
+- **Controller:** a physical gamepad (USB or Bluetooth) is required. There is no on-screen touch controller, and guest dialogs (message boxes, the storage device selector, sign-in) are answered with the gamepad.
+- **Framerate on a device:** use the `release` build and turn on "Telemetry HUD" on the Thermal screen. The first HUD row is a badge that reads `ON-DEVICE` for frames from the native telemetry ring on a physical device and `SIMULATED DATA` otherwise.
 
 ---
 
 ## Turnip A8xx Driver Manager and user ZIP import
 
-Open **Drivers** in the app (screen title "Driver manager"). Rules, enforced by `turnip_loader` (Rust) and mirrored in the Kotlin Driver Manager:
+Open **Drivers** in the app (screen title "Driver manager"). **At this milestone the device's own Vulkan driver is always the one in use.** The bundled Turnip package is a Mesa HAL module that exports only `HMI`; it needs a hooked system loader (libadrenotools), which is not vendored in this repository, so it cannot be used. The Driver Manager says so in a "Vulkan driver in use" card and marks the chosen entry "Selected", never "Active". On the Android emulator the driver library cannot even be loaded from an app: the linker reports that its dependency `libcutils.so` is not reachable from the app's linker namespace. Turnip stays unusable until a hooked loader is vendored, which is an owner decision (third-party download). Background: [ADR-0011](docs/architecture/adr/0011-emulator-host-and-vulkan-loader-baseline.md).
+
+Import, validation and registry rules, enforced by `turnip_loader` (Rust) and mirrored in the Kotlin Driver Manager:
 
 ### The bundled driver and its manifest
 
@@ -193,43 +255,46 @@ On first run the app hashes the packaged ZIP, imports it into native code **with
 
 ### Loading, fallback and reset
 
-- **Use and test** selects the driver and calls `xe_turnip_open_vulkan`. On Android, native code copies the already validated `.so` into a **sealed anonymous `memfd`** (`F_SEAL_WRITE|SHRINK|GROW|SEAL`) and loads it with `android_dlopen_ext(ANDROID_DLEXT_USE_LIBRARY_FD)` inside a namespace parented to the `sphal` namespace (details and rationale: [`docs/LESSONS-LEARNED-v0.1.md`](docs/LESSONS-LEARNED-v0.1.md)). If the namespaced load is refused, it retries with the sealed `memfd` alone. Host builds use `dlopen(RTLD_LOCAL|RTLD_NOW)`.
-- **Fallback:** if a load fails, native resets the active driver to the **last known-good** (last Verified driver that loaded) and the UI shows which driver it rolled back to. It never silently falls back to the system `libvulkan.so`. The **Roll back to last known-good** button does the same on demand.
-- **`TU_DEBUG=sysmem`** toggle: for GMEM-related visual glitches. v0.1 records the flag atomically (`apply_tu_debug_env`) rather than calling `setenv`; how it reaches Mesa on hardware is unverified.
+- **Use and test** selects the driver and calls `xe_turnip_open_vulkan`. On Android, native code copies the already validated `.so` into a **sealed anonymous `memfd`** (`F_SEAL_WRITE|SHRINK|GROW|SEAL`) and loads it with `android_dlopen_ext(ANDROID_DLEXT_USE_LIBRARY_FD)` inside a namespace parented to the `sphal` namespace (details and rationale: [`docs/LESSONS-LEARNED-v0.1.md`](docs/LESSONS-LEARNED-v0.1.md)). If the namespaced load is refused, it retries with the sealed `memfd` alone. Host builds use `dlopen(RTLD_LOCAL|RTLD_NOW)`. A library that cannot be loaded, or that does not export `vkGetInstanceProcAddr`, is refused with `XE_STATUS_DRIVER_LOAD_FAILED`; every failed load records its cause (including the linker's own message) in the loader, and the UI shows `Driver not loaded (<reason>); the device's own Vulkan driver stays in use` below the list.
+- **Fallback:** if a load fails, native resets the active driver to the **last known-good** (last Verified driver that loaded) and the UI shows which driver it rolled back to. The system loader stays active and is the stated baseline, never a silent substitute. The **Roll back to last known-good** button does the same on demand.
+- **`TU_DEBUG=sysmem`** toggle: for GMEM-related visual glitches. The runtime exports `TU_DEBUG=sysmem` once at `xe_rt_init`, so the switch applies at the next app start. Its effect on a real Turnip driver is unverified.
 - **Delete:** user-imported drivers can be deleted (the bundled driver cannot); if the deleted driver was active, the last known-good becomes active.
 - **Bundled driver recovery:** the Driver Manager re-hashes the packaged ZIP and re-imports it into native code each time it starts, so the bundled driver is restored if its extracted copy is missing.
 
 ---
 
-## Verified on Host vs. Unverified on Device (Pending Sideload)
+## Verified and unverified
 
-Verified results come from QA's re-verification at `67fa0df` (`rc/v0.1-integration`), the Code Review and AppSec re-verification addenda, and a re-run of the Rust, Miri and Python suites on this branch for this release. The Gradle suites and the full `ci-local.sh` / repro runs are as recorded by QA at `67fa0df`.
+Checks ran on the build host, on an Android emulator and on one Galaxy Z Fold 7. Exact commands and results: [`docs/architecture/m4-verification.md`](docs/architecture/m4-verification.md). Constants derived with Wolfram: [`docs/architecture/wolfram-derivations.md`](docs/architecture/wolfram-derivations.md). The repository forbids game content, so the guests used on the build host and the emulator are the synthetic fixtures from `scripts/smoke/make_synthetic_guest.py` (small PowerPC ELF and disc-image fixtures, a title-ID-only XEX header and an invalid file).
 
-| Area | Verified on host (evidence) | Unverified on device (needs a physical Galaxy Z Fold 7) |
-|---|---|---|
-| CI gates | `ci-local.sh --strict`: **13/13 PASS**, 0 SKIP, 0 FAIL | Anything the gates cannot observe without hardware |
-| Rust | `cargo test --workspace --locked`: **51/51** across 12 crates | Behavior of the same code on Snapdragon 8 Elite / Bionic |
-| Lock-free UB | Miri: **25/25** across 6 crates (`telemetry_ring` 4, `audio_pipeline` 4, `input_mapper` 3, `exception_bridge` 3, `writewatch_tracker` 5, `pipeline_cache_store` 6) | Real multi-core, weak-memory ordering under game load |
-| Android app | `:app:testDebugUnitTest`: **263/263** JVM tests (29 suites); `lintDebug` 0 errors, 12 non-fatal warnings | Compose rendering and interaction on the real cover/inner displays |
-| Python tooling | `pytest`: **40/40**; `ruff`, `mypy --strict` clean; 7 config TOMLs and 3 telemetry fixtures validate | PGO profiles from real devices (none collected yet) |
-| Xenia patches | **10/10** (`p01`-`p10`) apply to `has207/xenia-edge @ 8f8d7a3c`, individually and cumulatively | The patched Xenia core compiled, linked and run on device |
-| Build and binary | Reproducible unsigned release APK (byte-identical across two clean builds); every `PT_LOAD` `0x4000`; `zipalign -P 16` OK; 0 SVE/SVE2/SME instructions; 0 `libvulkan.so` in `DT_NEEDED`; 0 `AudioTrack`; 0 `INTERNET` / `MANAGE_EXTERNAL_STORAGE` | Installing and launching the APK on Android 16 / One UI |
-| Turnip ZIP handling | Hash pin, Zip-Slip, symlink, duplicate-entry, size/entry limits, CRC-32, ELF64 header/phdr checks, atomic extraction, persistence and rollback state machine (`turnip_loader` tests, incl. the real bundled ZIP) | Real `android_dlopen_ext` + `sphal` + sealed `memfd` load of `vulkan.ad08xx.so` on Android 16 SELinux; live Adreno 830 Vulkan instance/device creation; `TU_DEBUG=sysmem` effect |
-| Signal ABI | `BionicLp64SigAction` layout is asserted at compile time against the NDK header layout (32 B; `sa_flags@0`, `sa_sigaction@8`) and cross-checked by unit test | A real `SIGSEGV`/`SIGBUS` raised by JIT or write-watch faults on Snapdragon 8 Elite reaching the handler and resuming |
-| Memory / JIT | Host tests for the `memfd` arena, W^X policy checks and write-watch logic | 16 KiB kernel behavior, dual-mapped RW/RX JIT under Android SELinux, 4.5 GiB arena on-device |
-| Audio / thermal | Ring buffer, lock-free render path and governor logic under test | Exclusive low-latency AAudio, Bluetooth reconnects, ADPF / `AThermal` behavior and sustained-performance/thermal limits |
-| Fold UX | Posture classification, hinge safe-band and layout planner tests | Cover / Flat / Half-opened Flex transitions, hinge occlusion, pre-rotation presenter on the real panel |
-| Input / storage | Input mapping, SAF handoff and leak-on-error tests | Physical gamepad (Bluetooth, USB-C) routing and SAF `ACTION_OPEN_DOCUMENT` on Android 16 |
-| Telemetry HUD | Parser handles the compact 6-field snapshot; shows `n/a` for fields it does not carry | On-device measured FPS, frame-time percentiles, thermal headroom |
-| Game compatibility | Not applicable on host; the Xenia C++ core is not linked in this release | Booting any title, retail-game compatibility, frame pacing, sustained FPS, per-game profiles (all marked `provisional = true`) |
+| Where | What was checked |
+|---|---|
+| Build host | Rust `fmt`, `clippy` and tests; Kotlin unit tests; Python pipeline tests; the source gates (`scripts/ci/check-*.sh`); `scripts/ci/apk_audit.py` on the built APKs; the patch queue applied to the pinned upstream commit |
+| Android emulator (x86_64 Android 16 image, API 36, arm64 code through the image's native bridge, 4 KiB pages, host GPU through gfxstream) | Install and library scan; a failing launch with its error text; a synthetic guest that executes translated PowerPC code and reaches the kernel's syscall handler; the same guest launched from a disc image in the app's folder and from a disc image in a folder picked through the SAF; the per-title preset found and applied; pause and resume (activity stop and leaving Play); display rotation while a title runs; the display-rate vote; stop with process restart; a failed launch followed by a good one in one process; the Driver Manager's refusal reason; a controller remap with an injected gamepad key |
+| Galaxy Z Fold 7 (`SM-F966U`, Android 17, API 37, Snapdragon `SM8750`, 4 KiB kernel pages) | The sideload-signed release APK was installed and run with the core linked (the HUD badge reads `ON-DEVICE`). A disc image the device owner supplied (title ID `4156084E`) was picked from the Library, booted, reached gameplay with a gamepad and rendered correctly on the phone's own Adreno 830 Vulkan driver. No custom driver was loaded or needed. |
 
-Host-only means: no claim in the right column is made by this README. They stay open until you sideload the APK and report back.
+The phone's overlay showed 30 FPS (the title's own rate) while the phone was cool, and 24 and 20 FPS when the thermal governor capped it. These are observations of one title in one scene. They are not a benchmark: do not read them as a compatibility result or as a claim for any other title.
+
+Not checked on the phone: any other title, the custom-driver (Turnip) path, save and load, sessions longer than about 40 minutes, the foldable hinge postures, audio quality, and any measurement on battery power (the phone was on USB power throughout). The emulator run proves nothing about the Fold 7. All of that stays open until the checklist in [`docs/operations/fold7-sideload-verification.md`](docs/operations/fold7-sideload-verification.md) is run on a device.
 
 ---
 
-## Per-game profiles
+## Known gaps
 
-`app/src/main/assets/profiles/` holds the base `xenia-canary.config.toml` and six per-title overrides (`544307D5` Ninja Gaiden 2, `4D5307F1` Fable II, and provisional `4D530910`, `4D5307D5`, `45410968`, `4D53085B`). All are `provisional = true` until verified on a device. Precedence: user override > per-game profile > base. Fold 7 invariants are in `profiles/games/README.md`.
+- On-device framerate and behaviour beyond the single observation in [Verified and unverified](#verified-and-unverified): unverified.
+- Turnip: unusable until a hooked loader is vendored; the device's own Vulkan driver is used.
+- No touch controls: a gamepad is required, also to answer guest dialogs.
+- No rumble; no Xbox music player (XMP) audio.
+- The pipeline cache store (`xe_pcs_*`) is not connected to the core; upstream keeps its own shader storage under the cache directory.
+- A guest thread that never reaches a safepoint keeps a pause request pending (the state stays RUNNING).
+- The JIT timebase constant derived with Wolfram (W1) is not applied.
+- One title per process: stopping a title that has started restarts the app's process.
+
+---
+
+## Per-title presets
+
+`app/src/main/assets/profiles/` holds the base `xenia-canary.config.toml` and per-title preset files named by title ID (`games/<TITLEID>.toml`, six of them). A preset is a setting, not a test result: none of them has been run on a device. The app writes each preset to `<filesDir>/xenia/config/<TITLEID>.config.toml` only when that file does not exist yet, and upstream's own config loader reads it. Details and invariants: [`app/src/main/assets/profiles/games/README.md`](app/src/main/assets/profiles/games/README.md).
 
 ---
 
@@ -238,14 +303,15 @@ Host-only means: no claim in the right column is made by this README. They stay 
 | Path | Contents |
 |---|---|
 | `app/` | Layer 6, Compose app (`:app`) |
-| `emulator-core/` | Layers 3-5 (`:emulator-core`): `src/main/rust` (12 crates), `src/main/cpp` (bridges, FFI header), Kotlin `NativeRuntime` |
-| `third_party/` | Pins and the Xenia patch queue (`patches/xenia/p01..p10`). The upstream tree is not vendored. |
+| `emulator-core/` | Layers 3-6 (`:emulator-core`): `src/main/rust` (12 crates), `src/main/cpp` (`bridges/`, `host/`, the `xenia_host.h` and `xenia_android_ffi.h` headers), Kotlin `NativeRuntime` |
+| `third_party/` | Pins and the Xenia patch queue (`patches/xenia/`, the numbered patch queue). The upstream tree and libadrenotools are not vendored. |
 | `contracts/` | JSON Schemas (driver manifest, config, telemetry ring) |
 | `tools/data-pipeline/` | Python: telemetry parsing/validation, config validator, PGO ingest |
 | `scripts/ci/` | Local gate runner and audits |
-| `docs/architecture/` | Architecture package: [system design](docs/architecture/system-design.md), [ADRs](docs/architecture/adr/README.md), [contracts](docs/architecture/contracts/README.md), [toolchain matrix](docs/architecture/toolchain-matrix.md) |
+| `docs/architecture/` | Architecture package: [system design](docs/architecture/system-design.md), [ADRs](docs/architecture/adr/README.md), [contracts](docs/architecture/contracts/README.md), [toolchain matrix](docs/architecture/toolchain-matrix.md), [ADR-0011](docs/architecture/adr/0011-emulator-host-and-vulkan-loader-baseline.md), [M4 verification](docs/architecture/m4-verification.md), [Wolfram derivations](docs/architecture/wolfram-derivations.md) |
 | `docs/LESSONS-LEARNED-v0.1.md` | Engineering rules distilled from the Phase 3 audit |
 | `AGENTS.md` | Non-negotiable implementation rules enforced by CI |
+| `docs/operations/fold7-sideload-verification.md` | Checklist for running a build on a Fold 7 |
 | `CHANGELOG.md` | Release notes |
 
 There is no `LICENSE` or `THIRD_PARTY_NOTICES.md` in the tree yet. The bundled Turnip driver is MIT (Mesa) and Xenia is BSD-3; add the notices before distributing an APK.

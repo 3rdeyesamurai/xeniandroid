@@ -1,8 +1,8 @@
 # Telemetry, Diagnostics Triage & PGO Observability Playbook
 
 - **Audience:** SRE / the user, after (or during) a Galaxy Z Fold 7 session.
-- **Repo state this playbook was grounded in:** `main` @ `67fa0df041d9a5ddc3ef844ec68515f7aa7473e7`.
 - **Companions:** [fold7-sideload-verification.md](fold7-sideload-verification.md) (how to get the app on the phone), `scripts/ops/adb-collect-diagnostics.sh` (evidence collector), `tools/data-pipeline/` (`xenia-telemetry`, `xenia-pgo`, `xenia-config`), `scripts/pgo/ingest-profdata.sh`.
+- **Verification:** commands and results from the build host and the Android emulator are in [../architecture/m4-verification.md](../architecture/m4-verification.md). The procedures below are not a record of those runs.
 - **Honesty rule (AGENTS.md section 7):** thresholds below are either **From code** (a constant or default in the repo) or **Proposed (SRE)** (a starting value chosen here, to be calibrated against the first real Fold 7 data). No number here is an on-device measurement. The sample outputs shown come from the repo's **synthetic fixtures** (`tools/data-pipeline/fixtures/`, `verification_status: host_simulated`).
 
 ## 1. Data flow
@@ -19,16 +19,29 @@ Optional PGO path (no producer in this build, see section 7):
    instrumented build on device -> *.profraw -> adb pull -> scripts/pgo/ingest-profdata.sh -> .profdata (+ pgo-manifest.json)
 ```
 
-## 2. What a Fold 7 export contains **today** (read first)
+## 2. What a Fold 7 export contains (read first)
 
 | Fact (from code) | Consequence |
 |---|---|
-| The only producer of telemetry records is `xe_rt_on_frame_presented` (one 64-byte `TelemetrySlot` per frame, `record_kind=frame`). It has **no caller inside this APK** (it is meant for the patched Xenia core). | An export taken from the RC APK has `"records": []`, `summary.frame_count 0`. It still **validates** and `report` prints zeros. That is the *expected* result until a core build exists; it is not a bug in the export. |
-| `xe_rt_on_frame_presented` hard-codes `audio_underruns_delta=0`, `io_read_stalls_delta=0`, `pipeline_cache_hit_permille=0`. | Audio-underrun, I/O-stall and pipeline-cache-hit metrics are **inert** (always 0) even with frames (finding **F-7**). Their alerts below activate only when another producer emits those values (`record_kind` `audio` / `cache` exist in the schema but nothing writes them). |
-| The ring holds `1 << 12` = **4096 slots** (256 KiB). When full, `push` **drops the new record** and increments `dropped_records`; the ring is drained only by an export. | ≈ 68 s of frames at 60 FPS (≈ 137 s at 30 FPS) fit before drops start. A long session exported once contains the **first 4096 frames** plus `summary.dropped_records` > 0. Export periodically (each export drains the ring), and treat `dropped_records > 0` as **partial data**. |
+| The only producer of telemetry records is `xe_rt_on_frame_presented` (one 64-byte `TelemetrySlot`, `record_kind=frame`). Its caller is the emulator host: every 500 ms while a title runs it passes the average frame time, FPS and the thermal tier of the window since the previous call, and it skips the call when the window saw no presented frame. | Each record is a **window average (about two per second)**, not a frame. `frame_count` counts records, and every percentile, hitch and "1 % low" in `report` describes 500 ms averages, so single-frame hitches are invisible. An export taken when no title ran, or from a build without the core (the stub returns `CORE_NOT_LINKED`), has `"records": []`, `summary.frame_count 0`; it still **validates** and `report` prints zeros. |
+| `xe_rt_on_frame_presented` hard-codes `audio_underruns_delta=0`, `io_read_stalls_delta=0`, `pipeline_cache_hit_permille=0`; the CPU time is the whole window-average frame time and the GPU time is not measured. The GMEM, FBO, shader-stall and JIT counters are not filled either. | Audio-underrun, I/O-stall, pipeline-cache-hit, GMEM, FBO, shader-stall and JIT metrics are **inert** (always 0) even with frames (finding **F-7**). Their alerts below activate only when another producer emits those values (`record_kind` `audio` / `cache` exist in the schema but nothing writes them). |
+| The ring holds `1 << 12` = **4096 slots** (256 KiB). When full, `push` **drops the new record** and increments `dropped_records`; the ring is drained only by an export. | At about two records per second, 4096 slots last about 34 minutes (derived: 4096 / 2 per second; not measured). A longer session exported once contains the **first 4096 records** plus `summary.dropped_records` > 0. Export at least every 30 minutes (each export drains the ring), and treat `dropped_records > 0` as **partial data**. |
 | **Export drains the ring** (`pop_batch` until empty). The HUD reads the latest slot separately (`latest_slot`), so it is unaffected. | A second export taken immediately after the first is empty. Never "re-export to check"; pull the first ZIP and keep it. |
 | `xe_rt_init` sets only `host_page_size_bytes`, `driver_name` (= the persisted active **driver id**, e.g. `user-turnip-27e400a39cae`) and `tu_debug_sysmem`. Every other `session` field keeps `SessionMetadata::default()`: `title_id "00000000"`, `device_model "host-ci-synthetic-runner"`, `driver_sha256 000…0`, `driver_status "Verified"`, `audio_mode "AAudioExclusiveLowLatency"`, `verification_status "host_simulated"` (finding **F-2**). | An export from the phone **claims to be host-simulated** and its driver/audio fields are not measurements. Use section 3.3 to annotate provenance; never quote the session block as device truth. |
 | `xe_tel_export` (JSON/CSV) exists in the JNI facade but **nothing in the app calls it**; no code path writes a binary ring dump. | The ZIP is the only on-device export. `xenia-telemetry parse` (binary dumps) is for the repo's fixtures/tests today. |
+
+### 2.1 The in-app HUD
+
+**Thermal -> Display -> Telemetry HUD** (off by default) draws the HUD at the top left of the Play screen. It reads the compact snapshot `xe_tel_snapshot_hud` every 250 ms, which carries `frame_index`, `fps`, `frame_time_us`, `thermal_tier`, `adpf_target_fps` and `dropped_records`.
+
+| Element | Content |
+|---|---|
+| Badge (first row) | `ON-DEVICE` when the frames come from the native ring on a physical device (the app judges "physical" from the build fingerprint, hardware and product strings), `SIMULATED DATA` otherwise. It is the app's own judgment, not a measurement; do not quote numbers shown under `SIMULATED DATA` |
+| Pills | `FPS` (window average, one decimal); `1% LOW` (`n/a` with the native snapshot, which has no percentiles; with a full record set it is 1000 / p99 frame time); `THERMAL` (`Cool T0`, `Warm T1` or `Throttled T2`); `GMEM default`, or `SYSMEM TU_DEBUG=sysmem` when the toggle is on |
+| Detail rows | frame time p95 / p99, ADPF target / actual, thermal headroom, shader stalls, pipeline cache hit and audio underruns (all `n/a` with the native snapshot), driver, page size, flags |
+| Empty states | `No frames in the native telemetry ring yet`; `Waiting for telemetry…` before the first snapshot |
+
+The HUD keeps updating when nobody exports, because it reads the latest slot through a seqlock snapshot independent of ring occupancy.
 
 ## 3. Export and collect diagnostics ZIPs
 
@@ -42,7 +55,7 @@ Optional PGO path (no producer in this build, see section 7):
 `runtime_info.txt` (exact format):
 ```text
 xenia-fold7-apk diagnostic bundle
-host_page_size_bytes=16384
+host_page_size_bytes=<kernel page size in bytes, 4096 on the Fold 7>
 driver=<active driver id>
 tu_debug_sysmem=<true|false>
 ```
@@ -161,10 +174,10 @@ Binary magic `0x5845544C` (bytes `4C 54 45 58` at the start of the file). Wrong 
 ## 5. Per-run triage procedure
 
 1. **Provenance + data quality gate** (stop and re-collect if any fails):
-   - `SUMMARY.txt` shows the expected `ro.product.model`, `getconf_PAGESIZE=16384`, the APK SHA-256 from the sideload sheet.
+   - `SUMMARY.txt` shows the expected `ro.product.model`, `getconf_PAGESIZE` (4096 on the Fold 7), the APK SHA-256 from the sideload sheet.
    - `validate` exits 0.
-   - `summary.dropped_records` = 0 (else: data is the first 4096 frames only).
-   - `frame_count` ≥ 1800 (≈ 1 min at 30 FPS) for percentile statements; ≥ 54 000 (30 min at 30 FPS; needs ≥ 14 periodic exports because of the 4096-slot ring) for an NFR-1 claim.
+   - `summary.dropped_records` = 0 (else: data is the first 4096 records only).
+   - `frame_count` (records, about two per second) ≥ 120 (about 1 minute of windows) for percentile statements; ≥ 3600 (about 30 minutes) for an NFR-1 claim, which fits in one 4096-slot ring if exported within 30 minutes of the start. Percentiles of 500 ms averages say nothing about single-frame hitches.
    - `session.verification_status` is `on_device_measured` **because you annotated it** (section 3.3), never because the app said so.
 2. `report` → record the headline: median FPS, 1 % low, p95/p99, hitches, peak tier, GMEM ops/frame.
 3. Compare against the cool, charger-less baseline of the **same title, driver, TU_DEBUG setting and Thermal Mode** (`tu_debug_sysmem`, `flags` bit0 = thermal mode in `records[].flags`).
@@ -190,29 +203,29 @@ jq -r '.records|length,(.[0].timestamp_ns),(.[-1].timestamp_ns)' telemetry.json
 
 ### 6.1 Threshold table
 
-Reference target = the ADPF base target (**30 FPS** default: `AdpfGovernor::new(30,false)`, NFR-1 "30 FPS sustained while cool"; 33.3 ms budget). T1 caps the target at 24 FPS, T2 at 20 FPS (`adpf_governor`). "Regression" column = `compare` default (From code). Absolute columns are **Proposed (SRE)** unless marked.
+Reference target for the absolute columns = NFR-1 "30 FPS sustained while cool" (33.3 ms). The governor's base target is 60 FPS (`BASE_TARGET_FPS`); tier 1 caps it at `min(base, 24)` FPS and tier 2 at `min(base, 20)` FPS, and the host applies the cap to the frame limit only while the tier is above Cool (`adpf_governor`). The hitch counter's budget follows each record's own `adpf_target_fps` (25 ms at 60, 62.5 ms at 24). "Regression" column = `compare` default (From code). Absolute columns are **Proposed (SRE)** unless marked.
 
 | Signal | Source / computation | Healthy | Warn | Alert | Regression (`compare` default) |
 |---|---|---|---|---|---|
 | **FPS median** (cool, after warm-up) | `report.fps.median` | ≥ 30 (NFR-1, From code/PRD) | 27 – < 30 | < 27 | −5 % |
 | **FPS 1 % low** | `report.fps.low_1pct` | ≥ 24 | 20 – < 24 | < 20 (below the T2 target) | −10 % |
-| **Frame-time p95** | `frame_pacing.p95_ms` | ≤ 36 ms | > 36 – 50 ms | > 50 ms (= hitch budget 1.5 × 33.3) | +10 % |
+| **Frame-time p95** | `frame_pacing.p95_ms` | ≤ 36 ms | > 36 – 50 ms | > 50 ms (1.5 × 33.3) | +10 % |
 | **Frame-time p99** | `frame_pacing.p99_ms` | ≤ 50 ms | > 50 – 66.7 ms | > 66.7 ms (two missed frames) | +15 % |
 | **Frame-time spikes** | `severe_hitch_count` (> 50 ms, From code), `hitch_count`, `stutter_ratio` | severe 0, stutter ≤ 1 % | stutter 1 – 5 % or any severe | stutter > 5 % or severe ≥ 10 per minute | hitches +3 |
-| **Thermal throttling** | `thermal.peak_tier`, `time_in_tier_pct`, `transitions` | peak T0 (cool run) | peak T1, or T1 > 25 % of time | peak T2, or T2 > 10 % of time, or > 4 transitions in 5 min (hysteresis/dwell ≥ 30 s should prevent flapping) | peak tier +0 |
+| **Thermal throttling** | `thermal.peak_tier`, `time_in_tier_pct`, `transitions` | peak T0 (cool run) | peak T1, or T1 > 25 % of time | peak T2, or T2 > 10 % of time, or > 4 transitions in 5 min (every tier change after the first waits a 30 s dwell, so flapping should not occur) | peak tier +0 |
 | **Thermal headroom** | `thermal_headroom` per record (0 – 2.0) | < 0.80 (T1 entry, From code; 0.70 with Thermal Mode) | ≥ 0.80 | ≥ 0.95 (T2 entry; 0.85 with Thermal Mode) | — |
-| **GMEM thrashing** | `gmem_ops_per_frame_mean` = (loads + stores)/frame; `fbo_switches_per_frame_mean` | within +20 % of the title's own baseline | +20 – 100 % | > +100 % *and* p99 alert | +20 % |
+| **GMEM thrashing** (inert today, F-7) | `gmem_ops_per_frame_mean` = (loads + stores)/frame; `fbo_switches_per_frame_mean` | within +20 % of the title's own baseline | +20 – 100 % | > +100 % *and* p99 alert | +20 % |
 | **Audio underruns** (inert today, F-7) | `audio_underruns_total` | 0 | 1 – 2 per session | ≥ 3 per minute or any burst coinciding with severe hitches | any increase (+0) |
-| **Shader compile stalls** | `gpu.shader_stalls_total` | 0 | 1 – 2 | ≥ 3 per minute after warm-up | +2 |
-| **JIT cache pressure** | `jit_peak_occupancy_pct`, `jit_eviction_events` | < 75 % | 75 – 90 % | > 90 % or evictions rising | evictions +2 |
-| **Data quality** | `dropped_records`, `frame_count` | 0, ≥ 1800 | 1 – 100 | > 100 (export more often) | — |
+| **Shader compile stalls** (inert today, F-7) | `gpu.shader_stalls_total` | 0 | 1 – 2 | ≥ 3 per minute after warm-up | +2 |
+| **JIT cache pressure** (inert today, F-7) | `jit_peak_occupancy_pct`, `jit_eviction_events` | < 75 % | 75 – 90 % | > 90 % or evictions rising | evictions +2 |
+| **Data quality** | `dropped_records`, `frame_count` (records, about two per second) | 0, ≥ 120 | 1 – 100 | > 100 (export more often) | — |
 
 Calibration: absolute numbers marked Proposed are placeholders. Replace them with title-specific values after the first accepted on-device baseline (NFR-1 leaves the p99 bound "agreed at Gate 2"; it is not defined in the repo). The 38–43 °C skin-temperature calibration of the 0.80/0.95 headroom thresholds (FR-THM-4) can only come from the device.
 
 ### 6.2 Playbooks
 
 **A. FPS median / 1 % low / p95–p99 alert**
-1. Check data quality (section 5 step 1). 2. Check tier: if `peak_tier ≥ 1` → go to **C**. 3. Look at the 10 slowest frames (jq in 5.1): high `gmem`/`fbo` → **D**; `stalls` > 0 → **E**; none of these → CPU/JIT-bound title (compare `cpu_work_us` vs `gpu_work_us` in the slow records; cross-check `jit_cache_used_kib` trend). 4. Re-run the baseline title on the previous APK (same driver/settings) and `compare`; a regression with all else equal blames the APK change. 5. Escalate with the report, the cmp file and the bundle.
+1. Check data quality (section 5 step 1). 2. Check tier: if `peak_tier ≥ 1` → go to **C**. 3. Look at the 10 slowest frames (jq in 5.1): high `gmem`/`fbo` → **D**; `stalls` > 0 → **E**; none of these → the export cannot tell CPU from GPU or JIT pressure (those fields are inert, F-7); use the Thermal and Drivers evidence and a run on the previous APK. 4. Re-run the baseline title on the previous APK (same driver/settings) and `compare`; a regression with all else equal blames the APK change. 5. Escalate with the report, the cmp file and the bundle.
 
 **B. Frame-time spikes (severe hitches > 50 ms)**
 1. Group spikes by time (`timestamp_ns`): periodic (every N s) → background flush / thermal step (`adpf_target_fps_changes`, tier transitions at the same timestamps); single early bursts → shader/pipeline warm-up (**E**); spikes with `io_read_stalls_delta` (inert today) → storage/SAF. 2. Check `logcat/filtered-crash-linker.txt` and `dumpsys/meminfo-app.txt` for GC/LMK around the same wall time. 3. If spikes cluster after a posture change, repeat the fold/unfold step with Flex split off.
@@ -221,16 +234,16 @@ Calibration: absolute numbers marked Proposed are placeholders. Replace them wit
 1. Confirm with the OS: `dumpsys/thermalservice.txt` (status and temperatures at collection time) and the time of the session. 2. Compare Thermal Mode on/off runs (`flags` bit0): Thermal Mode should enter tiers 0.10 earlier — T1 sooner is expected, not a regression. 3. Charging during the run adds heat: repeat on battery (the app shows the "Reduce charging heat" guidance). 4. Flapping (> 4 transitions in 5 min) or T2 → T0 without a ≥ 30 s dwell contradicts the governor design → escalate as a defect with the `transitions` array from `report --json-out`. 5. Do not tune thresholds from one run; collect ≥ 3 sessions per condition.
 
 **D. GMEM thrashing (GMEM ops/frame high, FBO switches high, p99 up, FPS down)**
-1. Confirm: `gmem_ops_per_frame_mean` up > 20 % vs baseline with `fbo_switches` up. 2. Re-run the same title with **TU_DEBUG=sysmem fallback** on (Drivers screen), restart, and compare. *Today the toggle only records the flag (finding F-1), so a no-change result is expected and does not exonerate GMEM*; escalate F-1 rather than concluding. 3. If the glitch is visual (corruption) rather than performance, capture `logcat/filtered-gpu-vulkan.txt` and the driver id/SHA from `app/driver-registry.json`. 4. Try the previous known-good driver (Drivers → Roll back) and compare.
+1. Confirm: `gmem_ops_per_frame_mean` up > 20 % vs baseline with `fbo_switches` up. 2. Re-run the same title with **TU_DEBUG=sysmem fallback** on (Drivers screen), restart the app (the variable is exported once at start-up), and compare; the HUD pill reads `SYSMEM TU_DEBUG=sysmem`. Whether the device's own Vulkan driver reads `TU_DEBUG` is not established, so a no-change result does not exonerate GMEM. 3. If the glitch is visual (corruption) rather than performance, capture `logcat/filtered-gpu-vulkan.txt` and the driver id/SHA from `app/driver-registry.json`. 4. A custom driver package that cannot load as a Vulkan loader is refused and the device's own driver stays in use (Drivers screen message), so a driver comparison needs a package that loads.
 
 **E. Shader compile stalls / pipeline cache**
-1. `shader_compile_stalls_total` and per-record `shader_stalls`: stalls concentrated in the first minutes = warm-up (healthy); persisting after warm-up = cache not effective. 2. `pipeline_cache_hit_permille` is hard-coded 0 today (F-7); do not infer anything from it. 3. Compare a second run of the same title in the same session (cache warm) against the first.
+1. `shader_compile_stalls_total` and per-record `shader_stalls`: stalls concentrated in the first minutes = warm-up (healthy); persisting after warm-up = cache not effective. 2. `pipeline_cache_hit_permille` is hard-coded 0 today (F-7) and the pipeline cache store is not connected to the core; do not infer anything from it. 3. Compare a second run of the same title in the same session (cache warm) against the first.
 
 **F. Audio underruns** (inert until the core feeds the counter)
-1. `audio_underruns_total` > 0: correlate with severe hitches; underruns without hitches → audio-route issue (BT reconnect, exclusive/shared mode; `session.audio_mode` is a default value today, F-2). 2. Capture `dumpsys audio` manually if needed (not in the collector). 3. Regression gate: any increase fails `compare`.
+1. `audio_underruns_total` > 0: correlate with severe hitches; underruns without hitches → audio-route issue (BT reconnect, exclusive or shared stream; `session.audio_mode` is a default value, F-2). 2. Capture `dumpsys audio` manually if needed (not in the collector). 3. Regression gate: any increase fails `compare`.
 
 **G. Data-quality failure**
-`dropped_records > 0` → re-run with an export every ≤ 60 s of play (each export drains the ring); `frame_count` too low → extend the session; `validate` fails → keep the ZIP, open a defect with the `error:` lines (a schema break between the Rust exporter and `telemetry_ring.schema.json` is a contract bug).
+`dropped_records > 0` → re-run with an export at least every 30 minutes of play (each export drains the ring); `frame_count` too low → extend the session; `validate` fails → keep the ZIP, open a defect with the `error:` lines (a schema break between the Rust exporter and `telemetry_ring.schema.json` is a contract bug).
 
 ## 7. PGO profile (`.profraw`) collection and ingestion
 
@@ -308,7 +321,7 @@ Extra manual check: `"$LLVM_PROFDATA" show --counts --all-functions ./pgo-out/ru
 | ID | Finding | Impact |
 |---|---|---|
 | F-2 | Exported `telemetry.json` session metadata is default/synthetic (`device_model`, `verification_status`, `driver_status`, `driver_sha256`, `audio_mode`). | Provenance must be annotated by hand (section 3.3); consider populating from `Build.MODEL` and the driver registry. |
-| F-7 | `xe_rt_on_frame_presented` hard-codes `audio_underruns_delta`, `io_read_stalls_delta`, `pipeline_cache_hit_permille` to 0. | Audio/I-O/pipeline-cache alerts are inert. |
-| F-8 | The 4096-slot ring drops *new* records when full and is drained only by export. | Long sessions are truncated unless exported every ≤ 60 s (≈ 68 s at 60 FPS). |
-| F-6 | No PGO instrumented build / `-PxeniaPgoProfdata` property in the repo. | No `.profraw` can be collected from the RC APK. |
-| F-1 / F-3 / F-4 | See the sideload runbook, section 8 (TU_DEBUG not exported; no core call sites; no logcat tags). | GMEM-fallback and thermal-tier observability are limited until the core is linked. |
+| F-7 | `xe_rt_on_frame_presented` hard-codes `audio_underruns_delta`, `io_read_stalls_delta`, `pipeline_cache_hit_permille` to 0 and fills no GMEM, FBO, shader-stall or JIT counter. | Those alerts are inert. |
+| F-8 | The 4096-slot ring drops *new* records when full and is drained only by export. | A session longer than about 34 minutes (derived at two records per second) is truncated unless exported in between. |
+| F-6 | No PGO instrumented build / `-PxeniaPgoProfdata` property in the repo. | No `.profraw` can be collected from the current APKs. |
+| F-1 / F-3 / F-4 | See the sideload procedure, section 8 (bundled Turnip package refused; inert metrics; no logcat tags). | Driver comparisons and GMEM observability are limited. |

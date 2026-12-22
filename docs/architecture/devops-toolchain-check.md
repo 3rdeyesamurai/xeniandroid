@@ -18,7 +18,7 @@ Legend: **[V]** = verified by running it on this box. **[F]** = fetched live fro
 2. **Cross-language ThinLTO verdict: current stable Rust does NOT work with NDK r29/r30.** Stable `rustc 1.100.1` bundles **LLVM 23.1.5**; linking its bitcode with NDK Clang 21 fails (`ld.lld: error: Invalid summary version 14. Version should be in the range [1-12]`) [V]. **Pin Rust `1.94.1` (LLVM 21.1.8)**: same LLVM *major* as the NDK, links cleanly with both r29 and r30, and the C and Rust code inline across the language boundary [V]. 1.91.0 (LLVM 21.1.2) also works [V]. 1.95.0 (LLVM 22.1.2) happened to link too [V], but it is a newer major than the NDK's Clang, so it is not a safe pin [U].
 3. **AGP `9.5.3` + Gradle `9.9.4` + JDK `Temurin 21.0.13.1+2` + SDK CMake `4.4.5` (bundles Ninja 1.13.0) + cargo-ndk `4.1.2`** all built a native Android APK end to end on this box with NDK r29 [V].
 4. **Two PRD/Plan conflicts to resolve:**
-   - **NDK r29 only supports `ANDROID_PLATFORM` up to 35.** CMake with r29 hard-fails for `android-36` [V]. The Fold 7 runs Android 16 (API 36) [F: SamMobile], so **`compileSdk/targetSdk = 36` is fine but `minSdk` must be ≤ 35 with r29** (or move to r30, which goes to API 37). The ADPF/Thermal NDK calls the PRD needs (`AThermal_*` is API 30, `AThermal_getThermalHeadroom` is API 31 per the r29 `thermal.h` [V]) are all within the API 35 headers.
+   - **NDK r29 only supports `ANDROID_PLATFORM` up to 35.** CMake with r29 hard-fails for `android-36` [V]. The Fold 7 shipped with Android 16 (API 36) [F: SamMobile] and the phone the build was run on reports Android 17 (API 37), so **`compileSdk/targetSdk = 36` is fine but `minSdk` must be ≤ 35 with r29** (or move to r30, which goes to API 37). The ADPF/Thermal NDK calls the PRD needs (`AThermal_*` is API 30, `AThermal_getThermalHeadroom` is API 31 per the r29 `thermal.h` [V]) are all within the API 35 headers.
    - **`lto = "fat"` in the Cargo release profile (work-breakdown M6) and Cross-Language ThinLTO are mutually exclusive in the same artifact.** With `-C linker-plugin-lto`, rustc leaves the crate as bitcode and the *final clang/lld link* does ThinLTO (rustc's own fat LTO does not run) [V]. Plan two release configs: (A) Rust fat LTO + C-ABI boundary (default, safest), (B) cross-language ThinLTO via `linker-plugin-lto` (attempted, falls back to A). See §2.4.
 5. **Box state: almost nothing is installed** (no JDK, SDK/NDK, CMake, Ninja, rustup, cargo-ndk, LLVM tools, Docker/Podman, zip). Only a system `rustc 1.85.1` (too old for cargo-ndk 4.1.2, MSRV 1.86) and binutils 2.44 exist. Docker is **not installed**; I did **not** install it (see §1.3). Everything needed is downloadable (network works) and I already proved a complete pinned toolchain under `/workspace/devops-scratch/xenia-fold7/`.
 6. **Binary-audit scripts are written and were run against positive and negative controls** (real SVE, 4 KB-aligned, `-lvulkan` binaries) and against real NDK/Rust/AGP output, so they catch violations and show no false positives on 170k+ instructions of real code (§3).
@@ -70,7 +70,7 @@ Persistence rule: put toolchains in a **non-special folder under `/workspace`** 
 | JDK | `toolchains/jdk-21.0.13.1+2` | Temurin tarball (SHA-256 in §2.6) | both |
 | Android SDK | `toolchains/android-sdk` | cmdline-tools `24.0` (`commandlinetools-linux-17093898_latest.zip`), then `sdkmanager "platforms;android-36" "build-tools;36.0.0" "build-tools;37.0.0" "cmake;4.4.5" "ndk;29.0.14206865" "platform-tools"`. **Licence acceptance (`sdkmanager --licenses`) is a human/legal act; I did not run it.** My probe unpacked the same archives manually with checksum verification, which AGP accepted. | both |
 | Gradle | wrapper in repo | `distributionUrl=…gradle-9.9.4-bin.zip` + `distributionSha256Sum=b2e9488498a2495d12f499d55c9a16fc48b1961ef051d384e13276e333de9f9b` | both |
-| Rust | `RUSTUP_HOME`/`CARGO_HOME` under `toolchains/` | `apt install rustup` (1.27.1) or rustup-init, then `rust-toolchain.toml` with `channel = "1.94.1"`, components `clippy rustfmt llvm-tools`, target `aarch64-linux-android` (miri needs a nightly: separate dated pin, see §4.7) | both |
+| Rust | `RUSTUP_HOME`/`CARGO_HOME` under `toolchains/` | `apt install rustup` (1.27.1) or rustup-init, then `rust-toolchain.toml` with `channel = "1.94.1"`, components `rustfmt clippy rust-src llvm-tools` (as in `rust-toolchain.toml`), target `aarch64-linux-android` (miri needs a nightly: separate dated pin, see §4.7) | both |
 | cargo-ndk | `CARGO_HOME/bin` | `cargo install cargo-ndk --version 4.1.2 --locked` (built OK on rustc 1.94.1 in ~1 min) [V] | both |
 | LLVM tools | from NDK `toolchains/llvm/prebuilt/linux-x86_64/bin` | `llvm-objdump`, `llvm-readelf`, `llvm-nm`, `llvm-profdata`, `llvm-cov`, `llvm-ar` (all LLVM 21.0.0). No separate LLVM install. | both |
 | zipalign / apksigner / aapt2 | `build-tools/37.0.0` (zipalign supports `-P 16`) | from SDK | both |
@@ -95,11 +95,11 @@ Not needed yet: `adb` + physical device (none attached), Android emulator (no KV
 | AGP 9.5 requirements | **max API 37; min/default Gradle 9.6.0; Build-Tools 36.0.0; JDK 17 min/default; default NDK 28.2.13676358 (we must override with `ndkVersion = "29.0.14206865"`)** | [F] | https://developer.android.com/build/releases/about-agp and the AGP 9.5 release-notes page |
 | **Gradle** | **9.9.4** (latest stable, built 2026-12-10), `distributionSha256Sum` `b2e9488498a2495d12f499d55c9a16fc48b1961ef051d384e13276e333de9f9b` | [F] `services.gradle.org/versions/current`; [V] AGP 9.5.3 + Gradle 9.9.4 + JDK 21 built release APKs. AGP's floor is 9.6.0; 9.6.0 itself not run [U]. | https://services.gradle.org/versions/current |
 | **JDK** | **Temurin 21.0.13.1+2 (LTS)**, tarball SHA-256 `bb8a93f9ae6e7a693b2b721e85dbeff26ae1a77447985a8d7afcdd9c7cf6222e`. AGP needs ≥17; Temurin 25.0.5.1+2 (LTS) also exists [U for this build]. | [F] Adoptium API; [V] used for all probe builds | https://api.adoptium.net/v3/assets/latest/21/hotspot |
-| **compileSdk / targetSdk** | **36** (Android 16, what the Fold 7 ships with). `platforms;android-36` exists; AGP 9.5 supports up to 37; `android-37.0` is also stable in the SDK repo. | [F]/[V] built with compileSdk 36 | manifest; SamMobile "Galaxy Z Fold 7 … One UI 8 / Android 16" |
+| **compileSdk / targetSdk** | **36** (Android 16 API level; the phone the build was run on reports Android 17, API 37). `platforms;android-36` exists; AGP 9.5 supports up to 37; `android-37.0` is also stable in the SDK repo. | [F]/[V] built with compileSdk 36 | manifest; SamMobile "Galaxy Z Fold 7 … One UI 8 / Android 16" |
 | **minSdk** | **≤ 35 required with NDK r29** (r30 would lift this to ≤ 37). Suggest 35 (Android 15) if the Architect wants the newest NDK API headers; the ADPF/Thermal APIs in the PRD are ≤ API 33 (AThermal_getThermalHeadroom = 31 [V]; APerformanceHint API level not re-checked [U]). | [V] CMake rejects 36 | local |
 | **Build-Tools** | **36.0.0** (AGP default/min); **37.0.0** also available (I used its `zipalign`) | [F][V] | manifest |
 | **CMake** | **`cmake;4.4.5` from the Android SDK manager** (newest in the SDK repo; AGP-driven build with `externalNativeBuild.cmake.version = "4.4.5"` worked) with bundled **Ninja 1.13.0**. Upstream Kitware latest is v4.5.2 (2026-12-18) and upstream Ninja v1.13.2; neither is in the SDK repo. Debian apt has cmake 3.31.6 / ninja 1.12.1. | [V] cmake 4.4.5 + Ninja 1.13.0 configured and built with the NDK r29 toolchain file | manifest; GitHub releases API |
-| CMake 4 caveat | CMake ≥ 4.0 **removed compatibility with `cmake_minimum_required < 3.5`**; third-party submodules (xenia-edge deps, libadrenotools, oboe, …) may break. Fallbacks: `-DCMAKE_POLICY_VERSION_MINIMUM=3.5` or pin `cmake;3.31.6` (also in the SDK). **Decide after the M0.1 compile spike.** | [U] | CMake 4.0 release notes |
+| CMake 4 caveat | CMake ≥ 4.0 **removed compatibility with `cmake_minimum_required < 3.5`**; third-party submodules (xenia-edge deps, …) may break. Fallbacks: `-DCMAKE_POLICY_VERSION_MINIMUM=3.5` or pin `cmake;3.31.6` (also in the SDK). **Decide after the M0.1 compile spike.** | [U] | CMake 4.0 release notes |
 | **Rust (stable today)** | `rustc 1.100.1 (20ddd0171 2026-11-25)`, **LLVM 23.1.5**, cargo 0.101.0; `aarch64-linux-android` rust-std available | [V] ran `rustc -vV` from the official tarball | https://static.rust-lang.org/dist/channel-rust-stable.toml |
 | **Rust (recommended pin)** | **`1.94.1`** (released 2026-03-26; rustc commit date 2026-03-25), **LLVM 21.1.8**, cargo 1.94.1 | [V] `rustc -vV`; component sha256 checked against the channel manifest | https://static.rust-lang.org/dist/channel-rust-1.94.1.toml |
 | **cargo-ndk** | **4.1.2** (2025-08-09, latest, not yanked, MSRV rustc 1.86, crate checksum `903cc87cda6ab7a2ff82a74065e1c2ae5baa869546b32eb4aacabcc6ed5a670f`). Flags: `-t arm64-v8a`, `-P/--platform` (default **21**: always pass `-P`), `-o jniLibs`, `--link-builtins`, `--link-libcxx-shared` | [V] `cargo install cargo-ndk --version 4.1.2 --locked` then `cargo ndk -t arm64-v8a -P 35 -o jniLibs build --release --locked` produced a 16 KB-aligned, SVE-free `.so` containing LSE (`ldadd`) | https://crates.io/api/v1/crates/cargo-ndk |
@@ -256,7 +256,7 @@ llvm-objdump -d --no-show-raw-insn --mattr=+all "$1" | awk -F'\t' '
 
 ### 3.3 Zero direct `libvulkan.so` DT_NEEDED (GATE-C6)
 
-PRD NG-5: Vulkan is obtained only through `adrenotools_open_libvulkan` (isolated linker namespace) with `VK_NO_PROTOTYPES=1`.
+PRD NG-5 and GATE-C6: `libvulkan.so` is never a `DT_NEEDED` entry and `VK_NO_PROTOTYPES=1` is set. The Vulkan loader is the Android system loader, opened at run time with `dlopen("libvulkan.so")` by the Rust runtime (ADR-0011); `libadrenotools` is not in the tree.
 ```bash
 for so in "$WORK"/lib/arm64-v8a/*.so; do
   if "$NDKBIN/llvm-readelf" -d "$so" | grep -E '\(NEEDED\).*\[libvulkan(\.so(\.[0-9]+)*)?\]'; then echo "FAIL $so links libvulkan"; bad=1; fi
@@ -264,7 +264,7 @@ for so in "$WORK"/lib/arm64-v8a/*.so; do
   "$NDKBIN/llvm-nm" -D --undefined-only "$so" | grep -E '^\s*U vk[A-Z]' && { echo "FAIL $so imports vk* symbols"; bad=1; }
 done; exit "${bad:-0}"
 ```
-Controls [V]: a `-lvulkan` binary → FAIL (`DT_NEEDED=['libvulkan.so'] undefined vk* symbols=['vkGetInstanceProcAddr']`); a library that only `dlopen("libvulkan.so")`s → PASS. The check covers **every** `.so` in the APK. The Turnip `libvulkan_freedreno.so` is not an APK `lib/` entry (user-imported or bundled as a ZIP asset), so it is outside this gate; `turnip_loader`'s SHA-256 check covers it. Caveat: the audit sees ELF dependencies, not string literals; a `dlopen("libvulkan.so")` fallback to the system loader would also violate NG-5, so add a cheap source gate (`grep -R 'dlopen("libvulkan' …`).
+Controls [V]: a `-lvulkan` binary → FAIL (`DT_NEEDED=['libvulkan.so'] undefined vk* symbols=['vkGetInstanceProcAddr']`); a library that only `dlopen("libvulkan.so")`s → PASS. The check covers **every** `.so` in the APK. The Turnip `libvulkan_freedreno.so` is not an APK `lib/` entry (user-imported or bundled as a ZIP asset), so it is outside this gate; `turnip_loader`'s SHA-256 check covers it. Caveat: the audit sees ELF dependencies, not string literals; the system loader opened with `dlopen("libvulkan.so")` at run time is the baseline (ADR-0011) and passes this gate.
 
 ### 3.4 Deterministic unsigned APK (GATE-C10 / OQ-8(a))
 
@@ -519,7 +519,7 @@ CHECKS=C4,C5,C6 python3 scripts/ci/apk_audit.py <dir-with-arm64-v8a-.so-files>  
 3. **CMake 4.x vs old third-party `cmake_minimum_required`.** Unknown until the M0.1 spike; two cheap fallbacks in §2.1.
 4. **Docker unavailable today.** The native pinned toolchain under `/workspace/toolchains` is the M0 path; the Dockerfile reuses the same pins. Approval needed to install podman/docker if we want to prove container ≡ native.
 5. **A static scan cannot see JIT output** or SVE hidden in data blobs; the Capstone runtime test stays mandatory. It also cannot see third-party `.so` added later at runtime (Turnip driver ZIP), which `turnip_loader` must police.
-6. **No physical Fold 7 / no KVM:** host/CI proves ELF, ISA and packaging properties only. Nothing here proves runtime behaviour on Oryon (16 KB kernel boot, SELinux for JIT, thermals).
+6. **No device and no KVM on this box:** the checks here prove ELF, ISA and packaging properties only. They do not prove runtime behaviour on Oryon (SELinux for JIT, thermals).
 7. **`miri` needs a nightly toolchain** and is not part of the 1.94.1 stable pin; pin a dated nightly separately for GATE-C3 (not verified here).
 8. **SDK licence acceptance** (`sdkmanager --licenses`) must be done by a human; my probe did not accept any licence prompt.
 9. **`version-control-info` in the APK** ties the unsigned hash to the git commit; the CI hash check must run on a clean checkout.
@@ -563,3 +563,20 @@ Scratch tree: `/workspace/devops-scratch/xenia-fold7/` (outside the project repo
 - JDK: https://api.adoptium.net/v3/assets/latest/21/hotspot
 - CMake/Ninja upstream: https://api.github.com/repos/Kitware/CMake/releases/latest , https://api.github.com/repos/ninja-build/ninja/releases/latest
 - Fold 7 software: https://www.sammobile.com/news/samsung-galaxy-z-fold-7-flip-7-one-ui-8-android-16/
+
+---
+
+## 7. Build properties and build host at milestone M4
+
+The pins in this document match `gradle/libs.versions.toml`, `gradle/wrapper/gradle-wrapper.properties`, `rust-toolchain.toml`, `scripts/ci/toolchain-pins.env` and `docker/Dockerfile.build`. The M4 build host is Windows 11 with NDK r29 (`29.0.14206865`), SDK CMake `3.31.6`, JDK 21, Gradle `9.9.4`, Rust `1.94.1` with `aarch64-linux-android`, `cargo-ndk` and the Slang shader compiler from the Vulkan SDK (`SLANGC_PATH`); `scripts/xenia-shader-cc.cmd` wraps the shader compiler script on Windows, and the Rust host tests run under WSL. Commands and results: `m4-verification.md`.
+
+Gradle properties (`-P<name>=<value>`), all optional unless noted:
+
+| Property | Effect |
+|---|---|
+| `xeniaUpstreamDir` | Patched `xenia-edge` checkout (or environment variable `XENIA_UPSTREAM_DIR`). Required to link the core; without it the library builds with `host/host_stub.cc` and every host call returns `XE_STATUS_CORE_NOT_LINKED` (-18). |
+| `xeniaUpstreamBuildDir` | Build tree for the upstream static libraries; reused when it exists. One directory per CPU baseline. |
+| `xeniaCmakeVersion` | SDK CMake version; the Gradle default is the catalog's `4.4.5`, and the M4 build host passes `3.31.6`. |
+| `xeniaBaselineCpu=true` | Plain ARMv8.0 build (`-march=armv8-a`, Rust `-crc,-dotprod,-fp16,-lse`) for the Android emulator, whose arm64 translator lacks the extensions the Fold 7 build uses. Not a performance build. |
+| `xeniaSideloadSigning=true` | Signs the release APK with the machine's Android debug key so it can be sideloaded; the default release output is unsigned (ADR-0010). |
+| `xeniaReleaseProfile=cross-lto` | Cross-language LTO Rust profile (default `fat-fallback`). |

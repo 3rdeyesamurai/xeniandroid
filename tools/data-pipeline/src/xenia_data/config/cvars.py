@@ -3,8 +3,9 @@
 Xenia loads a profile value from the TOML table named by the cvar's category
 (``config::ReadConfig`` looks up ``<category>.<name>``) and ignores every other
 key. Each entry below names the category, the type, and the upstream definition
-in has207/xenia-edge @ 8f8d7a3c (patches p01-p11 applied), checked against the
-Android build: only sources compiled into the ``xenia-*`` static libraries count.
+in has207/xenia-edge @ 8f8d7a3c (the patch queue in third_party/patches/xenia/
+applied), checked against the Android build: only sources compiled into the
+``xenia-*`` static libraries count.
 
 ``config.schema.json`` is generated from this table (``build_schema``).
 """
@@ -70,8 +71,9 @@ CVARS: tuple[CVar, ...] = (
 )
 
 # Upstream cvars defined in the Android build that never take effect here, with the reason.
-# The host injects its own audio and graphics factories, so the selection cvars are only
-# recorded by Emulator::SetupSubsystems (emulator.cc:499).
+# The host injects its own audio system (RustAudioSystem, with the RustAudioDriver class in
+# host_audio.cc) and graphics factories, so the selection cvars are only recorded by
+# Emulator::SetupSubsystems (emulator.cc:499).
 INERT: dict[tuple[str, str], str] = {
     ("GPU", "gpu"): "defined at emulator.cc:149 but the host always uses Vulkan",
     ("APU", "apu"): "defined at emulator.cc:148 but the host injects the Rust audio path",
