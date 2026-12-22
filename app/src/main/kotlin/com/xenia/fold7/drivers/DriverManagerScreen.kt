@@ -53,74 +53,87 @@ fun DriverManagerScreen(
             onMessageShown()
         }
     }
-    LazyColumn(modifier.fillMaxSize().padding(t.spacing.md.dp), verticalArrangement = Arrangement.spacedBy(t.spacing.md.dp)) {
-        item { Text("Driver manager", style = MaterialTheme.typography.headlineMedium, color = MaterialTheme.colorScheme.onBackground) }
-        if (state.manifestError != null) {
-            item { Text("Driver manifest problem: ${state.manifestError}", color = MaterialTheme.colorScheme.error) }
-        }
-        item {
-            SectionCard("GPU fallback") {
-                LabeledSwitch(
-                    label = "TU_DEBUG=sysmem fallback",
-                    description = "Bypass GMEM rendering if you see Adreno 830 glitches. Applied the next time the app starts.",
-                    checked = registry.sysmemFallback,
-                    onCheckedChange = onSysmemChange,
-                )
+    Column(modifier.fillMaxSize().padding(t.spacing.md.dp)) {
+        LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(t.spacing.md.dp)) {
+            item { Text("Driver manager", style = MaterialTheme.typography.headlineMedium, color = MaterialTheme.colorScheme.onBackground) }
+            if (state.manifestError != null) {
+                item { Text("Driver manifest problem: ${state.manifestError}", color = MaterialTheme.colorScheme.error) }
             }
-        }
-        item {
-            SectionCard("Import") {
-                OutlinedTextField(
-                    value = expectedSha,
-                    onValueChange = { expectedSha = it },
-                    label = { Text("Expected SHA-256 (optional)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Button(onClick = { onImport(expectedSha) }, enabled = !state.importInProgress) {
-                    Text(if (state.importInProgress) "Verifying\u2026" else "Import driver ZIP")
-                }
-            }
-        }
-        item {
-            SectionCard("Rollback") {
-                val last = registry.lastRollback
-                if (last != null) {
-                    Text("Last event: ${last.fromDriverId} \u2192 ${last.toDriverId ?: "none"} (${last.reason})", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-                OutlinedButton(
-                    onClick = onRollback,
-                    enabled = registry.lastKnownGoodId != null && registry.lastKnownGoodId != registry.activeId,
-                ) { Text("Roll back to last known-good") }
-            }
-        }
-        items(registry.drivers, key = { it.driverId }) { d ->
-            val blocked = DriverBadgeKind.of(d).isBlocked
-            SectionCard(d.displayName) {
-                Row(horizontalArrangement = Arrangement.spacedBy(t.spacing.sm.dp)) {
-                    DriverStatusBadge(DriverBadgeKind.of(d))
-                    if (d.isBundled) Text("Bundled", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    if (d.driverId == registry.activeId) Text("Active", color = MaterialTheme.colorScheme.primary)
-                    if (d.driverId == registry.lastKnownGoodId) Text("Known-good", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-                Text(
-                    "SHA-256 " + if (d.sha256Hex.isBlank()) "not pinned" else d.sha256Hex.take(16) + "\u2026",
-                    style = MonoStyle,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                if (blocked) {
+            item {
+                SectionCard("Vulkan driver in use") {
                     Text(
-                        "Blocked: this driver's SHA-256 does not match, so it is never loaded.",
-                        color = MaterialTheme.colorScheme.error,
+                        "Titles run on this device's own Vulkan driver unless a driver below loads. A Turnip package is a " +
+                            "driver module for a hooked Vulkan loader, which this build does not include, so " +
+                            "\"Use and test\" refuses it and says why.",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(t.spacing.sm.dp)) {
-                    Button(onClick = { onUse(d.driverId) }, enabled = !blocked) { Text("Use and test") }
-                    if (!d.isBundled) OutlinedButton(onClick = { onDelete(d.driverId) }) { Text("Delete") }
+            }
+            item {
+                SectionCard("GPU fallback") {
+                    LabeledSwitch(
+                        label = "TU_DEBUG=sysmem fallback",
+                        description = "Bypass GMEM rendering if you see Adreno 830 glitches. Applied the next time the app starts.",
+                        checked = registry.sysmemFallback,
+                        onCheckedChange = onSysmemChange,
+                    )
+                }
+            }
+            item {
+                SectionCard("Import") {
+                    OutlinedTextField(
+                        value = expectedSha,
+                        onValueChange = { expectedSha = it },
+                        label = { Text("Expected SHA-256 (optional)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Button(onClick = { onImport(expectedSha) }, enabled = !state.importInProgress) {
+                        Text(if (state.importInProgress) "Verifying\u2026" else "Import driver ZIP")
+                    }
+                }
+            }
+            item {
+                SectionCard("Rollback") {
+                    val last = registry.lastRollback
+                    if (last != null) {
+                        Text("Last event: ${last.fromDriverId} \u2192 ${last.toDriverId ?: "none"} (${last.reason})", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    OutlinedButton(
+                        onClick = onRollback,
+                        enabled = registry.lastKnownGoodId != null && registry.lastKnownGoodId != registry.activeId,
+                    ) { Text("Roll back to last known-good") }
+                }
+            }
+            items(registry.drivers, key = { it.driverId }) { d ->
+                val blocked = DriverBadgeKind.of(d).isBlocked
+                SectionCard(d.displayName) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(t.spacing.sm.dp)) {
+                        DriverStatusBadge(DriverBadgeKind.of(d))
+                        if (d.isBundled) Text("Bundled", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        if (d.driverId == registry.activeId) Text("Selected", color = MaterialTheme.colorScheme.primary)
+                        if (d.driverId == registry.lastKnownGoodId) Text("Known-good", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Text(
+                        "SHA-256 " + if (d.sha256Hex.isBlank()) "not pinned" else d.sha256Hex.take(16) + "\u2026",
+                        style = MonoStyle,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (blocked) {
+                        Text(
+                            "Blocked: this driver's SHA-256 does not match, so it is never loaded.",
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(t.spacing.sm.dp)) {
+                        Button(onClick = { onUse(d.driverId) }, enabled = !blocked) { Text("Use and test") }
+                        if (!d.isBundled) OutlinedButton(onClick = { onDelete(d.driverId) }) { Text("Delete") }
+                    }
                 }
             }
         }
-        item { SnackbarHost(snackbar) }
+        // Below the list, not in it: a result has to be readable wherever the list is scrolled.
+        SnackbarHost(snackbar)
     }
     state.pendingConfirmation?.let { pending ->
         XeniaDialog(

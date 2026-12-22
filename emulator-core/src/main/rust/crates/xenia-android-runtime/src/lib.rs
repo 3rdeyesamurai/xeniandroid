@@ -932,10 +932,14 @@ pub extern "C" fn xe_turnip_open_vulkan(
             XeStatus::Ok as i32
         }
         Err(e) => {
+            // Never left empty: xe_rt_last_error would then report the host's last failure,
+            // which has nothing to do with this driver.
             let reason = turnip_loader::last_load_error();
-            if !reason.is_empty() {
-                set_last_error(&reason);
-            }
+            set_last_error(if reason.is_empty() {
+                "the driver could not be loaded"
+            } else {
+                &reason
+            });
             e.to_status_code()
         }
     }
@@ -1388,6 +1392,29 @@ mod tests {
         assert!(resolve_launch_path("", none).is_err());
         assert!(resolve_launch_path("a\0b", |_| Some(3)).is_err());
         assert!(resolve_launch_path("/a\0b", none).is_err());
+    }
+
+    #[test]
+    fn failed_driver_open_always_leaves_a_driver_reason() {
+        let _serial = RT_TEST_LOCK.lock().expect("test lock");
+        clear_last_error();
+        let id = "no-such-driver";
+        let mut handle: *mut c_void = core::ptr::null_mut();
+        let rc = xe_turnip_open_vulkan(
+            id.as_ptr(),
+            id.len(),
+            core::ptr::null(),
+            0,
+            0,
+            &raw mut handle,
+        );
+        assert_ne!(rc, XeStatus::Ok as i32);
+        assert!(handle.is_null());
+        assert!(
+            last_error_text().contains("driver"),
+            "{}",
+            last_error_text()
+        );
     }
 
     #[test]

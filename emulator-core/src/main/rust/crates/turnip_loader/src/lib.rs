@@ -674,6 +674,7 @@ pub fn dlopen_turnip_library_with_dir(
     extern "C" {
         fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
         fn dlclose(handle: *mut c_void) -> c_int;
+        fn dlerror() -> *const c_char;
         fn syscall(number: core::ffi::c_long, ...) -> core::ffi::c_long;
         fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
         fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
@@ -682,9 +683,22 @@ pub fn dlopen_turnip_library_with_dir(
 
     // 1. Read validated .so bytes and stage into a sealed read-only anonymous memfd
     //    (avoids SELinux neverallow on executing app_data_file in filesDir).
-    let so_bytes = fs::read(so_path).map_err(|_| DriverError::IoError)?;
+    let soname = so_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("vulkan.ad08xx.so");
+    // Every failure names its cause: the caller shows it to the user.
+    let fail = |cause: &str, err: DriverError| {
+        record_load_error(format!("driver library {soname} {cause}"));
+        err
+    };
+    let so_bytes =
+        fs::read(so_path).map_err(|_| fail("could not be read", DriverError::IoError))?;
     if !is_valid_aarch64_elf(&so_bytes) {
-        return Err(DriverError::ElfInvalid);
+        return Err(fail(
+            "is not an arm64 shared library",
+            DriverError::ElfInvalid,
+        ));
     }
 
     let memfd_name = c"xenia_turnip_icd";
@@ -697,7 +711,10 @@ pub fn dlopen_turnip_library_with_dir(
         )
     };
     if raw_fd < 0 {
-        return Err(DriverError::LoadFailed);
+        return Err(fail(
+            "could not be staged in memory (memfd_create failed)",
+            DriverError::LoadFailed,
+        ));
     }
     #[allow(clippy::cast_possible_truncation)]
     let memfd_raw = raw_fd as c_int;
@@ -715,7 +732,7 @@ pub fn dlopen_turnip_library_with_dir(
             )
         };
         if n <= 0 {
-            return Err(DriverError::IoError);
+            return Err(fail("could not be staged in memory", DriverError::IoError));
         }
         #[allow(clippy::cast_sign_loss)]
         {
@@ -724,7 +741,7 @@ pub fn dlopen_turnip_library_with_dir(
     }
     // SAFETY: Rewinding memfd offset to 0 before sealing and passing to android_dlopen_ext.
     if unsafe { lseek(memfd.as_raw_fd(), 0, 0) } != 0 {
-        return Err(DriverError::IoError);
+        return Err(fail("could not be staged in memory", DriverError::IoError));
     }
     let seals = F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
     // SAFETY: memfd was created with MFD_ALLOW_SEALING; sealing prevents post-validation tampering.
@@ -734,7 +751,10 @@ pub fn dlopen_turnip_library_with_dir(
     // SAFETY: RTLD_DEFAULT lookup for Bionic public/exported linker symbols.
     let dlopen_ext_ptr = unsafe { dlsym(RTLD_DEFAULT, c"android_dlopen_ext".as_ptr()) };
     if dlopen_ext_ptr.is_null() {
-        return Err(DriverError::LoadFailed);
+        return Err(fail(
+            "cannot be opened: android_dlopen_ext is unavailable",
+            DriverError::LoadFailed,
+        ));
     }
     // SAFETY: Symbol signature matches Bionic <android/dlext.h> android_dlopen_ext.
     let android_dlopen_ext: FnAndroidDlopenExt = unsafe { core::mem::transmute(dlopen_ext_ptr) };
@@ -779,10 +799,6 @@ pub fn dlopen_turnip_library_with_dir(
         }
     }
 
-    let soname = so_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("vulkan.ad08xx.so");
     let c_soname = CString::new(soname).map_err(|_| DriverError::InvalidArg)?;
     let mut extinfo = AndroidDlextInfo {
         flags: ANDROID_DLEXT_USE_LIBRARY_FD
@@ -802,17 +818,35 @@ pub fn dlopen_turnip_library_with_dir(
     let dl_flags = RTLD_LOCAL | RTLD_NOW;
     // SAFETY: c_soname is NUL-terminated, extinfo holds a sealed memfd and optional sphal namespace.
     let mut handle = unsafe { android_dlopen_ext(c_soname.as_ptr(), dl_flags, &raw const extinfo) };
-    if handle.is_null() && !ns_ptr.is_null() {
-        // Retry with sealed memfd alone if namespace rejected the load.
-        extinfo.flags = ANDROID_DLEXT_USE_LIBRARY_FD;
-        extinfo.library_namespace = core::ptr::null_mut();
-        // SAFETY: Retry with sealed memfd only.
-        handle = unsafe {
-            android_dlopen_ext(c_soname.as_ptr(), RTLD_LOCAL | RTLD_NOW, &raw const extinfo)
-        };
-    }
     if handle.is_null() {
-        return Err(DriverError::LoadFailed);
+        // The first attempt is the one built for a driver, so its reason is the one reported.
+        // dlerror returns null or a string the linker owns until this thread's next dl* call.
+        // SAFETY: the string is NUL-terminated and is copied before any other dl* call.
+        let detail = unsafe {
+            let message = dlerror();
+            if message.is_null() {
+                String::from("the linker gave no reason")
+            } else {
+                core::ffi::CStr::from_ptr(message)
+                    .to_string_lossy()
+                    .into_owned()
+            }
+        };
+        if !ns_ptr.is_null() {
+            // Retry with sealed memfd alone if namespace rejected the load.
+            extinfo.flags = ANDROID_DLEXT_USE_LIBRARY_FD;
+            extinfo.library_namespace = core::ptr::null_mut();
+            // SAFETY: Retry with sealed memfd only.
+            handle = unsafe {
+                android_dlopen_ext(c_soname.as_ptr(), RTLD_LOCAL | RTLD_NOW, &raw const extinfo)
+            };
+        }
+        if handle.is_null() {
+            return Err(fail(
+                &format!("could not be loaded: {detail}"),
+                DriverError::LoadFailed,
+            ));
+        }
     }
 
     let sym = c"vkGetInstanceProcAddr";

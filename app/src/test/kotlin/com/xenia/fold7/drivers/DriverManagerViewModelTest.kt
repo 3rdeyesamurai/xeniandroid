@@ -265,6 +265,22 @@ class DriverManagerViewModelTest {
     }
 
     @Test
+    fun failedActivationWithoutAKnownGoodDriverSaysWhyAndWhatStaysInUse() {
+        val bridge = FakeDriverBridge()
+        val v = DriverManagerViewModel(
+            bridge, { asset }, InMemoryKeyValueStore(), "/native/lib", Dispatchers.Unconfined,
+            lastError = { "driver library exports no vkGetInstanceProcAddr" },
+        )
+        v.importZip(FakeZip("one".toByteArray()))
+        bridge.failingDriverIds += "user-import-1"
+        v.activateConfirmed("user-import-1")
+        assertNull(v.state.value.registry.activeId)
+        val message = v.state.value.message!!
+        assertTrue(message, message.contains("driver library exports no vkGetInstanceProcAddr"))
+        assertTrue(message, message.contains("the device's own Vulkan driver stays in use"))
+    }
+
+    @Test
     fun sysmemToggleIsPersistedAndPropagatedToNextLoad() {
         val store = InMemoryKeyValueStore()
         val bridge = FakeDriverBridge()

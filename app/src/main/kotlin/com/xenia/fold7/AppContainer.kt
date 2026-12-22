@@ -143,6 +143,7 @@ class AppContainer(
                 store,
                 context.applicationInfo.nativeLibraryDir,
                 bundledAssets = AssetBundledDriverAssets(context),
+                lastError = bridges.runtime::lastError,
             )
         }
         initializer { PostureViewModel(bridges.runtime, store) }

@@ -59,6 +59,8 @@ class DriverManagerViewModel(
     private val nativeLibDir: String,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val bundledAssets: BundledDriverAssets = BundledDriverAssets.None,
+    /** The runtime's last error text: after a failed load it says why the driver was refused. */
+    private val lastError: () -> String = { "" },
 ) : ViewModel() {
     private val manifestJson: String = runCatching { manifestProvider.readJson() }.getOrDefault("")
     private val manifestResult = if (manifestJson.isEmpty()) {
@@ -292,7 +294,11 @@ class DriverManagerViewModel(
             _state.update { it.copy(registry = updated) }
             persist(updated)
             val to = updated.lastRollback?.toDriverId
-            message("Driver failed (${status.name}); " + if (to != null) "rolled back to $to" else "no known-good driver to roll back to")
+            val why = lastError().ifBlank { status.name }
+            message(
+                "Driver not loaded ($why); " +
+                    if (to != null) "rolled back to $to" else "the device's own Vulkan driver stays in use",
+            )
         }
     }
 
