@@ -2,13 +2,13 @@
 
 Minimal numbered patches applied on top of `has207/xenia-edge @ 8f8d7a3c70a388715e58161fdddbc98f921d0b8a` (`NFR-17`).
 Applied in file-name order to a clean checkout of that commit, the queue gives tree
-`1a8af967c55f925318dc833230925b49f4384b18`. Check it without touching a working tree:
+`9ff16932e858154cee54e1f785f54d008138b1d8`. Check it without touching a working tree:
 
 ```bash
 export GIT_INDEX_FILE="$(mktemp -u)"
 git read-tree 8f8d7a3c70a388715e58161fdddbc98f921d0b8a
 for p in /path/to/third_party/patches/xenia/p*.patch; do git apply --cached "$p"; done
-git write-tree   # 1a8af967c55f925318dc833230925b49f4384b18
+git write-tree   # 9ff16932e858154cee54e1f785f54d008138b1d8
 ```
 
 Patch numbers are stable identifiers that code and docs refer to, so they are never reused.
@@ -32,3 +32,5 @@ There is no P8: audio output is the host's `RustAudioDriver`
 | P14 | `p14-elf-module-is-not-a-xex.patch` | `src/xenia/kernel/user_module.{h,cc}` | M4 | `UserModule::xex_module()` is null for a module that is not a XEX, and an ELF module finishes loading without the XEX second stage. A file with ELF magic either runs or fails with a status instead of being read through `XexModule`'s layout. |
 | P15 | `p15-android-descriptor-paths.patch` | `src/xenia/base/filesystem.h`, `filesystem_posix.cc`, `mapped_memory_posix.cc` | M4 | `OpenFile` and `MappedMemory::Open` duplicate the descriptor a `/proc/self/fd/N` path names instead of opening the path. A Storage Access Framework document reaches the app as an open descriptor, and Android refuses to open it a second time by path (ADR-0011). |
 | P16 | `p16-android-register-jit-fdes.patch` | `src/xenia/cpu/backend/a64/a64_code_cache_posix.cc` | M4 | Register each JIT function's FDE on its own on Android, as on macOS: the NDK's `__register_frame` is LLVM libunwind's and takes one FDE, not a `[CIE | FDE | terminator]` block. Without it the unwinder knows no JIT frame, and the exception `XThread::Reenter` throws when a title switches stacks (`KeSetCurrentStackPointers`) ends the process. The library links the C++ runtime statically so that this registration and `throw` share one unwinder (`emulator-core/build.gradle.kts`). |
+| P17 | `p17-android-gpu-stall-loop-parks.patch` | `src/xenia/gpu/command_processor.cc` | M4 | When the command ring is empty and the guest is not waiting on the graphics thread, spin 200 iterations without a system call and then block on the write-pointer event, instead of 500 `sched_yield` calls (the spin count is W12 in `docs/architecture/wolfram-derivations.md`). `CallInThread` sets the event so a posted call still wakes the thread; held signals and strict occlusion reports keep the yield loop. In the one scene measured on the phone the thread stalls about 25 times a second, so the patch removes about 12,500 `sched_yield` calls a second there, too few to show in a per-thread CPU sample (`docs/architecture/m4-verification.md`). |
+| P18 | `p18-android-log-writer-blocks.patch` | `src/xenia/base/logging.cc` | M4 | The log writer waits with the blocking strategy on Android, as the timer queue already does off Windows. The spinning strategy never blocks: an idle writer makes 19 `sched_yield` calls and then sleeps 1 ms, forever, also while the title is paused. On the phone the writer's kernel time went from 4.1% of a core to none recorded. |
