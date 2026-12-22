@@ -80,6 +80,7 @@ void HostWindow::SetNativeWindow(ANativeWindow* window, uint32_t width,
   if (window) {
     ANativeWindow_acquire(window);
     native_window_ = window;
+    SetContentFrameRate(content_fps_);
     if (!width || !height) {
       const int32_t w = ANativeWindow_getWidth(window);
       const int32_t h = ANativeWindow_getHeight(window);
@@ -99,6 +100,15 @@ void HostWindow::SetNativeWindow(ANativeWindow* window, uint32_t width,
     return;
   }
   OnSurfaceChanged(window != nullptr);
+}
+
+void HostWindow::SetContentFrameRate(uint32_t fps) {
+  content_fps_ = fps;
+  if (native_window_ && fps) {
+    // A hint: the compositor picks the mode, and a refusal changes nothing.
+    ANativeWindow_setFrameRate(native_window_, static_cast<float>(fps),
+                               ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT);
+  }
 }
 
 void HostWindow::RequestCloseImpl() {

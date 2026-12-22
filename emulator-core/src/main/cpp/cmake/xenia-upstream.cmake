@@ -72,6 +72,7 @@ target_link_libraries(xenia_android_core PRIVATE
   -Wl,--end-group
   dl
   m
+  nativewindow  # ANativeWindow_setFrameRate (host_ui.cc)
 )
 target_link_options(xenia_android_core PRIVATE
   -Wl,--exclude-libs,ALL

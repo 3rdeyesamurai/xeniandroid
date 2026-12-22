@@ -62,6 +62,9 @@ namespace {
 constexpr std::chrono::milliseconds kTickPeriod(500);
 // Orders the ImGui drawer among the presenter's UI drawers; it is the only one.
 constexpr size_t kZOrderImGui = 1;
+// The console's video output rate: what a title with no frame limit presents
+// at.
+constexpr uint32_t kGuestRefreshHz = 60;
 
 struct Host {
   // Set once by xe_host_start, before the UI thread exists.
@@ -462,6 +465,8 @@ void RunLaunch(Host& h, const std::string& path, bool reload_config) {
     h.frame_total = 0;
     h.profile_fps_limit = cvars::framerate_limit;
     h.applied_fps_limit = h.profile_fps_limit;
+    h.window->SetContentFrameRate(
+        h.applied_fps_limit ? h.applied_fps_limit : kGuestRefreshHz);
   });
 
   const X_STATUS launch_status = emulator.LaunchPath(path);
@@ -567,6 +572,7 @@ void Tick(Host& h) {
   if (limit != h.applied_fps_limit) {
     ::SetFramerateLimit(limit);
     h.applied_fps_limit = limit;
+    h.window->SetContentFrameRate(limit ? limit : kGuestRefreshHz);
   }
 }
 

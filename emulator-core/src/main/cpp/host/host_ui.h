@@ -53,6 +53,11 @@ class HostWindow final : public xe::ui::Window {
   // The window keeps its own ANativeWindow reference.
   void SetNativeWindow(ANativeWindow* window, uint32_t width, uint32_t height);
 
+  // UI thread only. Votes for the display rate the title presents at, so a
+  // 120 Hz panel settles on a multiple of it instead of staying at its
+  // maximum. The vote is repeated on every surface the window is given.
+  void SetContentFrameRate(uint32_t fps);
+
  protected:
   bool OpenImpl() override { return true; }
   void RequestCloseImpl() override;
@@ -62,6 +67,7 @@ class HostWindow final : public xe::ui::Window {
 
  private:
   ANativeWindow* native_window_ = nullptr;
+  uint32_t content_fps_ = 0;
   std::atomic<bool> paint_pending_{false};
 };
 
