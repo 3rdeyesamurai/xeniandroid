@@ -153,6 +153,8 @@ int32_t xe_rt_set_thermal_mode(uint8_t enabled);
 int32_t xe_rt_export_diagnostic_zip(const uint8_t* path, size_t path_len);
 int32_t xe_rt_on_frame_presented(const XeFrameMetrics* metrics,
                                  XeFramePacingTarget* out_target);
+// Sorts the emulator's threads into their core bins; call on the host tick.
+void xe_rt_apply_thread_bins(void);
 
 // Page size, memfd, exception bridge & writewatch
 size_t xe_page_size_bytes(void);

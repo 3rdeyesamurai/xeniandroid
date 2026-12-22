@@ -13,6 +13,7 @@ use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
 mod host;
+mod thread_bins;
 
 pub use adpf_governor::{AdpfGovernor, ThermalTier, XeFramePacingTarget};
 pub use audio_pipeline::{AudioEngine, AudioSpscRing, XeAudioConfig, XeAudioStats};

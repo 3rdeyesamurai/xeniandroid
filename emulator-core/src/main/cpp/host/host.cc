@@ -531,6 +531,7 @@ void Tick(Host& h) {
     return;
   }
   AudioTick();
+  xe_rt_apply_thread_bins();
   // A relaunch replaces the graphics system; it is read only while wired.
   if (state != XE_HOST_STATE_RUNNING || !h.emulator ||
       !h.graphics_attached.load(std::memory_order_acquire)) {
