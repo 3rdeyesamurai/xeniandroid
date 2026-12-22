@@ -2,13 +2,13 @@
 
 Minimal numbered patches applied on top of `has207/xenia-edge @ 8f8d7a3c70a388715e58161fdddbc98f921d0b8a` (`NFR-17`).
 Applied in file-name order to a clean checkout of that commit, the queue gives tree
-`a25906258e497342f0b4f5048e34052e29dce582`. Check it without touching a working tree:
+`1a8af967c55f925318dc833230925b49f4384b18`. Check it without touching a working tree:
 
 ```bash
 export GIT_INDEX_FILE="$(mktemp -u)"
 git read-tree 8f8d7a3c70a388715e58161fdddbc98f921d0b8a
 for p in /path/to/third_party/patches/xenia/p*.patch; do git apply --cached "$p"; done
-git write-tree   # a25906258e497342f0b4f5048e34052e29dce582
+git write-tree   # 1a8af967c55f925318dc833230925b49f4384b18
 ```
 
 Patch numbers are stable identifiers that code and docs refer to, so they are never reused.
@@ -31,3 +31,4 @@ There is no P8: audio output is the host's `RustAudioDriver`
 | P13 | `p13-vulkan-debug-utils-cvar.patch` | `src/xenia/ui/vulkan/vulkan_instance.cc` | M4 | `vulkan_debug_utils` cvar, off on Android: object names and driver messages are a development aid, and the Android emulator's Vulkan driver crashes in `vkSetDebugUtilsObjectNameEXT`. Validation still enables the extension. |
 | P14 | `p14-elf-module-is-not-a-xex.patch` | `src/xenia/kernel/user_module.{h,cc}` | M4 | `UserModule::xex_module()` is null for a module that is not a XEX, and an ELF module finishes loading without the XEX second stage. A file with ELF magic either runs or fails with a status instead of being read through `XexModule`'s layout. |
 | P15 | `p15-android-descriptor-paths.patch` | `src/xenia/base/filesystem.h`, `filesystem_posix.cc`, `mapped_memory_posix.cc` | M4 | `OpenFile` and `MappedMemory::Open` duplicate the descriptor a `/proc/self/fd/N` path names instead of opening the path. A Storage Access Framework document reaches the app as an open descriptor, and Android refuses to open it a second time by path (ADR-0011). |
+| P16 | `p16-android-register-jit-fdes.patch` | `src/xenia/cpu/backend/a64/a64_code_cache_posix.cc` | M4 | Register each JIT function's FDE on its own on Android, as on macOS: the NDK's `__register_frame` is LLVM libunwind's and takes one FDE, not a `[CIE | FDE | terminator]` block. Without it the unwinder knows no JIT frame, and the exception `XThread::Reenter` throws when a title switches stacks (`KeSetCurrentStackPointers`) ends the process. The library links the C++ runtime statically so that this registration and `throw` share one unwinder (`emulator-core/build.gradle.kts`). |

@@ -89,7 +89,12 @@ android {
         externalNativeBuild {
             cmake {
                 arguments += listOf(
-                    "-DANDROID_STL=c++_shared",
+                    // One C++ runtime, linked statically, so the library holds a
+                    // single unwinder: the JIT registers its frames (patch P16)
+                    // with the unwinder that `throw` uses. libc++_shared.so brings
+                    // a second, private unwinder that cannot see JIT frames, and a
+                    // guest stack switch (XThread::Reenter) then aborts.
+                    "-DANDROID_STL=c++_static",
                     "-DANDROID_PLATFORM=android-35",
                     "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",
                     "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
@@ -186,7 +191,7 @@ val xeniaUpstreamBuild = xeniaUpstreamDir?.let { upstreamDir ->
             "-DCMAKE_TOOLCHAIN_FILE=${File(ndkDir, "build/cmake/android.toolchain.cmake").invariantSeparatorsPath}",
             "-DANDROID_ABI=arm64-v8a",
             "-DANDROID_PLATFORM=android-35",
-            "-DANDROID_STL=c++_shared",
+            "-DANDROID_STL=c++_static",  // the same runtime as the wrapper build
             "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",
             "-DCMAKE_BUILD_TYPE=Release",
             "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
