@@ -31,7 +31,7 @@ Keep **Xenia Core** (PPC frontend, HIR, `xbyak_aarch64` A64 emitter, Vulkan comm
 | `adpf_governor` | Closed-loop ADPF + `AThermal_getThermalHeadroom` (1 Hz poll) + two-tier thermal ladder | Zero-alloc state machine prevents thermal cliff at 38–43 °C |
 | `audio_pipeline` | Exclusive LowLatency AAudio/Oboe, 16000/3 µs XMA2 pump, lock-free SPSC ring, underrun fade, BT reconnect | Deterministic real-time callback with zero heap allocs or locks |
 | `saf_vfs` | SAF Document Tree → `pread`, `memfd` wrappers | Eliminates JVM byte-array copies across JNI |
-| `turnip_loader` | SHA-256 driver ZIP verify, private extract, `adrenotools_open_libvulkan` in isolated linker namespace | Verified rootless Turnip A8xx load before any Vulkan call |
+| `turnip_loader` | SHA-256 driver ZIP verify, private extract, sealed-`memfd` load in a `sphal`-parented linker namespace (libadrenotools is not in the tree) | Verified rootless Turnip A8xx load before any Vulkan call |
 | `page_size` | Runtime `sysconf(_SC_PAGESIZE)` queries, 16 KB alignment & dual-mapped W^X `memfd` helpers | Single source of truth for 16 KB compliance; zero hardcoded 4 KB assumptions |
 | `exception_bridge` | Async-signal-safe `SIGSEGV` trampoline into C++ MMIO/writewatch | Strictly audited minimal `unsafe` surface |
 
@@ -103,10 +103,10 @@ Mapped directly to the spec's 7 build milestones (M0–M6), executed by Claude F
    - 512 MiB `memfd` physical aliases, `0xE0000000` mapped at offset 0 with `+0x1000` in A64 emitter, dual-mapped RW/RX `memfd` code cache + `__builtin___clear_cache`, `exception_bridge` SIGSEGV trampoline, `AHardwareBuffer` zero-copy path with `writewatch_tracker` fallback.
    - *Exit:* 16 KB kernel boots cleanly; JIT emits & executes test blocks without SELinux violations.
 4. **M3 — Turnip A8xx Loader & Vulkan 1.4 Bring-Up** *(Backend → Claude Fable `fable/m3-turnip-vulkan`)*
-   - `turnip_loader` (SHA-256 verify + `adrenotools_open_libvulkan`), Vulkan FBO path (`render_target_path_vulkan = "fbo"`), 1× scale for 10 MiB eDRAM in 12 MB GMEM, `vulkan_mid_frame_submission_draws = 1300`, `pipeline_cache_store` integration.
+   - `turnip_loader` (SHA-256 verify + sealed-`memfd` load; libadrenotools is not in the tree), Vulkan FBO path (`render_target_path_vulkan = "fbo"`), 1× scale for 10 MiB eDRAM in 12 MB GMEM, `vulkan_mid_frame_submission_draws = 1312` (the value in the code), `pipeline_cache_store` integration.
    - *Exit:* Verified Turnip load and rendered frame on Fold 7 / Vulkan test harness.
 5. **M4 — Full A64 Backend & First Bootable Title** *(Backend + Codebase Navigator → Claude Fable `fable/m4-a64-bringup`)*
-   - `XE_ARCH_ARM64` + `A64Backend` (`x19` = PPCContext, `x20` = `virtual_membase`, HIR context promotion & DSE, inline `MRS CNTVCT_EL0` × 125/48), first retail XEX boot.
+   - `XE_ARCH_ARM64` + `A64Backend` (`x19` = A64BackendContext, `x20` = PPCContext*, `x21` = membase, HIR context promotion & DSE, inline `MRS CNTVCT_EL0` × 125/48), first retail XEX boot.
    - *Exit:* Representative XEX / Ninja Gaiden 2 boots to gameplay.
 6. **M5 — Fold 7 Compose Shell & Polish** *(UI/UX + Frontend in parallel with M3/M4 → Claude Fable `fable/m5-android-shell`)*
    - Jetpack Compose game library, SAF picker, Driver Manager (SHA-256 status + known-good Turnip import), WindowManager postures (Flat / Half-opened / Cover), pre-rotation presenter blit, Thermal Mode toggle, bypass-charging guidance, controller mapper UI, HUD powered by `telemetry_ring`.

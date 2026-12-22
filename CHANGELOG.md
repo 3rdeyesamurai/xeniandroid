@@ -4,6 +4,54 @@ All notable changes to Xenia Fold 7 APK are documented in this file. The format 
 
 Milestone labels below (M0-M4) follow the implementation branches and commit scopes. `docs/architecture/work-breakdown.md` plans the same work under slightly different numbers (for example, it schedules the Turnip loader as M3, while the commit that landed it is scoped `m2`).
 
+## [Unreleased]
+
+M4: the patched Xenia core is built from source and linked into `libxenia_android_core.so`, and the app launches a title through it. **Verified on the build host, on an Android emulator and, for one title in one scene, on a Galaxy Z Fold 7 (`SM-F966U`, Android 17, 4 KiB kernel pages). The phone run is one observation, not a benchmark.** What was and was not checked: [`README.md`](README.md#verified-and-unverified). Commands and results: [`docs/architecture/m4-verification.md`](docs/architecture/m4-verification.md). Decision record: [ADR-0011](docs/architecture/adr/0011-emulator-host-and-vulkan-loader-baseline.md). Derived constants: [`docs/architecture/wolfram-derivations.md`](docs/architecture/wolfram-derivations.md).
+
+### Added
+- C++ emulator host (`emulator-core/src/main/cpp/host/`, C ABI `xenia_host.h`, `xe_host_*`): UI thread and window over the app's `ANativeWindow`, a real ImGui drawer for guest dialogs, emulator thread, AAudio-backed audio system, input driver over the Rust input mapper, cooperative pause and one-title-per-process stop (`1e1eb0b`, `2b267f3`, `4dc1545`). Without an upstream tree, `host_stub.cc` answers every call with `XE_STATUS_CORE_NOT_LINKED`.
+- Native build of the patched upstream tree: `:emulator-core:xeniaUpstreamBuild` and `cmake/xenia-upstream.cmake`, driven by `-PxeniaUpstreamDir`, `-PxeniaUpstreamBuildDir` and `-PxeniaCmakeVersion` (`cb00256`, `77a4e2e`).
+- `-PxeniaBaselineCpu=true`: plain ARMv8.0 test build for the Android emulator, whose native bridge does not implement the Fold 7 instruction-set extensions (`302e0dc`).
+- `-PxeniaSideloadSigning=true`: signs the release build with the machine's Android debug key so the optimized build can be sideloaded (`9ffabde`).
+- Rust runtime facade over the host (`xe_rt_launch_title`, `xe_rt_core_status`, pause, stop, last error) and the frozen pause, status, error and input-connection contract (`ffde55f`, `4244a51`).
+- App launch flow: `TitleLauncher`, `TitlePauser`, status polling, stop with process restart, exact 16:9 viewports for the inner display, cover display and tabletop posture, and a screen that says when the core is not linked (`b1e14d9`, `6a4c27e`, `bb22b1e`).
+- Library: titles from the app's own games folder (`.iso`, `.xex`, Games on Demand and Arcade packages) and `.iso` files from folders picked through the Storage Access Framework (`1f673a1`).
+- Per-title presets are installed to `<filesDir>/xenia/config/<TITLEID>.config.toml` only when absent, so user edits survive (`6a4c27e`).
+- The host votes for the display rate a title presents at with `ANativeWindow_setFrameRate` (`9c408fe`).
+- Upstream patches P11 (FFmpeg for XMA), P12 (`XENIA_ANDROID_MARCH`), P13 (`vulkan_debug_utils` cvar, off on Android), P14 (an ELF module is not treated as a XEX) and P15 (descriptor-backed `/proc/self/fd/N` paths) (`cd925f7`, `302e0dc`, `8268eb4`, `733527a`).
+- Synthetic launch fixtures (`scripts/smoke/make_synthetic_guest.py`): a PowerPC ELF, disc images, a title-ID-only XEX header and an invalid file (`cd925f7`, `3a6ee9f`).
+- ADR-0011, `docs/architecture/m4-verification.md` and `docs/architecture/wolfram-derivations.md` (`9f84b43`).
+
+### Changed
+- The Vulkan loader handle for P1 comes from the Rust runtime and is the Android system loader opened at run time; `libvulkan.so` is never a `DT_NEEDED` entry (`baf3c35`, ADR-0011, amends ADR-0004 decision 4).
+- Thermal governor: base target is 60 fps; the target reaches upstream's `framerate_limit` only while the thermal tier is above Cool, and the profile's own limit is restored at Cool. `TU_DEBUG=sysmem` is exported once at `xe_rt_init`, so the switch applies at the next app start (`5b094e3`, `ce0808e`, `7c3ab3c`).
+- Launch hands the runtime a duplicate of the SAF descriptor and keeps it until the next launch or shutdown (`5b094e3`, `733527a`).
+- Profiles: every setting is keyed to its upstream cvar category and `contracts/config.schema.json` is generated from one table in `tools/data-pipeline/src/xenia_data/config/cvars.py`; `vulkan_mid_frame_submission_draws` is 1312 (`694a76d`).
+- Native stick deadzone defaults to 0.06 as a drift guard; L2/R2 reported only as key codes count as full triggers and held keys are released on remap (`24534cb`, `dd8237c`).
+- The 5.1 to stereo downmix includes the LFE and -3 dB surrounds (`af92fef`).
+- Driver Manager says which Vulkan driver is in use and why a chosen one was not loaded (`94724ae`).
+- The Java string bridge converts with standard UTF-8 and the 4 KiB-constant scan covers the host sources (`52ddacd`).
+- The SVE gate detects undecodable words and runs on a Windows host (`f112f88`).
+- The error text for a title whose executable cannot be loaded names the cause (`a2719fe`).
+
+### Fixed
+- AAudio stream control is serialised, the disabled flag is honoured and the same-surface size is guarded (`732b9d7`).
+- A launch is guarded against a busy host before bad TOML, the pause sweep stays off a replaced kernel and audio is muted on the worker (`4dc1545`).
+- The process ends after a failed teardown, and the app pauses when Play is left (`6a4c27e`).
+- The SDK directory is resolved through `androidComponents` (`2f70cd1`).
+- A title crashed the process at its first guest stack switch on the Fold 7. Patch P16 registers each JIT function's unwind entry on its own, and the C++ runtime is linked statically (`-DANDROID_STL=c++_static`), so the APK holds one unwinder and does not contain `libc++_shared.so` (`4f460b6`).
+
+### Removed
+- Patch P8 (an upstream audio driver). Audio output is the host's `RustAudioDriver`, which needs no upstream change; the queue has no P8 (`94dba65`).
+
+### Known gaps
+- On-device framerate and behaviour are unverified beyond the single observation in [`README.md`](README.md#verified-and-unverified).
+- The bundled Turnip driver is unusable until a hooked loader (libadrenotools, not vendored) is added; the device's own Vulkan driver is used.
+- No touch controls (a gamepad is required), no rumble, no Xbox music player audio.
+- The pipeline cache store is not connected to the core.
+- A guest thread that never reaches a safepoint keeps a pause request pending.
+- The JIT timebase constant derived with Wolfram (W1) is not applied.
+
 ## [0.1.0-rc1] - 2026-12-20
 
 First release candidate. **Verified on a Linux host only; nothing has been run on a physical Galaxy Z Fold 7.** See [Known limitations](#known-limitations-and-v01-scope-notes) and the Verified/Unverified table in [`README.md`](README.md).

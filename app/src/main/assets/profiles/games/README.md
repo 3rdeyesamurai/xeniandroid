@@ -1,7 +1,8 @@
 # Per-Title Profiles (Xenia Fold 7 APK)
 
 - **Precedence:** user override > per-title profile > base `../xenia-canary.config.toml`.
-- **Delivery:** the base profile is written to `<filesDir>/xenia/xenia-edge.config.toml`; each file here is copied to `<filesDir>/xenia/config/<TITLEID>.config.toml`, which Xenia loads for that title.
+- **Naming:** a preset is `<TITLEID>.toml`, where the title ID is exactly 8 uppercase hexadecimal digits (`4D5307D5.toml`); a file with any other name is not installed.
+- **Delivery:** the base profile text is passed to the host at launch, which writes it to `<filesDir>/xenia/xenia-edge.config.toml`. Before each launch the app copies every file here to `<filesDir>/xenia/config/<TITLEID>.config.toml`, **only when that file does not exist yet**, so edits made to the installed copy survive. Upstream's own config loader (`config::LoadGameConfigForFile`) reads that file when the title with that ID starts; the app has no TOML parser of its own.
 - **Keys:** a Xenia cvar goes in the `[Category]` table of its upstream `DEFINE_*` category; any other key is silently ignored. `tools/data-pipeline/src/xenia_data/config/cvars.py` lists every allowed key with its upstream definition, and `contracts/config.schema.json` is generated from it (`xenia-config write-schema`). `xenia-config validate-pack` rejects unknown keys and keys in the wrong table.
 - **Invariants checked by the validator:**
   - `Memory.writable_executable_memory = false` (strict W^X, EC-3, Patch P3)
