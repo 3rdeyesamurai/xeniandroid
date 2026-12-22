@@ -103,7 +103,10 @@ interface DriverBridge {
 
     fun delete(driverId: String): XeStatus
 
-    /** `xe_turnip_open_vulkan`: sets/clears TU_DEBUG=sysmem, loads the driver, rolls back natively on failure. */
+    /**
+     * `xe_turnip_open_vulkan`: loads the driver and rolls back natively on failure. The sysmem flag is
+     * recorded with the driver; `TU_DEBUG=sysmem` itself is exported once, by [RuntimeBridge.init].
+     */
     fun openVulkan(driverId: String, nativeLibDir: String, enableSysmemFallback: Boolean): XeStatus
 }
 

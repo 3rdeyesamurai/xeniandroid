@@ -62,7 +62,7 @@ fun DriverManagerScreen(
             SectionCard("GPU fallback") {
                 LabeledSwitch(
                     label = "TU_DEBUG=sysmem fallback",
-                    description = "Bypass GMEM rendering if you see Adreno 830 glitches. Applied the next time the driver loads.",
+                    description = "Bypass GMEM rendering if you see Adreno 830 glitches. Applied the next time the app starts.",
                     checked = registry.sysmemFallback,
                     onCheckedChange = onSysmemChange,
                 )
