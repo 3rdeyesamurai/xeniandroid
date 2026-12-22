@@ -31,7 +31,15 @@ android {
         }
         release {
             isMinifyEnabled = false
-            signingConfig = null
+            // Unsigned by default: the release key never enters the repo (ADR-0010).
+            // -PxeniaSideloadSigning=true signs with this machine's Android debug key, so the
+            // optimized build can be sideloaded for testing. Never distribute that APK.
+            signingConfig =
+                if ((project.findProperty("xeniaSideloadSigning") as String?) == "true") {
+                    signingConfigs.getByName("debug")
+                } else {
+                    null
+                }
         }
     }
 
