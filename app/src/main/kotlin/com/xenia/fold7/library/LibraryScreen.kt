@@ -43,26 +43,30 @@ fun LibraryScreen(
             onMessageShown()
         }
     }
-    Column(modifier.fillMaxSize().padding(t.spacing.md.dp), verticalArrangement = Arrangement.spacedBy(t.spacing.md.dp)) {
-        Text("Game library", style = MaterialTheme.typography.headlineMedium, color = MaterialTheme.colorScheme.onBackground)
-        SectionCard("Folders") {
-            if (state.folders.isEmpty()) {
-                Text("No folders yet. Pick the folder that holds your own game files; access is read-only and remembered.", color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            state.folders.forEach { folder ->
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text(folder.substringAfterLast("%3A").ifBlank { folder }, Modifier.weight(1f), color = MaterialTheme.colorScheme.onSurface)
-                    OutlinedButton(onClick = { onRemoveFolder(folder) }) { Text("Remove") }
+    Column(modifier.fillMaxSize().padding(t.spacing.md.dp)) {
+        // The heading and the folder card scroll with the titles: a phone in
+        // landscape is too short to keep them fixed above the list.
+        LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(t.spacing.md.dp)) {
+            item { Text("Game library", style = MaterialTheme.typography.headlineMedium, color = MaterialTheme.colorScheme.onBackground) }
+            item {
+                SectionCard("Folders") {
+                    if (state.folders.isEmpty()) {
+                        Text("No folders yet. Pick the folder that holds your own game files; access is read-only and remembered.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    state.folders.forEach { folder ->
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text(folder.substringAfterLast("%3A").ifBlank { folder }, Modifier.weight(1f), color = MaterialTheme.colorScheme.onSurface)
+                            OutlinedButton(onClick = { onRemoveFolder(folder) }) { Text("Remove") }
+                        }
+                    }
+                    Text(TitleScanner.XEX_NEEDS_FOLDER_NOTE, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Row(horizontalArrangement = Arrangement.spacedBy(t.spacing.sm.dp)) {
+                        Button(onClick = onAddFolder) { Text("Add folder") }
+                        OutlinedButton(onClick = onRescan, enabled = !state.scanning) { Text("Rescan") }
+                        if (state.scanning) CircularProgressIndicator()
+                    }
                 }
             }
-            Text(TitleScanner.XEX_NEEDS_FOLDER_NOTE, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Row(horizontalArrangement = Arrangement.spacedBy(t.spacing.sm.dp)) {
-                Button(onClick = onAddFolder) { Text("Add folder") }
-                OutlinedButton(onClick = onRescan, enabled = !state.scanning) { Text("Rescan") }
-                if (state.scanning) CircularProgressIndicator()
-            }
-        }
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(t.spacing.sm.dp), modifier = Modifier.weight(1f)) {
             items(state.titles, key = { it.documentUri }) { title ->
                 SectionCard(title.name) {
                     Text("${title.format.label} \u00b7 ${formatSize(title.sizeBytes)}", color = MaterialTheme.colorScheme.onSurfaceVariant)
