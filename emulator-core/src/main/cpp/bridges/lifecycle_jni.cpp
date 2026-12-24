@@ -101,6 +101,14 @@ Java_com_xenia_fold7_nativebridge_NativeRuntime_nativeRtSetThermalMode(
 }
 
 extern "C" JNIEXPORT jint JNICALL
+Java_com_xenia_fold7_nativebridge_NativeRuntime_nativeRtFlushPgoProfile(
+    JNIEnv* env, jclass /*clazz*/, jstring profraw_path) {
+  const std::string path = JStringToUtf8(env, profraw_path);
+  return xe_rt_flush_pgo_profile(
+      reinterpret_cast<const uint8_t*>(path.data()), path.size());
+}
+
+extern "C" JNIEXPORT jint JNICALL
 Java_com_xenia_fold7_nativebridge_NativeRuntime_nativeRtExportDiagnosticZip(
     JNIEnv* env, jclass /*clazz*/, jstring out_zip_path) {
   const std::string path = JStringToUtf8(env, out_zip_path);

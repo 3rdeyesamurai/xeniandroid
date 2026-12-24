@@ -268,6 +268,68 @@ impl AdpfGovernor {
     }
 }
 
+/// Vulkan present mode constants matching `<vulkan/vulkan_core.h>`.
+pub const VK_PRESENT_MODE_IMMEDIATE_KHR: u32 = 0;
+pub const VK_PRESENT_MODE_FIFO_KHR: u32 = 2;
+
+/// 120 Hz LTPO swapchain pacing contract for 2:1 integer cadence against 60 Hz NTSC frames.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SwapchainPacingConfig {
+    pub present_mode: u32,
+    pub min_image_count: u32,
+    pub preferred_refresh_hz: f32,
+    pub kgsl_pwr_max_submission_interval: u32,
+}
+
+impl Default for SwapchainPacingConfig {
+    fn default() -> Self {
+        Self {
+            present_mode: VK_PRESENT_MODE_FIFO_KHR,
+            min_image_count: 3,
+            preferred_refresh_hz: 120.0,
+            kgsl_pwr_max_submission_interval: 1_000,
+        }
+    }
+}
+
+impl SwapchainPacingConfig {
+    /// Validates that `VK_PRESENT_MODE_IMMEDIATE_KHR` is never selected and `min_image_count >= 3`.
+    #[must_use]
+    pub const fn is_valid(&self) -> bool {
+        self.present_mode == VK_PRESENT_MODE_FIFO_KHR
+            && self.present_mode != VK_PRESENT_MODE_IMMEDIATE_KHR
+            && self.min_image_count >= 3
+            && self.kgsl_pwr_max_submission_interval > 0
+    }
+}
+
+/// Per-SoC empirical ADPF policy: `xendroid-mali` measured a -2 FPS regression under blind
+/// ADPF hints on Mali/Dimensity, so ADPF must be gated by SoC/GPU vendor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdpfSocPolicy {
+    pub adpf_enabled: bool,
+    pub kgsl_pwr_max_enabled: bool,
+}
+
+impl AdpfSocPolicy {
+    #[must_use]
+    pub fn for_gpu_vendor(vendor_lower: &str) -> Self {
+        if vendor_lower.contains("adreno") || vendor_lower.contains("qualcomm") {
+            Self {
+                adpf_enabled: true,
+                kgsl_pwr_max_enabled: true,
+            }
+        } else {
+            // Mali / Dimensity / unknown: disable ADPF by default until empirically validated.
+            Self {
+                adpf_enabled: false,
+                kgsl_pwr_max_enabled: false,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -374,5 +436,18 @@ mod tests {
         for pair in changes.windows(2) {
             assert!(pair[1] - pair[0] >= 30, "changes at {pair:?}");
         }
+    }
+
+    #[test]
+    fn swapchain_pacing_forbids_immediate_and_gates_adpf() {
+        let cfg = SwapchainPacingConfig::default();
+        assert!(cfg.is_valid());
+        assert_eq!(cfg.present_mode, VK_PRESENT_MODE_FIFO_KHR);
+        assert_eq!(cfg.min_image_count, 3);
+        let qcom = AdpfSocPolicy::for_gpu_vendor("qualcomm adreno 830");
+        assert!(qcom.kgsl_pwr_max_enabled);
+        let mali = AdpfSocPolicy::for_gpu_vendor("arm immortalis-g925");
+        assert!(!mali.adpf_enabled);
+        assert!(!mali.kgsl_pwr_max_enabled);
     }
 }

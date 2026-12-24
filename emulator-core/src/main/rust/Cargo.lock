@@ -19,6 +19,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpu_mem_pool"
+version = "0.1.0"
+dependencies = [
+ "page_size",
+ "turnip_loader",
+]
+
+[[package]]
 name = "input_mapper"
 version = "0.1.0"
 
@@ -56,6 +64,7 @@ dependencies = [
  "adpf_governor",
  "audio_pipeline",
  "exception_bridge",
+ "gpu_mem_pool",
  "input_mapper",
  "page_size",
  "pipeline_cache_store",
@@ -63,7 +72,15 @@ dependencies = [
  "telemetry_ring",
  "turnip_loader",
  "writewatch_tracker",
+ "xenos_texture",
  "xex_iso_reader",
+]
+
+[[package]]
+name = "xenos_texture"
+version = "0.1.0"
+dependencies = [
+ "gpu_mem_pool",
 ]
 
 [[package]]

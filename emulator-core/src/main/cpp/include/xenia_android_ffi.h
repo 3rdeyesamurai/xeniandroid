@@ -257,6 +257,18 @@ int32_t xe_tel_snapshot_hud(uint8_t* out_json_buf, size_t buf_cap,
                             size_t* out_len);
 int32_t xe_tel_export(const uint8_t* out_path, size_t path_len, uint8_t format);
 
+typedef struct XeSwapchainPacingConfig {
+  uint32_t present_mode;
+  uint32_t min_image_count;
+  float preferred_refresh_hz;
+  uint32_t kgsl_pwr_max_submission_interval;
+} XeSwapchainPacingConfig;
+
+int32_t xe_rt_get_swapchain_pacing(XeSwapchainPacingConfig* out_cfg);
+int32_t xe_rt_flush_pgo_profile(const uint8_t* profraw_path_utf8,
+                                size_t path_len);
+void xe_rust_free_bytes(uint8_t* ptr, size_t len);
+
 #ifdef __cplusplus
 }
 #endif

@@ -13,6 +13,8 @@ members = [
     "crates/xex_iso_reader",
     "crates/input_mapper",
     "crates/telemetry_ring",
+    "crates/gpu_mem_pool",
+    "crates/xenos_texture",
 ]
 
 [workspace.package]

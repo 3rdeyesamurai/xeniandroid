@@ -64,6 +64,7 @@ mod sys {
     pub const EINVAL: c_int = 22;
     pub const ENOMEM: c_int = 12;
     pub const EACCES: c_int = 13;
+    pub const MADV_DONTNEED: c_int = 4;
 
     pub const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
 
@@ -80,6 +81,7 @@ mod sys {
             offset: i64,
         ) -> *mut c_void;
         pub fn munmap(addr: *mut c_void, length: usize) -> c_int;
+        pub fn madvise(addr: *mut c_void, length: usize, advice: c_int) -> c_int;
         #[cfg(any(target_os = "linux", target_os = "android"))]
         pub fn memfd_create(name: *const c_char, flags: u32) -> c_int;
     }
@@ -560,6 +562,184 @@ pub extern "C" fn xe_mem_unmap_wx_jit(mapping: *mut XeWxMapping) -> i32 {
     }
 }
 
+/// Physical bias applied in translated A64 load/store sequences for the Xbox 360
+/// `0xE0000000–0xFFFFFFFF` aliased window. Mapping `0xE0000000` at file offset `0` and
+/// applying this bias in A64 codegen avoids `EINVAL` on 16 KB Android kernels.
+pub const XBOX360_E000_PHYSICAL_BIAS: u64 = 0x1000;
+
+/// Returns the dynamic `madvise(MADV_DONTNEED)` release threshold derived from
+/// `sysconf(_SC_PAGESIZE)`. Never hardcodes 4 KB or 8 KB so a single live object cannot pin
+/// an entire 16 KB page.
+#[must_use]
+pub fn madvise_dontneed_threshold() -> usize {
+    host_page_size()
+}
+
+/// Immediately reclaims physical RAM for cached temporary buffers > 64 KB (e.g. 3D volume
+/// staging or LZX decompression windows) while retaining the virtual address range.
+///
+/// # Errors
+/// Returns `STATUS_INVALID_ARG` on null/unaligned pointers or `STATUS_IO_ERROR` if `madvise` fails.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub fn reclaim_large_buffer(ptr: *mut u8, len: usize) -> Result<(), i32> {
+    if ptr.is_null() || len == 0 {
+        return Err(STATUS_INVALID_ARG);
+    }
+    let ps = host_page_size();
+    if !is_aligned_with(ptr as usize, ps) {
+        return Err(STATUS_INVALID_ARG);
+    }
+    if len <= 65_536 || len < madvise_dontneed_threshold() {
+        return Ok(());
+    }
+    let aligned_len = align_down_with(len, ps).ok_or(STATUS_INVALID_ARG)?;
+    if aligned_len == 0 {
+        return Ok(());
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        // SAFETY: `ptr` is page-aligned and `aligned_len` is a page-multiple within the buffer.
+        let rc = unsafe { sys::madvise(ptr.cast::<c_void>(), aligned_len, sys::MADV_DONTNEED) };
+        if rc != 0 {
+            return Err(STATUS_IO_ERROR);
+        }
+    }
+    Ok(())
+}
+
+/// Tree-Borrows-sound handle to live `mmap`-backed guest RAM.
+///
+/// Stores `*mut UnsafeCell<u8>` instead of `&[u8]` or `&mut [u8]` so the compiler never
+/// assumes `noalias` or immutability across aliased `MAP_SHARED` windows or concurrent JIT/DMA
+/// writes.
+#[derive(Debug, Clone, Copy)]
+pub struct GuestMemoryArena {
+    base: *mut core::cell::UnsafeCell<u8>,
+    len: usize,
+}
+
+// SAFETY: Concurrent access is synchronized explicitly via atomic 64-bit chunk operations and
+// memory fences; `UnsafeCell` disables compiler immutability/noalias assumptions.
+unsafe impl Send for GuestMemoryArena {}
+unsafe impl Sync for GuestMemoryArena {}
+
+impl GuestMemoryArena {
+    /// Wraps a `memfd`/`mmap` base pointer and length without creating a Rust slice reference.
+    #[must_use]
+    pub const fn from_raw(base: *mut u8, len: usize) -> Option<Self> {
+        if base.is_null() || len == 0 {
+            return None;
+        }
+        Some(Self {
+            base: base.cast::<core::cell::UnsafeCell<u8>>(),
+            len,
+        })
+    }
+
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Computes the physical offset for an address in `0xE0000000..=0xFFFFFFFF` using file
+    /// offset `0` + `XBOX360_E000_PHYSICAL_BIAS` (`+0x1000`).
+    #[must_use]
+    pub const fn translate_e000_offset(guest_addr: u32) -> Option<u64> {
+        if guest_addr < 0xE000_0000 {
+            return None;
+        }
+        Some(((guest_addr - 0xE000_0000) as u64) + XBOX360_E000_PHYSICAL_BIAS)
+    }
+
+    /// Reads `dst.len()` bytes starting at 8-byte-aligned `offset` using relaxed `AtomicU64`
+    /// loads followed by `fence(Ordering::Acquire)` for sound cross-thread guest inspection.
+    ///
+    /// # Errors
+    /// Returns `STATUS_INVALID_ARG` if out-of-bounds or not 8-byte aligned.
+    pub fn read_atomic_u64_chunks(&self, offset: usize, dst: &mut [u64]) -> Result<(), i32> {
+        let byte_len = dst.len().checked_mul(8).ok_or(STATUS_INVALID_ARG)?;
+        let end = offset.checked_add(byte_len).ok_or(STATUS_INVALID_ARG)?;
+        let base_addr = self.base as usize;
+        if end > self.len || (base_addr & 7) != 0 || (offset & 7) != 0 {
+            return Err(STATUS_INVALID_ARG);
+        }
+        // SAFETY: `base_addr + offset` is 8-byte aligned (checked above), `[offset, end)` is within
+        // `[0, self.len)`, and `AtomicU64::from_ptr` avoids materializing `&[u8]` over live guest RAM.
+        unsafe {
+            #[allow(clippy::cast_ptr_alignment)]
+            let mut ptr = self.base.cast::<u8>().add(offset).cast::<u64>();
+            for slot in dst.iter_mut() {
+                *slot = core::sync::atomic::AtomicU64::from_ptr(ptr).load(Ordering::Relaxed);
+                ptr = ptr.add(1);
+            }
+        }
+        core::sync::atomic::fence(Ordering::Acquire);
+        Ok(())
+    }
+
+    /// Writes `src.len()` 64-bit chunks starting at 8-byte-aligned `offset` preceded by
+    /// `fence(Ordering::Release)` using relaxed `AtomicU64` stores.
+    ///
+    /// # Errors
+    /// Returns `STATUS_INVALID_ARG` if out-of-bounds or not 8-byte aligned.
+    pub fn write_atomic_u64_chunks(&self, offset: usize, src: &[u64]) -> Result<(), i32> {
+        let byte_len = src.len().checked_mul(8).ok_or(STATUS_INVALID_ARG)?;
+        let end = offset.checked_add(byte_len).ok_or(STATUS_INVALID_ARG)?;
+        let base_addr = self.base as usize;
+        if end > self.len || (base_addr & 7) != 0 || (offset & 7) != 0 {
+            return Err(STATUS_INVALID_ARG);
+        }
+        core::sync::atomic::fence(Ordering::Release);
+        // SAFETY: `base_addr + offset` is 8-byte aligned (checked above) and `[offset, end)` is within `[0, self.len)`.
+        unsafe {
+            #[allow(clippy::cast_ptr_alignment)]
+            let mut ptr = self.base.cast::<u8>().add(offset).cast::<u64>();
+            for &val in src {
+                core::sync::atomic::AtomicU64::from_ptr(ptr).store(val, Ordering::Relaxed);
+                ptr = ptr.add(1);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Dedicated volatile accessor for raw hardware MMIO registers (e.g. Xenos PM4 / NV2A)
+/// preventing invalid-discriminant UB across the Rust-C FFI boundary.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy)]
+pub struct MmioRegister {
+    ptr: core::ptr::NonNull<u32>,
+}
+
+impl MmioRegister {
+    /// Wraps a non-null 4-byte aligned MMIO register address.
+    #[must_use]
+    pub fn new(addr: *mut u32) -> Option<Self> {
+        if addr.is_null() || ((addr as usize) & 3) != 0 {
+            return None;
+        }
+        core::ptr::NonNull::new(addr).map(|ptr| Self { ptr })
+    }
+
+    /// Reads the raw integer register via `read_volatile` for validation before enum conversion.
+    #[must_use]
+    pub fn read_raw(self) -> u32 {
+        // SAFETY: `ptr` is non-null, 4-byte aligned, and points to hardware MMIO.
+        unsafe { core::ptr::read_volatile(self.ptr.as_ptr()) }
+    }
+
+    /// Writes a validated raw integer value via `write_volatile`.
+    pub fn write_raw(self, val: u32) {
+        // SAFETY: `ptr` is non-null, 4-byte aligned, and points to hardware MMIO.
+        unsafe { core::ptr::write_volatile(self.ptr.as_ptr(), val) }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -719,5 +899,29 @@ mod tests {
         assert_eq!(xe_mem_create_guest_memfd(size, &raw mut fd), STATUS_OK);
         assert!(fd >= 0);
         OsMemoryOps.close_fd(fd);
+    }
+
+    #[test]
+    fn guest_arena_atomic_chunks_and_e000_bias() {
+        let mut backing = [0u64; 4];
+        let arena = GuestMemoryArena::from_raw(
+            backing.as_mut_ptr().cast::<u8>(),
+            core::mem::size_of_val(&backing),
+        )
+        .expect("non-null arena");
+        arena
+            .write_atomic_u64_chunks(0, &[0xDEAD_BEEF_CAFE_BABE, 0x0123_4567_89AB_CDEF])
+            .expect("aligned write");
+        let mut out = [0u64; 2];
+        arena
+            .read_atomic_u64_chunks(0, &mut out)
+            .expect("aligned read");
+        assert_eq!(out, [0xDEAD_BEEF_CAFE_BABE, 0x0123_4567_89AB_CDEF]);
+        assert_eq!(
+            GuestMemoryArena::translate_e000_offset(0xE000_0000),
+            Some(0x1000)
+        );
+        assert_eq!(GuestMemoryArena::translate_e000_offset(0xDFFF_FFFF), None);
+        assert_eq!(madvise_dontneed_threshold(), host_page_size());
     }
 }

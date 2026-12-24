@@ -1,0 +1,9 @@
+[package]
+name = "xenos_texture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+gpu_mem_pool = { path = "../gpu_mem_pool" }

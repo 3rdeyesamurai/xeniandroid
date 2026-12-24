@@ -1,0 +1,10 @@
+[package]
+name = "gpu_mem_pool"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+page_size = { path = "../page_size" }
+turnip_loader = { path = "../turnip_loader" }

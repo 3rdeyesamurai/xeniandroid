@@ -15,9 +15,15 @@ use std::time::Instant;
 mod host;
 mod thread_bins;
 
-pub use adpf_governor::{AdpfGovernor, ThermalTier, XeFramePacingTarget};
+pub use adpf_governor::{
+    AdpfGovernor, AdpfSocPolicy, SwapchainPacingConfig, ThermalTier, XeFramePacingTarget,
+};
 pub use audio_pipeline::{AudioEngine, AudioSpscRing, XeAudioConfig, XeAudioStats};
 pub use exception_bridge::XeCppFaultHandler;
+pub use gpu_mem_pool::{
+    bc3d_slice_stride_bytes, sanitize_vulkan_memory_properties, BlockCount, DenseSlabPool,
+    EdramTileTracker, OffsetAlloc, OffsetAllocator, TexHandle, TexelCount, ZeroAllocTextureCache,
+};
 pub use input_mapper::{InputMapper, XeGamepadState, XeRawMotionAxes};
 pub use page_size::{host_page_size, XeWxMapping};
 pub use pipeline_cache_store::{PipelineCacheStore, XeCacheIdentity, XeCacheStats};
@@ -27,6 +33,11 @@ pub use telemetry_ring::{
     FLAG_THERMAL_MODE, RECORD_KIND_FRAME,
 };
 pub use writewatch_tracker::{WriteWatchBitmap, XeDirtyRange};
+pub use xenos_texture::{
+    decode_ctx1_block_to_rg8, decode_dxt3a_block, decode_dxt5a_block, is_afbc_safe_image_flags,
+    is_ubwc_safe_image_flags, packed_mip_tail_offset, reconstruct_normal_z,
+    swap_16bit_endian_in_place, tiled_offset_2d, validated_3d_bc_slice_stride,
+};
 pub use xex_iso_reader::{BlockReader, PrefetchReader, XeTitleMeta};
 
 /// Unified panic-free FFI status codes.
@@ -162,21 +173,51 @@ fn copy_ascii_message(msg: &str, out: &mut [u8]) -> usize {
     msg.len()
 }
 
-/// Value of `TU_DEBUG` with the `sysmem` flag added to whatever is already set.
+/// Value of `TU_DEBUG` with both `sysmem` and `nobin` flags added to whatever is already set.
+/// Adreno 830 (SM8750) Turnip builds require `sysmem,nobin` to prevent 3-slice GMEM write page
+/// faults and KGSL ringbuffer lockups.
 fn tu_debug_with_sysmem(existing: Option<&str>) -> String {
-    match existing {
-        Some(v) if v.split(',').any(|f| f == "sysmem") => v.to_owned(),
-        Some(v) if !v.is_empty() => format!("{v},sysmem"),
-        _ => "sysmem".to_owned(),
+    let mut flags: Vec<&str> = existing
+        .unwrap_or_default()
+        .split(',')
+        .filter(|f| !f.is_empty())
+        .collect();
+    for required in ["sysmem", "nobin"] {
+        if !flags.contains(&required) {
+            flags.push(required);
+        }
     }
+    flags.join(",")
 }
 
-/// Exports `TU_DEBUG=sysmem` so Mesa sees it when the driver library is first opened. Only
+/// Exports `TU_DEBUG=sysmem,nobin` so Mesa sees it when the driver library is first opened. Only
 /// `xe_rt_init` calls it, before the host creates any thread: `setenv` races with `getenv` on
 /// native threads.
 fn export_tu_debug_sysmem() {
     let merged = tu_debug_with_sysmem(std::env::var("TU_DEBUG").ok().as_deref());
     std::env::set_var("TU_DEBUG", merged);
+}
+
+/// Value of `FD_DEV_FEATURES` with `enable_tp_ubwc_flag_hint=1` merged in for One UI 8/9 gralloc
+/// UBWC detection under Mesa Turnip.
+fn fd_dev_features_with_ubwc(existing: Option<&str>) -> String {
+    const UBWC_HINT: &str = "enable_tp_ubwc_flag_hint=1";
+    let mut flags: Vec<&str> = existing
+        .unwrap_or_default()
+        .split(',')
+        .filter(|f| !f.is_empty())
+        .collect();
+    if !flags.iter().any(|f| f.starts_with("enable_tp_ubwc_flag_hint=")) {
+        flags.push(UBWC_HINT);
+    }
+    flags.join(",")
+}
+
+/// Exports `FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1` in `xe_rt_init` prior to `vkCreateInstance`
+/// and before any worker threads are spawned.
+fn export_fd_dev_features_ubwc() {
+    let merged = fd_dev_features_with_ubwc(std::env::var("FD_DEV_FEATURES").ok().as_deref());
+    std::env::set_var("FD_DEV_FEATURES", merged);
 }
 
 fn describe_host_failure(rc: i32, action: &str) -> String {
@@ -197,6 +238,53 @@ static HELLO_MSG: &[u8] = b"hello_from_rust: xenia-android-runtime (M1)\0";
 #[no_mangle]
 pub extern "C" fn xe_hello_from_rust() -> *const c_char {
     HELLO_MSG.as_ptr().cast::<c_char>()
+}
+
+/// Returns the 120 Hz LTPO swapchain pacing config (`VK_PRESENT_MODE_FIFO_KHR`, `minImageCount=3`,
+/// `120.0 Hz`, KGSL `PWR_MAX` every 1,000 submissions).
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn xe_rt_get_swapchain_pacing(out_cfg: *mut SwapchainPacingConfig) -> i32 {
+    if out_cfg.is_null() {
+        return XeStatus::InvalidArg as i32;
+    }
+    // SAFETY: `out_cfg` was checked non-null and is caller-owned.
+    unsafe {
+        *out_cfg = SwapchainPacingConfig::default();
+    }
+    XeStatus::Ok as i32
+}
+
+/// Android-specific PGO lifecycle flush hook: Android terminates processes without running
+/// `atexit` handlers, so instrumented builds (`-Cprofile-generate`) must call this from
+/// `onPause`/`onStop` to write `.profraw` traces.
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn xe_rt_flush_pgo_profile(profraw_path_utf8: *const u8, path_len: usize) -> i32 {
+    let Some(path) = read_utf8_arg(profraw_path_utf8, path_len) else {
+        return XeStatus::InvalidArg as i32;
+    };
+    if path.is_empty() || path.contains('\0') {
+        return XeStatus::InvalidArg as i32;
+    }
+    #[cfg(feature = "pgo_instrument")]
+    {
+        extern "C" {
+            fn __llvm_profile_set_filename(name: *const c_char);
+            fn __llvm_profile_write_file() -> core::ffi::c_int;
+        }
+        let Ok(c_path) = std::ffi::CString::new(path) else {
+            return XeStatus::InvalidArg as i32;
+        };
+        // SAFETY: `c_path` is a valid NUL-terminated C string; LLVM profile runtime hooks are linked when `-Cprofile-generate` is active.
+        unsafe {
+            __llvm_profile_set_filename(c_path.as_ptr());
+            if __llvm_profile_write_file() != 0 {
+                return XeStatus::IoError as i32;
+            }
+        }
+    }
+    XeStatus::Ok as i32
 }
 
 /// Control-plane runtime initialization.
@@ -238,6 +326,7 @@ pub extern "C" fn xe_rt_init(
         }
     }
     clear_last_error();
+    export_fd_dev_features_ubwc();
     if sysmem {
         export_tu_debug_sysmem();
     }
@@ -1567,10 +1656,37 @@ mod tests {
 
     #[test]
     fn tu_debug_sysmem_is_merged_into_existing_value() {
-        assert_eq!(tu_debug_with_sysmem(None), "sysmem");
-        assert_eq!(tu_debug_with_sysmem(Some("")), "sysmem");
-        assert_eq!(tu_debug_with_sysmem(Some("noubwc")), "noubwc,sysmem");
-        assert_eq!(tu_debug_with_sysmem(Some("noubwc,sysmem")), "noubwc,sysmem");
+        assert_eq!(tu_debug_with_sysmem(None), "sysmem,nobin");
+        assert_eq!(tu_debug_with_sysmem(Some("")), "sysmem,nobin");
+        assert_eq!(tu_debug_with_sysmem(Some("noubwc")), "noubwc,sysmem,nobin");
+        assert_eq!(
+            tu_debug_with_sysmem(Some("noubwc,sysmem")),
+            "noubwc,sysmem,nobin"
+        );
+        assert_eq!(
+            tu_debug_with_sysmem(Some("noubwc,sysmem,nobin")),
+            "noubwc,sysmem,nobin"
+        );
+    }
+
+    #[test]
+    fn fd_dev_features_ubwc_is_merged_into_existing_value() {
+        assert_eq!(
+            fd_dev_features_with_ubwc(None),
+            "enable_tp_ubwc_flag_hint=1"
+        );
+        assert_eq!(
+            fd_dev_features_with_ubwc(Some("")),
+            "enable_tp_ubwc_flag_hint=1"
+        );
+        assert_eq!(
+            fd_dev_features_with_ubwc(Some("other=1")),
+            "other=1,enable_tp_ubwc_flag_hint=1"
+        );
+        assert_eq!(
+            fd_dev_features_with_ubwc(Some("enable_tp_ubwc_flag_hint=1")),
+            "enable_tp_ubwc_flag_hint=1"
+        );
     }
 
     #[test]

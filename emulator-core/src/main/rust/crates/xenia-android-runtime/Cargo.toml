@@ -8,10 +8,14 @@ publish.workspace = true
 [lib]
 crate-type = ["staticlib", "rlib"]
 
+[features]
+pgo_instrument = []
+
 [dependencies]
 adpf_governor = { path = "../adpf_governor" }
 audio_pipeline = { path = "../audio_pipeline" }
 exception_bridge = { path = "../exception_bridge" }
+gpu_mem_pool = { path = "../gpu_mem_pool" }
 input_mapper = { path = "../input_mapper" }
 page_size = { path = "../page_size" }
 pipeline_cache_store = { path = "../pipeline_cache_store" }
@@ -19,4 +23,5 @@ saf_vfs = { path = "../saf_vfs" }
 telemetry_ring = { path = "../telemetry_ring" }
 turnip_loader = { path = "../turnip_loader" }
 writewatch_tracker = { path = "../writewatch_tracker" }
+xenos_texture = { path = "../xenos_texture" }
 xex_iso_reader = { path = "../xex_iso_reader" }
