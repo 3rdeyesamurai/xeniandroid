@@ -150,6 +150,11 @@ int32_t xe_rt_core_status(void);
 size_t xe_rt_last_error(char* out_ascii, size_t cap);
 int32_t xe_rt_update_surface(const XeSurfaceUpdate* update);
 int32_t xe_rt_set_thermal_mode(uint8_t enabled);
+// Sustained 30: lowest frame cap the governor may return. 0 = off.
+int32_t xe_rt_set_fps_floor(uint32_t fps_floor);
+// Creates a throw-away VkInstance through xe_vulkan_get_injected_handle() and reports the driver as JSON.
+int32_t xe_rt_probe_vulkan_driver(uint8_t* out_json_buf, size_t buf_cap,
+                                  size_t* out_len);
 int32_t xe_rt_export_diagnostic_zip(const uint8_t* path, size_t path_len);
 int32_t xe_rt_on_frame_presented(const XeFrameMetrics* metrics,
                                  XeFramePacingTarget* out_target);
@@ -191,12 +196,24 @@ int32_t xe_reader_close(size_t reader_handle);
 
 // Turnip driver manager & Vulkan loader (zero libvulkan.so DT_NEEDED)
 int32_t xe_driver_list(uint8_t* out_json_buf, size_t buf_cap, size_t* out_len);
+// A user package: xe_driver_import_zip_fd_pinned with pinned 0.
 int32_t xe_driver_import_zip_fd(int32_t zip_fd,
                                 const uint8_t* expected_sha256_utf8,
                                 size_t expected_sha256_len,
                                 const uint8_t* extract_root_utf8,
                                 size_t extract_root_len, uint8_t* out_json_buf,
                                 size_t buf_cap, size_t* out_len);
+// pinned != 0 only for the APK's bundled package with the SHA-256 its asset
+// manifest pins; only such a driver is "verified". Any other package is
+// "unverified"; a typed SHA-256 only refuses a mismatch. An import never
+// changes the active driver.
+int32_t xe_driver_import_zip_fd_pinned(int32_t zip_fd,
+                                       const uint8_t* expected_sha256_utf8,
+                                       size_t expected_sha256_len,
+                                       const uint8_t* extract_root_utf8,
+                                       size_t extract_root_len, uint8_t pinned,
+                                       uint8_t* out_json_buf, size_t buf_cap,
+                                       size_t* out_len);
 int32_t xe_driver_select(const uint8_t* driver_id_utf8, size_t driver_id_len);
 int32_t xe_driver_delete(const uint8_t* driver_id_utf8, size_t driver_id_len);
 int32_t xe_turnip_open_vulkan(const uint8_t* driver_id_utf8,
@@ -257,17 +274,15 @@ int32_t xe_tel_snapshot_hud(uint8_t* out_json_buf, size_t buf_cap,
                             size_t* out_len);
 int32_t xe_tel_export(const uint8_t* out_path, size_t path_len, uint8_t format);
 
-typedef struct XeSwapchainPacingConfig {
-  uint32_t present_mode;
-  uint32_t min_image_count;
-  float preferred_refresh_hz;
-  uint32_t kgsl_pwr_max_submission_interval;
-} XeSwapchainPacingConfig;
-
-int32_t xe_rt_get_swapchain_pacing(XeSwapchainPacingConfig* out_cfg);
 int32_t xe_rt_flush_pgo_profile(const uint8_t* profraw_path_utf8,
                                 size_t path_len);
-void xe_rust_free_bytes(uint8_t* ptr, size_t len);
+
+// Guest-dialog input forwarded to the host UI thread. action: 0 down, 1 up,
+// 2 cancel, 3 move. Coordinates are pixels in the attached game surface.
+int32_t xe_rt_ui_touch(uint32_t pointer_id, uint8_t action, float x, float y);
+int32_t xe_rt_ui_key(uint16_t virtual_key, uint8_t down);
+int32_t xe_rt_ui_char(uint16_t utf16);
+int32_t xe_rt_ui_wants_text(uint8_t* out_wants);
 
 #ifdef __cplusplus
 }

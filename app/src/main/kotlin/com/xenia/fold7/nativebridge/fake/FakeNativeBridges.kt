@@ -104,6 +104,14 @@ class FakeRuntimeBridge : RuntimeBridge {
         thermalModeCalls += enabled
         return thermalModeStatus
     }
+
+    val fpsFloorCalls = mutableListOf<Int>()
+    var fpsFloorStatus: XeStatus = XeStatus.NOT_INITIALIZED
+
+    override fun setFpsFloor(fps: Int): XeStatus {
+        fpsFloorCalls += fps
+        return fpsFloorStatus
+    }
 }
 
 class FakeDriverBridge : DriverBridge {
@@ -119,8 +127,21 @@ class FakeDriverBridge : DriverBridge {
     /** Expected digests passed to [importZip], in call order (empty string = none). */
     val importedExpectedSha = mutableListOf<String>()
 
+    /** Digests passed to [importPinnedZip], in call order. */
+    val pinnedImportSha = mutableListOf<String>()
+
     override fun importZip(zipFd: Int, expectedSha256: String): DriverImportResult {
         importedExpectedSha += expectedSha256
+        return record(expectedSha256)
+    }
+
+    override fun importPinnedZip(zipFd: Int, pinnedSha256: String): DriverImportResult {
+        pinnedImportSha += pinnedSha256
+        if (pinnedSha256.isBlank()) return DriverImportResult(XeStatus.DRIVER_SHA_MISMATCH, null)
+        return record(pinnedSha256)
+    }
+
+    private fun record(expectedSha256: String): DriverImportResult {
         if (!nextImportStatus.isOk) return DriverImportResult(nextImportStatus, null)
         imports++
         // The fake cannot read the fd, so it trusts a non-empty expected digest the way native would after hashing the ZIP
@@ -147,9 +168,22 @@ class FakeDriverBridge : DriverBridge {
 
     override fun delete(driverId: String): XeStatus = if (installed.removeAll { it.driverId == driverId }) XeStatus.OK else XeStatus.INVALID_ARG
 
+    /** Every [openVulkan] driver id, in call order. */
+    val openedDriverIds = mutableListOf<String>()
+
+    /** What [probeVulkanDriverJson] returns; the default is the stub host's answer (CORE_NOT_LINKED). */
+    var probeJson: String = "{\"error_code\":-18}"
+    var probeCalls = 0
+
     override fun openVulkan(driverId: String, nativeLibDir: String, enableSysmemFallback: Boolean): XeStatus {
+        openedDriverIds += driverId
         lastSysmemFlag = enableSysmemFallback
         return if (driverId in failingDriverIds) XeStatus.DRIVER_LOAD_FAILED else XeStatus.OK
+    }
+
+    override fun probeVulkanDriverJson(): String {
+        probeCalls++
+        return probeJson
     }
 }
 

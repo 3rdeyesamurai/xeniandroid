@@ -22,19 +22,29 @@ sealed interface LaunchOutcome {
 
     data object CoreNotLinked : LaunchOutcome
 
+    /** Refused before any native call: start-up has not decided the Vulkan driver yet. */
+    data object DriverNotReady : LaunchOutcome
+
     data class Failed(val status: XeStatus, val detail: String) : LaunchOutcome
 }
 
 /**
  * Starts a title: writes the bundled per-title presets to `<presetDir>/<ID>.config.toml` unless that file exists (so edits
  * made by the user or saved by the emulator survive), then calls `launchTitle(uriKey, baseProfileToml)`.
+ *
+ * Every launch path goes through [launch], which refuses while [driverReady] is false: a title started before the driver
+ * start-up sequence would create its Vulkan device on whatever loader happened to be first.
  */
 class TitleLauncher(
     private val runtime: RuntimeBridge,
     private val profiles: ProfileSource,
     /** `<filesDir>/xenia/config`. */
     private val presetDir: File,
+    /** True once [com.xenia.fold7.nativebridge.RuntimeLifecycle.driverStartup] is non-null. */
+    private val driverReady: () -> Boolean = { true },
 ) {
+    fun isDriverReady(): Boolean = driverReady()
+
     /** True when the host accepts a new launch: it is idle or failed. Anything else means a title still holds the host. */
     fun canStart(): Boolean {
         val state = try {
@@ -46,6 +56,7 @@ class TitleLauncher(
     }
 
     fun launch(uriKey: String): LaunchOutcome {
+        if (!driverReady()) return LaunchOutcome.DriverNotReady
         val base = try {
             installPresets()
             profiles.readBaseProfile()
@@ -73,6 +84,8 @@ class TitleLauncher(
     companion object {
         private val TITLE_ID = Regex("[0-9A-F]{8}")
 
+        const val DRIVER_NOT_READY_MESSAGE = "The graphics driver is still starting. Try again in a moment."
+
         /** `4D5307D5.toml` becomes `4D5307D5.config.toml`; anything whose stem is not 8 uppercase hex digits is not a preset. */
         fun presetFileName(assetName: String): String? {
             if (!assetName.endsWith(".toml")) return null
@@ -90,6 +103,7 @@ class TitleLauncher(
         fun describe(title: String, outcome: LaunchOutcome): String = when (outcome) {
             LaunchOutcome.Launched -> "Launched $title"
             LaunchOutcome.CoreNotLinked -> "This build does not contain the emulator core, so $title cannot start"
+            LaunchOutcome.DriverNotReady -> DRIVER_NOT_READY_MESSAGE
             is LaunchOutcome.Failed ->
                 "Could not launch $title (${outcome.status.name})" + outcome.detail.takeIf { it.isNotBlank() }?.let { ": $it" }.orEmpty()
         }

@@ -1,10 +1,17 @@
 package com.xenia.fold7.drivers
 
 import com.xenia.fold7.core.InMemoryKeyValueStore
+import com.xenia.fold7.core.KeyValueStore
+import com.xenia.fold7.testutil.CommitRecordingStore
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.test.StandardTestDispatcher
 import com.xenia.fold7.nativebridge.DriverImportResult
 import com.xenia.fold7.nativebridge.DriverInfo
+import com.xenia.fold7.nativebridge.DriverStartup
 import com.xenia.fold7.nativebridge.DriverVerifyStatus
+import com.xenia.fold7.nativebridge.VulkanDriverProbe
 import com.xenia.fold7.nativebridge.XeStatus
+import kotlinx.coroutines.flow.MutableStateFlow
 import com.xenia.fold7.nativebridge.fake.FakeDriverBridge
 import com.xenia.fold7.testutil.MainDispatcherRule
 import java.io.ByteArrayInputStream
@@ -49,12 +56,17 @@ class DriverManagerViewModelTest {
         if (state.value.pendingConfirmation != null) confirmPendingActivation()
     }
 
+    /** What `RuntimeLifecycle.start` reports; tests publish outcomes here. */
+    private val startup = MutableStateFlow<DriverStartup?>(null)
+
     private fun vm(
         manifestJson: String = asset,
-        bridge: FakeDriverBridge = FakeDriverBridge(),
-        store: InMemoryKeyValueStore = InMemoryKeyValueStore(),
+        bridge: com.xenia.fold7.nativebridge.DriverBridge = FakeDriverBridge(),
+        store: KeyValueStore = InMemoryKeyValueStore(),
         bundled: BundledDriverAssets = BundledDriverAssets.None,
-    ) = DriverManagerViewModel(bridge, { manifestJson }, store, "/native/lib", Dispatchers.Unconfined, bundled)
+        io: CoroutineDispatcher = Dispatchers.Unconfined,
+        log: (String) -> Unit = {},
+    ) = DriverManagerViewModel(bridge, { manifestJson }, store, io, bundled, driverStartup = startup, log = log)
 
     @Test
     fun legacyPendingPinManifestIsRejectedAndListsNoBundledDriver() {
@@ -75,7 +87,8 @@ class DriverManagerViewModelTest {
         assertEquals(pinnedSha, d.sha256Hex)
         assertEquals("Mesa Turnip A8xx (v26.0.0-rc08, Vulkan 1.4.335, Adreno 830)", d.displayName)
         assertEquals(DriverBadgeKind.Verified, DriverBadgeKind.of(d))
-        assertEquals("native must be asked to verify against the pin", listOf(pinnedSha), bridge.importedExpectedSha)
+        assertEquals("only the bundled asset goes through the pinned import, with its pin", listOf(pinnedSha), bridge.pinnedImportSha)
+        assertTrue("never through the unpinned user import", bridge.importedExpectedSha.isEmpty())
         assertEquals(1, assets.fdOpens)
     }
 
@@ -95,7 +108,7 @@ class DriverManagerViewModelTest {
         assertEquals(DriverVerifyStatus.Mismatch, d.status)
         assertEquals(DriverBadgeKind.Mismatch, DriverBadgeKind.of(d))
         assertEquals("nothing was handed to native", 0, assets.fdOpens)
-        assertTrue(bridge.importedExpectedSha.isEmpty())
+        assertTrue(bridge.pinnedImportSha.isEmpty())
         v.requestActivate(DriverTestAssets.BUNDLED_ID)
         assertNull(v.state.value.pendingConfirmation)
         assertNull(bridge.selected)
@@ -105,29 +118,139 @@ class DriverManagerViewModelTest {
     @Test
     fun nativeRefusingTheBundledImportLeavesItUnlistedWithAReason() {
         val bridge = FakeDriverBridge().apply { nextImportStatus = XeStatus.DRIVER_SHA_MISMATCH }
-        val v = vm(pinnedManifest, bridge, bundled = FakeBundledAssets(pinnedBytes))
+        val v = DriverManagerViewModel(
+            bridge, { pinnedManifest }, InMemoryKeyValueStore(), Dispatchers.Unconfined, FakeBundledAssets(pinnedBytes),
+            lastError = { "pinned import needs the manifest SHA-256" },
+        )
         assertTrue(v.state.value.registry.drivers.isEmpty())
-        assertTrue(v.state.value.message!!.contains("DRIVER_SHA_MISMATCH"))
+        assertEquals(
+            "Bundled driver ${DriverTestAssets.BUNDLED_ID} was not accepted by native (DRIVER_SHA_MISMATCH): " +
+                "pinned import needs the manifest SHA-256",
+            v.state.value.message,
+        )
     }
 
     @Test
-    fun missingNativeLibraryWhileProvisioningIsReportedNotFatal() {
+    fun aLibraryWithoutThePinnedImportSymbolIsReportedNotFatal() {
         val bridge = object : com.xenia.fold7.nativebridge.DriverBridge by FakeDriverBridge() {
-            override fun importZip(zipFd: Int, expectedSha256: String): DriverImportResult = throw UnsatisfiedLinkError("no .so")
+            override fun importPinnedZip(zipFd: Int, pinnedSha256: String): DriverImportResult =
+                throw UnsatisfiedLinkError("nativeDriverImportZipPinned")
         }
-        val v = DriverManagerViewModel(bridge, { pinnedManifest }, InMemoryKeyValueStore(), "/n", Dispatchers.Unconfined, FakeBundledAssets(pinnedBytes))
+        val v = DriverManagerViewModel(bridge, { pinnedManifest }, InMemoryKeyValueStore(), Dispatchers.Unconfined, FakeBundledAssets(pinnedBytes))
         assertTrue(v.state.value.registry.drivers.isEmpty())
         assertTrue(v.state.value.message!!.contains("not available"))
     }
 
     @Test
-    fun firstRunMirrorsTheVerifiedBundledDriverAsActiveWithoutLoadingVulkan() {
+    fun aUserImportIntoAnExistingIdWithADifferentPackageShowsNativesReason() {
+        val bridge = FakeDriverBridge().apply { nextImportStatus = XeStatus.INVALID_ARG }
+        val v = DriverManagerViewModel(
+            bridge, { asset }, InMemoryKeyValueStore(), Dispatchers.Unconfined,
+            lastError = { "driver user-import-1 is already installed from a different package" },
+        )
+        v.importZip(FakeZip("one".toByteArray(), displayName = "Turnip\u202E.zip"))
+        assertEquals(
+            "Import rejected (INVALID_ARG) for Turnip.zip: driver user-import-1 is already installed from a different package",
+            v.state.value.message,
+        )
+        assertTrue(v.state.value.registry.drivers.isEmpty())
+    }
+
+    @Test
+    fun importRejectionsWithoutANativeReasonStillSayWhatHappened() {
+        val bridge = FakeDriverBridge().apply { nextImportStatus = XeStatus.INVALID_ARG }
+        val v = vm(bridge = bridge)
+        v.importZip(FakeZip("one".toByteArray()))
+        assertTrue(v.state.value.message!!, v.state.value.message!!.contains("already installed under the same driver id"))
+        bridge.nextImportStatus = XeStatus.DRIVER_SHA_MISMATCH
+        v.importZip(FakeZip("one".toByteArray()))
+        assertTrue(v.state.value.message!!, v.state.value.message!!.contains("does not match the expected SHA-256"))
+    }
+
+    @Test
+    fun theNewNativeRefusalsShowNativesReason() {
+        val reasons = listOf(
+            XeStatus.DRIVER_ELF_INVALID to
+                "driver library vulkan.ad08xx.so is not an arm64 shared library with 16 KiB aligned, never writable-and-executable " +
+                "segments and exactly one non-executable stack (PT_GNU_STACK)",
+            XeStatus.DRIVER_ZIP_UNSAFE to "package contains two entries whose names differ only in case or are the same",
+            XeStatus.DRIVER_ZIP_UNSAFE to "package has more than one end-of-central-directory record",
+        )
+        for ((status, reason) in reasons) {
+            val bridge = FakeDriverBridge().apply { nextImportStatus = status }
+            val v = DriverManagerViewModel(bridge, { asset }, InMemoryKeyValueStore(), Dispatchers.Unconfined, lastError = { reason })
+            v.importZip(FakeZip("one".toByteArray()))
+            assertEquals("Import rejected (${status.name}) for drv.zip: $reason", v.state.value.message)
+            assertTrue(v.state.value.registry.drivers.isEmpty())
+        }
+    }
+
+    @Test
+    fun withoutANativeReasonTheNewRefusalsStillNameTheCause() {
+        val bridge = FakeDriverBridge()
+        val v = vm(bridge = bridge)
+        bridge.nextImportStatus = XeStatus.DRIVER_ELF_INVALID
+        v.importZip(FakeZip("one".toByteArray()))
+        assertEquals("Import rejected (DRIVER_ELF_INVALID) for drv.zip: ${DriverManagerViewModel.ELF_INVALID_REASON}", v.state.value.message)
+        assertTrue(DriverManagerViewModel.ELF_INVALID_REASON.contains("PT_GNU_STACK"))
+        bridge.nextImportStatus = XeStatus.DRIVER_ZIP_UNSAFE
+        v.importZip(FakeZip("one".toByteArray()))
+        assertEquals("Import rejected (DRIVER_ZIP_UNSAFE) for drv.zip: ${DriverManagerViewModel.ZIP_UNSAFE_REASON}", v.state.value.message)
+    }
+
+    @Test
+    fun aPinnedImportOfAPackageTheAppDoesNotPinShowsThatReason() {
+        val bridge = FakeDriverBridge().apply { nextImportStatus = XeStatus.DRIVER_SHA_MISMATCH }
+        val withReason = DriverManagerViewModel(
+            bridge, { pinnedManifest }, InMemoryKeyValueStore(), Dispatchers.Unconfined, FakeBundledAssets(pinnedBytes),
+            lastError = { "the package is not one this app's driver manifest pins" },
+        )
+        assertEquals(
+            "Bundled driver ${DriverTestAssets.BUNDLED_ID} was not accepted by native (DRIVER_SHA_MISMATCH): " +
+                "the package is not one this app's driver manifest pins",
+            withReason.state.value.message,
+        )
+        val silent = vm(pinnedManifest, FakeDriverBridge().apply { nextImportStatus = XeStatus.DRIVER_SHA_MISMATCH }, bundled = FakeBundledAssets(pinnedBytes))
+        assertEquals(
+            "Bundled driver ${DriverTestAssets.BUNDLED_ID} was not accepted by native (DRIVER_SHA_MISMATCH): " +
+                DriverManagerViewModel.PINNED_SHA_MISMATCH_REASON,
+            silent.state.value.message,
+        )
+    }
+
+    @Test
+    fun importingNeverSelectsTheDriverAndSaysHowToUseIt() {
+        val store = InMemoryKeyValueStore()
+        val bridge = FakeDriverBridge()
+        val v = vm(bridge = bridge, store = store)
+        v.importZip(FakeZip("one".toByteArray()))
+        assertNull(v.state.value.selectedDriverId)
+        assertNull(store.getString(DriverManagerViewModel.KEY_ACTIVE))
+        assertNull(bridge.selected)
+        assertFalse(v.state.value.restartPromptVisible)
+        assertTrue(v.state.value.message!!, v.state.value.message!!.contains("choose Use to select it"))
+    }
+
+    @Test
+    fun missingNativeLibraryWhileProvisioningIsReportedNotFatal() {
+        val bridge = object : com.xenia.fold7.nativebridge.DriverBridge by FakeDriverBridge() {
+            override fun importPinnedZip(zipFd: Int, pinnedSha256: String): DriverImportResult = throw UnsatisfiedLinkError("no .so")
+        }
+        val v = DriverManagerViewModel(bridge, { pinnedManifest }, InMemoryKeyValueStore(), Dispatchers.Unconfined, FakeBundledAssets(pinnedBytes))
+        assertTrue(v.state.value.registry.drivers.isEmpty())
+        assertTrue(v.state.value.message!!.contains("not available"))
+    }
+
+    @Test
+    fun firstRunSelectsNothingSoTheDeviceDriverStaysTheDefault() {
         val bridge = FakeDriverBridge()
         val v = vm(pinnedManifest, bridge, bundled = FakeBundledAssets(pinnedBytes))
-        val id = v.state.value.registry.drivers.single().driverId
-        assertEquals(id, v.state.value.registry.activeId)
-        assertEquals(id, bridge.selected)
-        assertNull("selecting is not loading: no Vulkan on startup", bridge.lastSysmemFlag)
+        assertEquals(1, v.state.value.registry.drivers.size)
+        assertNull(v.state.value.registry.activeId)
+        assertNull(v.state.value.selectedDriverId)
+        assertNull(bridge.selected)
+        assertTrue(bridge.openedDriverIds.isEmpty())
+        assertFalse(v.state.value.restartPromptVisible)
     }
 
     @Test
@@ -135,7 +258,8 @@ class DriverManagerViewModelTest {
         val bridge = FakeDriverBridge()
         val v = vm(pinnedManifest, bridge)
         v.importZip(FakeZip(pinnedBytes))
-        assertEquals(listOf(pinnedSha), bridge.importedExpectedSha)
+        assertEquals("a user import stays unpinned natively", listOf(pinnedSha), bridge.importedExpectedSha)
+        assertTrue(bridge.pinnedImportSha.isEmpty())
         assertEquals(DriverVerifyStatus.Verified, v.state.value.registry.drivers.single { !it.driverId.startsWith("turnip") }.status)
     }
 
@@ -206,7 +330,7 @@ class DriverManagerViewModelTest {
                 DriverInfo("evil", "Evil", "ff".repeat(32), "", DriverVerifyStatus.Verified, false),
             )
         }
-        val v = DriverManagerViewModel(custom, { asset }, InMemoryKeyValueStore(), "/n", Dispatchers.Unconfined)
+        val v = DriverManagerViewModel(custom, { asset }, InMemoryKeyValueStore(), Dispatchers.Unconfined)
         v.importZip(FakeZip("user-driver".toByteArray()))
         assertTrue(v.state.value.registry.drivers.none { it.driverId == "evil" })
         assertTrue(v.state.value.message!!.contains("blocked"))
@@ -220,7 +344,7 @@ class DriverManagerViewModelTest {
                 DriverInfo("claimed", "Claimed", "", "", DriverVerifyStatus.Verified, false),
             )
         }
-        val v = DriverManagerViewModel(custom, { asset }, InMemoryKeyValueStore(), "/n", Dispatchers.Unconfined)
+        val v = DriverManagerViewModel(custom, { asset }, InMemoryKeyValueStore(), Dispatchers.Unconfined)
         v.importZip(FakeZip("x".toByteArray()))
         assertEquals(DriverVerifyStatus.Unverified, v.state.value.registry.find("claimed")!!.status)
     }
@@ -235,53 +359,146 @@ class DriverManagerViewModelTest {
     }
 
     @Test
-    fun activateSuccessPromotesToKnownGoodAndPersists() {
+    fun choosingADriverStoresItMirrorsItAndPromptsARestartButNeverOpensVulkan() {
         val store = InMemoryKeyValueStore()
         val bridge = FakeDriverBridge()
         val v = vm(bridge = bridge, store = store)
         v.importZip(FakeZip("one".toByteArray()))
         v.activateConfirmed("user-import-1")
-        val r = v.state.value.registry
-        assertEquals("user-import-1", r.activeId)
-        assertEquals("user-import-1", r.lastKnownGoodId)
-        assertEquals("user-import-1", store.getString(DriverManagerViewModel.KEY_LKG))
-        // A new view model restores the pointers (listing comes from native, pointers from storage).
+        val s = v.state.value
+        assertEquals("user-import-1", s.registry.activeId)
+        assertEquals("user-import-1", s.selectedDriverId)
+        assertEquals("user-import-1", store.getString(DriverManagerViewModel.KEY_ACTIVE))
+        assertEquals("user-import-1", bridge.selected)
+        assertTrue("a Vulkan loader is chosen once per process", bridge.openedDriverIds.isEmpty())
+        assertEquals(0, bridge.probeCalls)
+        assertNull(s.sessionDriverId)
+        assertTrue(s.needsRestart)
+        assertTrue(s.restartPromptVisible)
+        // A new view model restores the pointer (listing comes from native, pointers from storage).
         assertEquals("user-import-1", vm(bridge = bridge, store = store).state.value.registry.activeId)
     }
 
     @Test
-    fun failedActivationRollsBackToLastKnownGood() {
-        val bridge = FakeDriverBridge()
-        val v = vm(bridge = bridge)
+    fun dismissingTheRestartPromptKeepsTheChoiceAndTheReminder() {
+        val v = vm()
         v.importZip(FakeZip("one".toByteArray()))
-        v.importZip(FakeZip("two".toByteArray()))
         v.activateConfirmed("user-import-1")
-        bridge.failingDriverIds += "user-import-2"
-        v.activateConfirmed("user-import-2")
-        val r = v.state.value.registry
-        assertEquals("user-import-1", r.activeId)
-        assertEquals("user-import-2", r.lastRollback?.fromDriverId)
-        assertTrue(v.state.value.message!!.contains("rolled back to user-import-1"))
+        v.dismissRestartPrompt()
+        assertFalse(v.state.value.restartPromptVisible)
+        assertTrue(v.state.value.needsRestart)
+        assertEquals("user-import-1", v.state.value.selectedDriverId)
     }
 
     @Test
-    fun failedActivationWithoutAKnownGoodDriverSaysWhyAndWhatStaysInUse() {
+    fun choosingTheDriverAlreadyInUseNeedsNoRestart() {
+        val store = InMemoryKeyValueStore().apply { putString(DriverManagerViewModel.KEY_ACTIVE, "user-import-1") }
         val bridge = FakeDriverBridge()
-        val v = DriverManagerViewModel(
-            bridge, { asset }, InMemoryKeyValueStore(), "/native/lib", Dispatchers.Unconfined,
-            lastError = { "driver library exports no vkGetInstanceProcAddr" },
-        )
+        val v = vm(bridge = bridge, store = store)
+        assertEquals("user-import-1", v.state.value.sessionDriverId)
         v.importZip(FakeZip("one".toByteArray()))
-        bridge.failingDriverIds += "user-import-1"
+        v.selectDeviceDriver()
+        assertTrue(v.state.value.restartPromptVisible)
         v.activateConfirmed("user-import-1")
+        assertFalse("back to the driver this process started with", v.state.value.needsRestart)
+        assertFalse(v.state.value.restartPromptVisible)
+    }
+
+    @Test
+    fun theDeviceDriverEntryClearsTheSelectionWithoutANativeCallAndPromptsARestart() {
+        val store = InMemoryKeyValueStore()
+        val bridge = FakeDriverBridge()
+        val v = vm(bridge = bridge, store = store)
+        v.importZip(FakeZip("one".toByteArray()))
+        v.activateConfirmed("user-import-1")
+        startup.value = DriverStartup.Loaded("user-import-1", turnip)
+        assertFalse(v.state.value.needsRestart)
+        bridge.selected = null
+        v.selectDeviceDriver()
         assertNull(v.state.value.registry.activeId)
-        val message = v.state.value.message!!
-        assertTrue(message, message.contains("driver library exports no vkGetInstanceProcAddr"))
-        assertTrue(message, message.contains("the device's own Vulkan driver stays in use"))
+        assertNull(v.state.value.selectedDriverId)
+        assertNull(store.getString(DriverManagerViewModel.KEY_ACTIVE))
+        assertNull("nothing is selected natively for the device driver", bridge.selected)
+        assertTrue(v.state.value.restartPromptVisible)
+        assertTrue(bridge.openedDriverIds.isEmpty())
     }
 
     @Test
-    fun sysmemToggleIsPersistedAndPropagatedToNextLoad() {
+    fun theDeviceDriverEntryIsANoOpWhenItIsAlreadySelected() {
+        val v = vm()
+        v.selectDeviceDriver()
+        assertFalse(v.state.value.restartPromptVisible)
+        assertFalse(v.state.value.needsRestart)
+    }
+
+    private val turnip = VulkanDriverProbe(
+        driverId = 18, driverName = "turnip Mesa driver", driverInfo = "Mesa 26.0.0-devel (git-9a720fe0e4)",
+        apiVersion = (1L shl 22) or (4L shl 12) or 335L, customLoader = true, customRequested = "user-import-1", matches = true,
+    )
+
+    @Test
+    fun aLoadedStartShowsTheProbeAsTurnipActiveAndPromotesKnownGood() {
+        val store = InMemoryKeyValueStore()
+        val v = vm(store = store)
+        v.importZip(FakeZip("one".toByteArray()))
+        v.activateConfirmed("user-import-1")
+        store.putString(
+            DriverManagerViewModel.KEY_LAST_PROBE,
+            "{\"driver_id\":18,\"driver_name\":\"turnip Mesa driver\",\"driver_info\":\"Mesa 26.0.0-devel (git-9a720fe0e4)\"," +
+                "\"api_version\":4211023,\"custom_loader\":true,\"custom_requested\":\"user-import-1\",\"matches\":true}",
+        )
+        startup.value = DriverStartup.Loaded("user-import-1", turnip)
+        val s = v.state.value
+        assertEquals("user-import-1", s.sessionDriverId)
+        assertFalse(s.needsRestart)
+        assertTrue(s.turnipActive)
+        assertEquals("turnip Mesa driver", s.probe!!.driverName)
+        assertEquals("Mesa 26.0.0-devel (git-9a720fe0e4)", s.probe.driverInfo)
+        assertEquals("1.4.335", s.probe.apiVersionText)
+        assertNull(s.fallbackMessage)
+        assertEquals("user-import-1", s.registry.lastKnownGoodId)
+        assertEquals("user-import-1", store.getString(DriverManagerViewModel.KEY_LKG))
+    }
+
+    @Test
+    fun aFailedStartShowsTheNamedReasonTheDriverFoundAndTheDeviceDriverInUse() {
+        val store = InMemoryKeyValueStore()
+        val v = vm(store = store)
+        v.importZip(FakeZip("one".toByteArray()))
+        v.activateConfirmed("user-import-1")
+        // What RuntimeLifecycle wrote before publishing the outcome.
+        val reason = "driver user-import-1 did not load: the Vulkan driver in use is \"Qualcomm\" (driverID 8), not Turnip"
+        store.putString(DriverManagerViewModel.KEY_ACTIVE, null)
+        store.putString(DriverManagerViewModel.KEY_LAST_FAILURE, reason)
+        store.putString(
+            DriverManagerViewModel.KEY_LAST_PROBE,
+            "{\"driver_id\":8,\"driver_name\":\"Qualcomm\",\"custom_loader\":true,\"custom_requested\":\"user-import-1\",\"matches\":false,\"error_code\":-11}",
+        )
+        startup.value = DriverStartup.Failed("user-import-1", XeStatus.DRIVER_LOAD_FAILED, reason, null)
+        val s = v.state.value
+        assertNull(s.sessionDriverId)
+        assertNull(s.registry.activeId)
+        assertFalse("rolled back to the device driver: nothing to restart for", s.needsRestart)
+        assertFalse("driverID 8 is never Turnip", s.turnipActive)
+        assertEquals("Qualcomm", s.probe!!.driverName)
+        assertEquals("Driver not loaded ($reason); the device's own Vulkan driver stays in use", s.fallbackMessage)
+        assertEquals("user-import-1", s.registry.lastRollback?.fromDriverId)
+        assertNull(s.registry.lastRollback?.toDriverId)
+    }
+
+    @Test
+    fun theCrashGuardReasonIsShownAsIs() {
+        val store = InMemoryKeyValueStore()
+        val msg = com.xenia.fold7.nativebridge.RuntimeLifecycle.crashGuardMessage("user-import-1")
+        val v = vm(store = store)
+        store.putString(DriverManagerViewModel.KEY_LAST_FAILURE, msg)
+        startup.value = DriverStartup.CrashGuard("user-import-1", msg)
+        assertEquals(msg, v.state.value.fallbackMessage)
+        assertFalse(v.state.value.turnipActive)
+    }
+
+    @Test
+    fun sysmemToggleIsPersistedForTheNextStart() {
         val store = InMemoryKeyValueStore()
         val bridge = FakeDriverBridge()
         val v = vm(bridge = bridge, store = store)
@@ -289,9 +506,32 @@ class DriverManagerViewModelTest {
         assertFalse(v.state.value.registry.sysmemFallback)
         v.setSysmemFallback(true)
         assertTrue(store.getBoolean(DriverManagerViewModel.KEY_SYSMEM, false))
-        v.activateConfirmed("user-import-1")
-        assertEquals(true, bridge.lastSysmemFlag)
+        assertTrue(bridge.openedDriverIds.isEmpty())
         assertTrue(vm(bridge = bridge, store = store).state.value.registry.sysmemFallback)
+    }
+
+    @Test
+    fun aPackageWithTwoSharedLibrariesIsBlockedBeforeNative() {
+        val bridge = FakeDriverBridge()
+        val v = vm(bridge = bridge)
+        val zip = FakeZip(DriverTestZips.zip("vulkan.ad08xx.so" to DriverTestZips.ELF, "libextra.so" to DriverTestZips.ELF))
+        v.importZip(zip)
+        assertEquals(0, zip.fdOpens)
+        assertTrue(bridge.importedExpectedSha.isEmpty())
+        assertTrue(v.state.value.message!!, v.state.value.message!!.contains(DriverVerifier.MULTIPLE_LIBRARIES_REASON))
+    }
+
+    @Test
+    fun aRefusedDeleteNamesTheRuntimeReason() {
+        val bridge = object : com.xenia.fold7.nativebridge.DriverBridge by FakeDriverBridge() {
+            override fun delete(driverId: String) = XeStatus.INVALID_ARG
+        }
+        val v = DriverManagerViewModel(
+            bridge, { asset }, InMemoryKeyValueStore(), Dispatchers.Unconfined,
+            lastError = { "driver x is loaded in this process; restart the app first" },
+        )
+        v.delete("x")
+        assertTrue(v.state.value.message!!.contains("restart the app first"))
     }
 
     @Test
@@ -301,10 +541,13 @@ class DriverManagerViewModelTest {
         v.importZip(FakeZip("one".toByteArray()))
         v.importZip(FakeZip("two".toByteArray()))
         v.activateConfirmed("user-import-1")
+        startup.value = DriverStartup.Loaded("user-import-1", turnip)
         v.select("user-import-2")
         v.rollback()
         assertEquals("user-import-1", v.state.value.registry.activeId)
         assertEquals("user-import-1", bridge.selected)
+        assertFalse("rolled back to the driver in use", v.state.value.needsRestart)
+        assertTrue(bridge.openedDriverIds.isEmpty())
     }
 
     @Test
@@ -393,11 +636,167 @@ class DriverManagerViewModelTest {
         val mismatching = object : com.xenia.fold7.nativebridge.DriverBridge by bridge {
             override fun list() = listOf(DriverInfo("bad", "Bad driver", "f".repeat(64), "", DriverVerifyStatus.Mismatch, false))
         }
-        val v = DriverManagerViewModel(mismatching, { asset }, InMemoryKeyValueStore(), "/native/lib", Dispatchers.Unconfined)
+        val v = DriverManagerViewModel(mismatching, { asset }, InMemoryKeyValueStore(), Dispatchers.Unconfined)
         v.requestActivate("bad")
         assertNull(v.state.value.pendingConfirmation)
         assertNull(bridge.selected)
         assertNull(v.state.value.registry.activeId)
         assertTrue(v.state.value.message!!.contains("never loaded"))
+    }
+
+    // ---- AppSec H1: only the manifest pin makes a driver Verified ----
+
+    @Test
+    fun aTypedDigestThatMatchesIsIntegrityOnlyAndNeverYieldsVerifiedOrSkipsTheDialog() {
+        val bridge = FakeDriverBridge()
+        val v = vm(bridge = bridge)
+        val bytes = "user-driver".toByteArray()
+        v.importZip(FakeZip(bytes), expectedSha256 = Sha256.hexOf(bytes))
+        assertEquals("the typed digest still reaches native, which blocks a mismatch", listOf(Sha256.hexOf(bytes)), bridge.importedExpectedSha)
+        assertEquals("native said Verified for the typed digest", DriverVerifyStatus.Verified, bridge.list().single().status)
+        val row = v.state.value.registry.find(importedId)!!
+        assertEquals(DriverVerifyStatus.Unverified, row.status)
+        v.refresh()
+        assertEquals(DriverVerifyStatus.Unverified, v.state.value.registry.find(importedId)!!.status)
+        v.requestActivate(importedId)
+        assertEquals(DriverBadgeKind.Unverified, v.state.value.pendingConfirmation?.kind)
+        assertNull(bridge.selected)
+    }
+
+    @Test
+    fun aNativeRowVerifiedAgainstADigestOutsideTheManifestIsShownUnverifiedAndConfirmed() {
+        val bridge = FakeDriverBridge()
+        val listing = object : com.xenia.fold7.nativebridge.DriverBridge by bridge {
+            override fun list() = listOf(DriverInfo("typed", "Typed", "a".repeat(64), "", DriverVerifyStatus.Verified, false))
+        }
+        val v = vm(bridge = listing)
+        val row = v.state.value.registry.find("typed")!!
+        assertEquals(DriverVerifyStatus.Unverified, row.status)
+        assertFalse(row.isBundled)
+        v.requestActivate("typed")
+        assertEquals(DriverBadgeKind.Unverified, v.state.value.pendingConfirmation?.kind)
+    }
+
+    @Test
+    fun driverNamesLoseControlAndFormatCharacters() {
+        val listing = object : com.xenia.fold7.nativebridge.DriverBridge by FakeDriverBridge() {
+            override fun list() = listOf(
+                DriverInfo("x", "Safe\u202Edriver\u200B\u0007\n", "b".repeat(64), "", DriverVerifyStatus.Unverified, false),
+            )
+        }
+        assertEquals("Safedriver", vm(bridge = listing).state.value.registry.find("x")!!.displayName)
+    }
+
+    @Test
+    fun theUnverifiedDialogSaysWhatTheDriverCanReach() {
+        assertEquals("It can read and change your game library and save data.", UNVERIFIED_DRIVER_ACCESS_WARNING)
+    }
+
+    // ---- M4: deleting the active driver selects the device driver ----
+
+    @Test
+    fun deletingTheActiveDriverSelectsTheDeviceDriverNotKnownGood() {
+        val store = InMemoryKeyValueStore()
+        val v = vm(store = store)
+        v.importZip(FakeZip("one".toByteArray()))
+        v.importZip(FakeZip("two".toByteArray()))
+        v.activateConfirmed("user-import-1")
+        startup.value = DriverStartup.Loaded("user-import-1", turnip)
+        v.activateConfirmed("user-import-2")
+        v.delete("user-import-2")
+        val s = v.state.value
+        assertNull(s.registry.activeId)
+        assertNull(s.selectedDriverId)
+        assertNull(store.getString(DriverManagerViewModel.KEY_ACTIVE))
+        assertEquals("user-import-1", s.registry.lastKnownGoodId)
+        assertEquals("user-import-2 \u2192 device driver (Active driver deleted)", s.registry.lastRollback?.summary)
+    }
+
+    // ---- the driver choice is committed off the main thread ----
+
+    @Test
+    fun theChoiceIsCommittedOnTheIoDispatcherAndTheRestartWaitsForIt() {
+        val store = CommitRecordingStore()
+        val io = StandardTestDispatcher(main.dispatcher.scheduler)
+        val v = vm(store = store, io = io)
+        main.dispatcher.scheduler.advanceUntilIdle()
+        v.importZip(FakeZip("one".toByteArray()))
+        main.dispatcher.scheduler.advanceUntilIdle()
+        v.activateConfirmed("user-import-1")
+        assertEquals("user-import-1", v.state.value.selectedDriverId)
+        assertTrue("nothing written on the calling thread", store.commits.isEmpty())
+        assertTrue(v.state.value.savingSelection)
+        assertFalse("no restart before the choice is on disk", v.state.value.restartPromptVisible)
+        main.dispatcher.scheduler.advanceUntilIdle()
+        assertEquals(listOf(DriverManagerViewModel.KEY_ACTIVE to "user-import-1"), store.commits)
+        assertFalse(v.state.value.savingSelection)
+        assertTrue(v.state.value.restartPromptVisible)
+    }
+
+    @Test
+    fun quickSuccessiveChoicesLeaveTheNewestOnDisk() {
+        val store = CommitRecordingStore()
+        val io = StandardTestDispatcher(main.dispatcher.scheduler)
+        val v = vm(store = store, io = io)
+        v.importZip(FakeZip("one".toByteArray()))
+        main.dispatcher.scheduler.advanceUntilIdle()
+        v.activateConfirmed("user-import-1")
+        v.selectDeviceDriver()
+        main.dispatcher.scheduler.advanceUntilIdle()
+        assertNull(store.getString(DriverManagerViewModel.KEY_ACTIVE))
+        assertFalse(v.state.value.savingSelection)
+    }
+
+    @Test
+    fun aFailedCommitIsLoggedAndSurfacedAndOffersNoRestart() {
+        val store = CommitRecordingStore().apply { failCommits = true }
+        val logged = mutableListOf<String>()
+        val v = vm(store = store, log = { logged += it })
+        v.importZip(FakeZip("one".toByteArray()))
+        v.activateConfirmed("user-import-1")
+        assertEquals(DriverManagerViewModel.SAVE_FAILED_MESSAGE, v.state.value.message)
+        assertFalse(v.state.value.restartPromptVisible)
+        assertFalse(v.state.value.savingSelection)
+        assertEquals(1, logged.size)
+        assertTrue(logged.single(), logged.single().contains(DriverManagerViewModel.KEY_ACTIVE))
+    }
+
+    // ---- AppSec L6 and ALREADY_INITIALIZED ----
+
+    @Test
+    fun aRejectedDriverThatWasOpenedPromptsARestartForACleanSession() {
+        val v = vm()
+        startup.value = DriverStartup.Failed("user-import-1", XeStatus.DRIVER_LOAD_FAILED, "not Turnip", null, driverMapped = true)
+        assertTrue(v.state.value.restartPromptVisible)
+        assertEquals(RestartReason.RejectedDriverMapped, v.state.value.restartReason)
+        v.dismissRestartPrompt()
+        assertFalse(v.state.value.restartPromptVisible)
+        assertEquals(RestartReason.DriverChange, v.state.value.restartReason)
+    }
+
+    @Test
+    fun aRefusedOpenDoesNotPromptARestart() {
+        val v = vm()
+        startup.value = DriverStartup.Failed("user-import-1", XeStatus.DRIVER_LOAD_FAILED, "refused", null)
+        assertFalse(v.state.value.restartPromptVisible)
+    }
+
+    @Test
+    fun aNotVerifiedStartKeepsTheSelectionAndAsksForARestartWithoutARollback() {
+        val store = InMemoryKeyValueStore().apply { putString(DriverManagerViewModel.KEY_ACTIVE, "user-import-1") }
+        val bridge = FakeDriverBridge()
+        val v = vm(bridge = bridge, store = store)
+        v.importZip(FakeZip("one".toByteArray()))
+        val reason = com.xenia.fold7.nativebridge.RuntimeLifecycle.notVerifiedMessage("user-import-1")
+        startup.value = DriverStartup.NotVerified("user-import-1", reason)
+        val s = v.state.value
+        assertEquals("user-import-1", s.selectedDriverId)
+        assertEquals("user-import-1", s.registry.activeId)
+        assertNull("not loaded in this process", s.sessionDriverId)
+        assertTrue(s.needsRestart)
+        assertEquals(reason, s.notVerifiedReason)
+        assertNull(s.registry.lastRollback)
+        assertNull(s.registry.lastKnownGoodId)
+        assertFalse(s.turnipActive)
     }
 }

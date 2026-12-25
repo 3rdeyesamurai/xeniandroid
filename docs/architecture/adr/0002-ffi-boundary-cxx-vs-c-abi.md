@@ -5,7 +5,7 @@
 - **Inputs:** `PRD.md` v0.1 (`NG-10`, `NFR-3`, `GATE-C7`), `FIRM-EXECUTION-PLAN.md`
 
 ## Context
-Xenia Core is C++20 while all 12 Android runtime and hot-path crates live in Rust (`emulator-core/src/main/rust/`). We must choose an FFI mechanism that:
+Xenia Core is C++20 while all Android runtime and hot-path crates (12 at Gate 1; 14 after ADR-0005 amendment 1) live in Rust (`emulator-core/src/main/rust/`). We must choose an FFI mechanism that:
 1. Prevents type drift between C++ and Rust for structured control-plane calls.
 2. Imposes **zero** heap allocation, zero locks, zero exception-unwinding overhead, and async-signal safety on real-time/hot paths.
 3. Enforces the **< 200 LOC per C++ bridge** rule (`GATE-C7`) and **zero per-draw / per-instruction FFI crossings** (`NG-10`).

@@ -49,6 +49,9 @@ class MainActivity : ComponentActivity() {
         window.callback = object : Window.Callback by original {
             override fun dispatchKeyEvent(event: KeyEvent): Boolean =
                 container.gamepadRouter.onKey(event.keyCode, event.action, event.source, event.repeatCount) ||
+                    (container.gamepadRouter.enabled &&
+                        event.isFromSource(android.view.InputDevice.SOURCE_KEYBOARD) &&
+                        container.guestUiInput.onKey(event)) ||
                     original.dispatchKeyEvent(event)
 
             override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
@@ -68,8 +71,14 @@ class MainActivity : ComponentActivity() {
         if (!container.nativeBlocked) container.titlePauser.onActivityStarted()
     }
 
+    override fun onPause() {
+        container.pgoHook.onPause()
+        super.onPause()
+    }
+
     override fun onStop() {
         if (!container.nativeBlocked) container.titlePauser.onActivityStopped()
+        container.pgoHook.onStop()
         super.onStop()
     }
 

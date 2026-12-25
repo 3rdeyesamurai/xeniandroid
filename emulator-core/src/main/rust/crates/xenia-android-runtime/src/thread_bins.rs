@@ -13,7 +13,9 @@
 #![cfg_attr(not(any(target_os = "android", target_os = "linux")), allow(dead_code))]
 
 use std::collections::HashMap;
-use std::sync::{Mutex, PoisonError};
+use std::sync::Mutex;
+#[cfg(any(target_os = "android", target_os = "linux"))]
+use std::sync::PoisonError;
 use std::time::Instant;
 
 /// A service thread busier than this share of one core (per mille, over one scan) is released to
@@ -155,10 +157,7 @@ fn enabled() -> bool {
     let mut value = [0 as core::ffi::c_char; 92];
     // SAFETY: the name ends in NUL and `value` holds `PROP_VALUE_MAX` bytes, the most written.
     let len = unsafe {
-        sys::__system_property_get(
-            b"debug.xf7.thread_bins\0".as_ptr().cast(),
-            value.as_mut_ptr(),
-        )
+        sys::__system_property_get(c"debug.xf7.thread_bins".as_ptr(), value.as_mut_ptr())
     };
     !(len == 1 && value[0] == b'0' as core::ffi::c_char)
 }

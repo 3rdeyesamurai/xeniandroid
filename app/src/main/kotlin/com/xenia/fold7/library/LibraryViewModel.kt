@@ -6,7 +6,9 @@ import com.xenia.fold7.emulation.LaunchOutcome
 import com.xenia.fold7.emulation.TitleLauncher
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -23,6 +25,8 @@ data class LibraryUiState(
     val message: String? = null,
     /** One-shot: set when native accepted a launch; the shell opens the emulation screen, then calls [LibraryViewModel.consumeLaunch]. */
     val openEmulation: Boolean = false,
+    /** False until start-up has decided the Vulkan driver; Launch stays disabled until then. */
+    val launchReady: Boolean = true,
 )
 
 class LibraryViewModel(
@@ -33,6 +37,8 @@ class LibraryViewModel(
     private val launcher: TitleLauncher? = null,
     /** The app's own `games` folder under the external files dir, listed besides the SAF folders. */
     private val localGamesDir: File? = null,
+    /** Whether start-up has decided the Vulkan driver (`RuntimeLifecycle.driverStartup != null`). */
+    driverReady: Flow<Boolean> = flowOf(true),
 ) : ViewModel() {
     private val _state = MutableStateFlow(LibraryUiState(folders = permissions.persistedTrees()))
     val state: StateFlow<LibraryUiState> = _state.asStateFlow()
@@ -42,6 +48,7 @@ class LibraryViewModel(
 
     init {
         rescan()
+        viewModelScope.launch { driverReady.collect { ready -> _state.update { it.copy(launchReady = ready) } } }
     }
 
     /** Result of the picker. A null URI means the user cancelled. */
@@ -115,6 +122,7 @@ class LibraryViewModel(
      */
     fun launchTitle(title: TitleEntry) {
         val l = launcher ?: return _state.update { it.copy(message = "Native runtime is not available in this build") }
+        if (!l.isDriverReady()) return _state.update { it.copy(message = TitleLauncher.DRIVER_NOT_READY_MESSAGE) }
         if (!beginHandoff(title)) return
         viewModelScope.launch {
             try {

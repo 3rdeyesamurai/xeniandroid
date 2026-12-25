@@ -37,6 +37,7 @@
 #include "xenia/base/threading.h"
 #include "xenia/config.h"
 #include "xenia/emulator.h"
+#include "xenia/gpu/command_processor.h"
 #include "xenia/gpu/gpu_flags.h"
 #include "xenia/gpu/graphics_system.h"
 #include "xenia/gpu/vulkan/vulkan_graphics_system.h"
@@ -54,6 +55,9 @@ DECLARE_uint32(internal_display_resolution_x);
 DECLARE_uint32(internal_display_resolution_y);
 
 namespace fold7 {
+
+// host_vulkan_probe.cc
+int32_t ProbeVulkanDriver(XeVulkanDriverInfo* out, std::string* error);
 
 using xe::X_STATUS;
 
@@ -95,11 +99,36 @@ struct Host {
   // flag above is cleared, so the list is never read after the kernel goes.
   std::mutex sweep_mutex;
 
+  // Graphics lifetime gate, separate from the presenter wiring above: true
+  // from the moment the emulator's graphics system exists until a path that
+  // destroys it (RetireGraphics) runs. Written only under
+  // `graphics_life_mutex`, which the cache worker holds for a whole save, so
+  // destruction waits for an in-flight save and nothing else does. A title
+  // that ended by itself keeps its graphics system, so saves still work.
+  std::mutex graphics_life_mutex;
+  std::atomic<bool> graphics_alive{false};
+
+  // Driver pipeline cache saves (xe_host_save_pipeline_cache). Guarded by
+  // `cache_mutex`; the worker starts on the first request. `requested` counts
+  // queued saves, `completed` is the newest one finished and `cache_result`
+  // its status.
+  std::mutex cache_mutex;
+  std::condition_variable cache_cv;
+  std::condition_variable cache_done_cv;
+  bool cache_pending = false;
+  bool cache_running = false;
+  uint64_t cache_requested = 0;
+  uint64_t cache_completed = 0;
+  int32_t cache_result = XE_STATUS_OK;
+  std::thread cache_thread;
+
   // Lifecycle. `guest_started` becomes true just before LaunchPath and means
   // the process has to be restarted before the next launch.
   std::mutex mutex;
   uint8_t state = XE_HOST_STATE_IDLE;
   bool guest_started = false;
+  // A Vulkan driver probe is running; a launch is refused meanwhile.
+  bool probing = false;
   std::string error;
 
   // Pause. `want_paused` is set under `mutex`; the pause worker moves the
@@ -121,6 +150,9 @@ struct Host {
   std::atomic<uint64_t> frame_count{0};
   std::atomic<uint32_t> fps_milli{0};
   std::atomic<uint32_t> title_id{0};
+  // 1 while a guest dialog has an ImGui text field focused. Written on the UI
+  // thread after paint and after dialog input; read from any thread.
+  std::atomic<uint8_t> ui_wants_text{0};
 
   // UI thread only.
   uint32_t last_raw_frame = 0;
@@ -195,6 +227,21 @@ std::string LaunchFailureMessage(X_STATUS status) {
   std::snprintf(code, sizeof(code), " (status %08X)",
                 static_cast<unsigned>(status));
   return message + code;
+}
+
+// Emulator thread, after the graphics system was (re)created.
+void MarkGraphicsAlive(Host& h) {
+  std::lock_guard<std::mutex> life(h.graphics_life_mutex);
+  h.graphics_alive.store(h.emulator && h.emulator->graphics_system(),
+                         std::memory_order_release);
+}
+
+// Every path that destroys the graphics system calls this first. It waits for
+// a save in flight, at most one save's duration (reading the cache plus one
+// file write and fsync).
+void RetireGraphics(Host& h) {
+  std::lock_guard<std::mutex> life(h.graphics_life_mutex);
+  h.graphics_alive.store(false, std::memory_order_release);
 }
 
 // UI thread. Detaches the title's presenter from the window and releases the
@@ -320,6 +367,7 @@ bool BeginGuest(Host& h) {
 void AbandonLaunch(Host& h) {
   DetachPresenterSynchronous(h);
   // The graphics and audio systems were built under this attempt's cvars.
+  RetireGraphics(h);
   h.emulator->ShutdownSubsystems();
   std::lock_guard<std::mutex> lock(h.mutex);
   if (h.state == XE_HOST_STATE_STOPPING && !h.guest_started) {
@@ -334,6 +382,8 @@ void RegisterEmulatorListeners(Host& h) {
   xe::Emulator& emulator = *h.emulator;
   emulator.on_launch.AddListener(
       [&h](uint32_t /*title_id*/, const std::string_view /*title_name*/) {
+        // A relaunch built a new graphics system.
+        MarkGraphicsAlive(h);
         h.context->CallInUIThread([&h] {
           uint8_t state;
           {
@@ -354,6 +404,7 @@ void RegisterEmulatorListeners(Host& h) {
     });
   });
   emulator.on_before_shutdown.AddListener([&h] {
+    RetireGraphics(h);
     h.context->CallInUIThreadSynchronous([&h] {
       DetachPresenterWiring(h);
       if (h.imgui_drawer) {
@@ -393,6 +444,7 @@ void RunLaunch(Host& h, const std::string& path, bool reload_config) {
   if (h.setup != Host::Setup::kDone) {
     if (h.setup == Host::Setup::kAttempted) {
       // An earlier Setup failed part-way; start it from nothing.
+      RetireGraphics(h);
       emulator.Shutdown();
     }
     h.setup = Host::Setup::kAttempted;
@@ -440,6 +492,7 @@ void RunLaunch(Host& h, const std::string& path, bool reload_config) {
     }
     const X_STATUS status = emulator.SetupSubsystems();
     if (XFAILED(status)) {
+      RetireGraphics(h);
       emulator.ShutdownSubsystems();
       Fail(h, WithStatus("Graphics and audio setup failed", status));
       return;
@@ -449,10 +502,12 @@ void RunLaunch(Host& h, const std::string& path, bool reload_config) {
       emulator.graphics_system() ? emulator.graphics_system()->presenter()
                                  : nullptr;
   if (!presenter) {
+    RetireGraphics(h);
     emulator.ShutdownSubsystems();
     Fail(h, "The graphics system has no presenter");
     return;
   }
+  MarkGraphicsAlive(h);
   h.context->CallInUIThreadSynchronous([&h] { AttachPresenterWiring(h); });
 
   if (!BeginGuest(h)) {
@@ -520,8 +575,17 @@ void EmulatorMain(Host* h, std::string path, bool reload_config) {
   }
 }
 
-// Every 500 ms on the UI thread.
+// UI thread. WantTextInput is valid after the last ImGui frame.
+void RefreshUiInputFlags(Host& h) {
+  uint8_t wants = 0;
+  if (h.imgui_drawer && h.imgui_drawer->HasOpenDialogs()) {
+    wants = h.imgui_drawer->GetIO().WantTextInput ? 1 : 0;
+  }
+  h.ui_wants_text.store(wants, std::memory_order_release);
+}
+
 void Tick(Host& h) {
+  RefreshUiInputFlags(h);
   uint8_t state;
   {
     std::lock_guard<std::mutex> lock(h.mutex);
@@ -697,10 +761,84 @@ void PauseWorkerMain(Host* host) {
   }
 }
 
+// Cache worker. Holding `graphics_life_mutex` keeps the graphics system alive
+// (see RetireGraphics); presenter wiring, the pause sweep and surface changes
+// never wait on it. A command processor already shut down by ResetTitle is
+// safe: P20 then finds no cache and returns false.
+int32_t SaveDriverPipelineCacheNow(Host& h) {
+  std::lock_guard<std::mutex> life(h.graphics_life_mutex);
+  if (!h.graphics_alive.load(std::memory_order_acquire) || !h.emulator) {
+    return XE_STATUS_NOT_INITIALIZED;
+  }
+  xe::gpu::GraphicsSystem* graphics = h.emulator->graphics_system();
+  xe::gpu::CommandProcessor* processor =
+      graphics ? graphics->command_processor() : nullptr;
+  if (!processor) {
+    return XE_STATUS_NOT_INITIALIZED;
+  }
+  if (!processor->SaveDriverPipelineCache()) {
+    XELOGW("The driver pipeline cache was not saved (no cache yet or a write "
+           "error)");
+    return XE_STATUS_IO_ERROR;
+  }
+  return XE_STATUS_OK;
+}
+
+void CacheWorkerMain(Host* host) {
+  Host& h = *host;
+  xe::threading::set_name("Host Cache Save");
+  std::unique_lock<std::mutex> lock(h.cache_mutex);
+  while (true) {
+    h.cache_cv.wait(lock, [&h] { return h.cache_pending; });
+    h.cache_pending = false;
+    h.cache_running = true;
+    const uint64_t seq = h.cache_requested;
+    lock.unlock();
+    int32_t result = XE_STATUS_IO_ERROR;
+    try {
+      result = SaveDriverPipelineCacheNow(h);
+    } catch (...) {
+      XELOGW("Saving the driver pipeline cache threw; the save is dropped");
+    }
+    lock.lock();
+    h.cache_running = false;
+    h.cache_completed = seq;
+    h.cache_result = result;
+    h.cache_done_cv.notify_all();
+  }
+}
+
+int32_t RequestPipelineCacheSave(Host& h, uint32_t timeout_ms) {
+  std::unique_lock<std::mutex> lock(h.cache_mutex);
+  if (!h.cache_thread.joinable()) {
+    h.cache_thread = std::thread(CacheWorkerMain, &h);
+  }
+  if (timeout_ms == 0 && (h.cache_pending || h.cache_running)) {
+    return XE_STATUS_OK;
+  }
+  if (!h.cache_pending) {
+    ++h.cache_requested;
+    h.cache_pending = true;
+    h.cache_cv.notify_one();
+  }
+  if (timeout_ms == 0) {
+    return XE_STATUS_OK;
+  }
+  const uint64_t seq = h.cache_requested;
+  if (!h.cache_done_cv.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                                [&h, seq] { return h.cache_completed >= seq; })) {
+    XELOGW("The driver pipeline cache save did not finish within {} ms",
+           timeout_ms);
+    return XE_STATUS_IO_ERROR;
+  }
+  return h.cache_result;
+}
+
 void UiThreadMain(Host* h, std::promise<void>* ready) {
   xe::threading::set_name("Host UI");
   h->context = new HostAppContext();
   h->window = new HostWindow(*h->context);
+  h->window->SetAfterPaint([h] { RefreshUiInputFlags(*h); });
   h->window->Open();
   ready->set_value();
   h->context->RunLoop(kTickPeriod, [h] { Tick(*h); });
@@ -736,7 +874,8 @@ int32_t LaunchChecked(Host& h, const std::string& path,
   }
   {
     std::lock_guard<std::mutex> lock(h.mutex);
-    if (h.state != XE_HOST_STATE_IDLE && h.state != XE_HOST_STATE_FAILED) {
+    if ((h.state != XE_HOST_STATE_IDLE && h.state != XE_HOST_STATE_FAILED) ||
+        h.probing) {
       return XE_STATUS_ALREADY_INITIALIZED;
     }
     h.state = XE_HOST_STATE_BOOTING;
@@ -910,6 +1049,126 @@ size_t xe_host_last_error(char* out_utf8, size_t cap) {
     out_utf8[n] = '\0';
   }
   return h.error.size();
+}
+
+int32_t xe_host_probe_vulkan(XeVulkanDriverInfo* out_info) {
+  if (!out_info) {
+    return XE_STATUS_INVALID_ARG;
+  }
+  *out_info = XeVulkanDriverInfo{};
+  Host& h = H();
+  {
+    std::lock_guard<std::mutex> lock(h.mutex);
+    // Only before any guest: a BOOTING or PAUSED title owns the Vulkan driver,
+    // and once a guest has started the process must restart first.
+    const bool idle = h.state == XE_HOST_STATE_IDLE ||
+                      h.state == XE_HOST_STATE_FAILED;
+    if (!idle || h.guest_started || h.probing) {
+      return XE_STATUS_ALREADY_INITIALIZED;
+    }
+    // Closes the window between this check and the instance: a launch is
+    // refused until the probe has destroyed it.
+    h.probing = true;
+  }
+  std::string error;
+  int32_t status = XE_STATUS_DRIVER_LOAD_FAILED;
+  try {
+    status = fold7::ProbeVulkanDriver(out_info, &error);
+  } catch (...) {
+    error = "the Vulkan driver probe failed with an exception";
+  }
+  {
+    std::lock_guard<std::mutex> lock(h.mutex);
+    h.probing = false;
+  }
+  if (status != XE_STATUS_OK) {
+    *out_info = XeVulkanDriverInfo{};
+    fold7::SetError(h, error);
+  }
+  return status;
+}
+
+int32_t QueueUiInput(const std::function<void(fold7::HostWindow&)>& fn) {
+  fold7::Host& h = fold7::H();
+  if (!h.started.load() || !h.context || !h.window) {
+    return XE_STATUS_NOT_INITIALIZED;
+  }
+  const bool queued = h.context->CallInUIThreadDeferred([&h, fn] {
+    fn(*h.window);
+    fold7::RefreshUiInputFlags(h);
+  });
+  return queued ? XE_STATUS_OK : XE_STATUS_NOT_INITIALIZED;
+}
+
+int32_t xe_host_ui_touch(uint32_t pointer_id, uint8_t action, float x,
+                         float y) {
+  xe::ui::TouchEvent::Action touch_action;
+  switch (action) {
+    case 0:
+      touch_action = xe::ui::TouchEvent::Action::kDown;
+      break;
+    case 1:
+      touch_action = xe::ui::TouchEvent::Action::kUp;
+      break;
+    case 2:
+      touch_action = xe::ui::TouchEvent::Action::kCancel;
+      break;
+    case 3:
+      touch_action = xe::ui::TouchEvent::Action::kMove;
+      break;
+    default:
+      return XE_STATUS_INVALID_ARG;
+  }
+  return QueueUiInput([pointer_id, touch_action, x, y](fold7::HostWindow& w) {
+    w.DispatchTouch(pointer_id, touch_action, x, y);
+  });
+}
+
+int32_t xe_host_ui_key(uint16_t virtual_key, uint8_t down) {
+  if (virtual_key == 0) {
+    return XE_STATUS_INVALID_ARG;
+  }
+  return QueueUiInput([virtual_key, down](fold7::HostWindow& w) {
+    w.DispatchKey(static_cast<xe::ui::VirtualKey>(virtual_key), down != 0);
+  });
+}
+
+int32_t xe_host_ui_char(uint16_t utf16) {
+  if (utf16 == 0) {
+    return XE_STATUS_INVALID_ARG;
+  }
+  return QueueUiInput(
+      [utf16](fold7::HostWindow& w) { w.DispatchChar(utf16); });
+}
+
+int32_t xe_host_ui_wants_text(uint8_t* out_wants) {
+  if (!out_wants) {
+    return XE_STATUS_INVALID_ARG;
+  }
+  fold7::Host& h = fold7::H();
+  if (!h.started.load()) {
+    *out_wants = 0;
+    return XE_STATUS_NOT_INITIALIZED;
+  }
+  *out_wants = h.ui_wants_text.load(std::memory_order_acquire);
+  return XE_STATUS_OK;
+}
+
+int32_t xe_host_save_pipeline_cache(uint32_t timeout_ms) {
+  Host& h = H();
+  // A lock-free first look: the frame path must not wait behind a save that
+  // holds graphics_life_mutex. The worker checks again under that mutex.
+  // Stop budget: the runtime passes 1500 and this call returns within it; a
+  // save still running then delays only the graphics system's destruction.
+  if (!h.started.load() || !h.graphics_alive.load(std::memory_order_acquire)) {
+    return XE_STATUS_NOT_INITIALIZED;
+  }
+  try {
+    return fold7::RequestPipelineCacheSave(h, timeout_ms);
+  } catch (...) {
+    XELOGW("The driver pipeline cache save could not be requested");
+    return XE_STATUS_IO_ERROR;
+  }
 }
 
 }  // extern "C"

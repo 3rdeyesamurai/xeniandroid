@@ -1,14 +1,19 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(clippy::all, clippy::pedantic)]
 
+pub mod adrenotools;
 pub mod inflate;
+pub mod meta_json;
 pub mod sha256;
 pub mod zip_safe;
 
-use core::ffi::{c_char, c_int, c_void};
+use core::ffi::c_void;
+#[cfg(unix)]
+use core::ffi::{c_char, c_int};
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::collections::BTreeMap;
+#[cfg(all(unix, not(target_os = "android")))]
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::Write as _;
@@ -18,7 +23,7 @@ use std::sync::{Mutex, OnceLock, RwLock};
 pub use sha256::{sha256_bytes, sha256_hex};
 pub use zip_safe::{
     crc32_ieee, extract_driver_zip, is_safe_so_basename, is_safe_zip_member_path,
-    is_valid_aarch64_elf,
+    is_valid_aarch64_elf, sanitize_display,
 };
 
 /// Security limits from `docs/architecture/contracts/driver-manifest.schema.json`.
@@ -35,6 +40,42 @@ pub const STATUS_DRIVER_ELF_INVALID: i32 = -10;
 pub const STATUS_DRIVER_LOAD_FAILED: i32 = -11;
 
 const REGISTRY_FILENAME: &str = ".driver-registry.json";
+/// Hex digits of the package SHA-256 in a user driver id: 128 bits.
+const USER_ID_HEX_DIGITS: usize = 32;
+
+include!(concat!(env!("OUT_DIR"), "/pinned_digests.rs"));
+
+/// True when the APK's driver manifest pins the package with SHA-256 `sha` (lower-case hex).
+fn is_app_pinned(sha: &str) -> bool {
+    #[cfg(test)]
+    if test_pins::contains(sha) {
+        return true;
+    }
+    PINNED_ZIP_SHA256.contains(&sha)
+}
+
+/// Packages the tests treat as pinned in addition to the manifest's.
+#[cfg(test)]
+pub(crate) mod test_pins {
+    use std::sync::Mutex;
+
+    static EXTRA: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    pub fn allow(sha: &str) {
+        EXTRA
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(sha.to_ascii_lowercase());
+    }
+
+    pub fn contains(sha: &str) -> bool {
+        EXTRA
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|s| s == sha)
+    }
+}
 
 /// Process-wide atomic flag for `TU_DEBUG=sysmem` fallback (`FR-DRV-4`, `CR-m7`).
 /// Avoids POSIX-undefined multithreaded `setenv`/`unsetenv` mutations of `environ`.
@@ -103,6 +144,9 @@ pub struct DriverInfo {
     pub mesa_commit: String,
     pub entry_library_name: String,
     pub entry_library_path: PathBuf,
+    /// SHA-256 of the entry library recorded at import; `None` for a registry line written by an
+    /// older build, which cannot be opened until the package is imported again.
+    pub library_sha256: Option<String>,
     /// Root extraction directory for this driver (`AS-6`: ensures clean removal in `delete`).
     pub driver_dir: PathBuf,
     pub status: DriverVerifyStatus,
@@ -117,6 +161,12 @@ pub struct DriverManager {
     last_known_good_id: Option<String>,
     tu_debug_sysmem: bool,
     registry_root: Option<PathBuf>,
+    /// Driver whose library this process has mapped; never unmapped before the process ends.
+    loaded_driver_id: Option<String>,
+}
+
+fn loaded_reason(driver_id: &str) -> String {
+    format!("driver {driver_id} is loaded in this process; restart the app first")
 }
 
 impl DriverManager {
@@ -128,7 +178,20 @@ impl DriverManager {
             last_known_good_id: None,
             tu_debug_sysmem: false,
             registry_root: None,
+            loaded_driver_id: None,
         }
+    }
+
+    /// True when this process has mapped `driver_id`'s library.
+    #[must_use]
+    pub fn is_loaded(&self, driver_id: &str) -> bool {
+        self.loaded_driver_id.as_deref() == Some(driver_id)
+    }
+
+    /// Makes the device's own driver the active one (ADR-0013 decision 3.4) and persists it.
+    pub fn rollback_to_device_driver(&mut self) {
+        self.active_driver_id = None;
+        self.persist_registry();
     }
 
     /// Loads persisted driver registry state from `extract_root/.driver-registry.json` (`QA M-3`).
@@ -194,11 +257,17 @@ impl DriverManager {
         }
     }
 
-    /// Imports and verifies a Turnip ZIP package from raw bytes into `extract_root/<driver_id>/`.
+    /// Imports and checks a Turnip ZIP package from raw bytes into `extract_root/<driver_id>/`.
+    /// The import never changes the active driver.
     ///
-    /// - If `expected_sha256` is `Some(hex)` (non-empty): MUST be a valid 64-hex SHA-256 matching
-    ///   the archive (`AS-4`: no sentinel bypass).
-    /// - If `expected_sha256` is `None` (or empty): user-imported ZIP -> `DriverVerifyStatus::Unverified`.
+    /// - `manifest_pinned`: the APK's own bundled package, pinned by its asset manifest.
+    ///   `expected_sha256` is required and must match, and the archive's digest must be one the
+    ///   manifest compiled into this build pins (`PINNED_ZIP_SHA256`); the driver is `Verified`
+    ///   and bundled. This is the only way a driver becomes `Verified`.
+    /// - Otherwise a user package: an `expected_sha256` the user typed only blocks a mismatch; the
+    ///   driver is `Unverified` either way. Its id must not belong to a different package.
+    ///
+    /// A non-empty `expected_sha256` must be 64 hex digits equal to the archive's (`AS-4`).
     #[allow(clippy::missing_errors_doc, clippy::too_many_arguments)]
     pub fn import_zip_bytes(
         &mut self,
@@ -208,38 +277,65 @@ impl DriverManager {
         driver_id_hint: Option<&str>,
         display_name_hint: Option<&str>,
         mesa_commit: &str,
-        is_bundled: bool,
+        manifest_pinned: bool,
     ) -> Result<DriverInfo, DriverError> {
         self.ensure_loaded_from_root(extract_root);
 
         let actual_sha = sha256_hex(zip_bytes);
-        let status = match expected_sha256.filter(|s| !s.is_empty()) {
-            Some(expected) => {
-                if is_valid_sha256_hex(expected) && expected.eq_ignore_ascii_case(&actual_sha) {
-                    DriverVerifyStatus::Verified
-                } else {
-                    return Err(DriverError::ShaMismatch);
-                }
+        match expected_sha256.filter(|s| !s.is_empty()) {
+            Some(expected)
+                if is_valid_sha256_hex(expected) && expected.eq_ignore_ascii_case(&actual_sha) => {}
+            Some(_) => {
+                record_load_error("the package does not match the expected SHA-256".to_owned());
+                return Err(DriverError::ShaMismatch);
             }
-            None => DriverVerifyStatus::Unverified,
+            None if manifest_pinned => {
+                record_load_error("a pinned package needs its manifest SHA-256".to_owned());
+                return Err(DriverError::ShaMismatch);
+            }
+            None => {}
+        }
+        // The caller's flag alone is not trusted: the digest must be one this build pins.
+        if manifest_pinned && !is_app_pinned(&actual_sha) {
+            record_load_error("the package is not one this app's driver manifest pins".to_owned());
+            return Err(DriverError::ShaMismatch);
+        }
+        let status = if manifest_pinned {
+            DriverVerifyStatus::Verified
+        } else {
+            DriverVerifyStatus::Unverified
         };
 
         let driver_id = match driver_id_hint.filter(|s| !s.is_empty()) {
             Some(id) if is_safe_driver_id(id) => id.to_owned(),
             Some(_) => return Err(DriverError::InvalidArg),
-            None => format!("user-turnip-{}", &actual_sha[..12]),
+            None => format!("user-turnip-{}", &actual_sha[..USER_ID_HEX_DIGITS]),
         };
 
         let dest_dir = extract_root.join(&driver_id);
         if dest_dir.parent() != Some(extract_root) {
             return Err(DriverError::InvalidArg);
         }
+        if self.is_loaded(&driver_id) {
+            record_load_error(loaded_reason(&driver_id));
+            return Err(DriverError::InvalidArg);
+        }
+        if let Some(existing) = self.drivers.get(&driver_id) {
+            // An app update may replace its own pinned package; a user package never replaces
+            // another one silently.
+            if !manifest_pinned && !existing.sha256_hex.eq_ignore_ascii_case(&actual_sha) {
+                record_load_error(format!(
+                    "driver {driver_id} is already installed from a different package; delete it first"
+                ));
+                return Err(DriverError::InvalidArg);
+            }
+        }
 
         let extracted = extract_driver_zip(zip_bytes, &dest_dir)?;
 
         let display_name = display_name_hint
+            .map(sanitize_display)
             .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
             .or_else(|| {
                 extracted.meta_name.clone().map(|n| {
                     if let Some(ref ver) = extracted.meta_driver_version {
@@ -258,16 +354,14 @@ impl DriverManager {
             mesa_commit: mesa_commit.to_owned(),
             entry_library_name: extracted.entry_library_name,
             entry_library_path: extracted.entry_library_path,
+            library_sha256: Some(extracted.library_sha256),
             driver_dir: dest_dir,
             status,
-            is_bundled,
+            is_bundled: manifest_pinned,
         };
 
         self.drivers.insert(driver_id.clone(), info.clone());
-        if self.active_driver_id.is_none() {
-            self.active_driver_id = Some(driver_id.clone());
-        }
-        if is_bundled && self.last_known_good_id.is_none() {
+        if manifest_pinned && self.last_known_good_id.is_none() {
             self.last_known_good_id = Some(driver_id);
         }
         self.persist_registry();
@@ -320,6 +414,10 @@ impl DriverManager {
         if info.is_bundled {
             return Err(DriverError::InvalidArg);
         }
+        if self.is_loaded(driver_id) {
+            record_load_error(loaded_reason(driver_id));
+            return Err(DriverError::InvalidArg);
+        }
         let dir = info.driver_dir.clone();
         // Defense-in-depth: never remove a directory outside registry_root.
         let safe_to_remove = self
@@ -331,14 +429,18 @@ impl DriverManager {
             let _ = fs::remove_dir_all(dir);
         }
         if self.active_driver_id.as_deref() == Some(driver_id) {
-            self.active_driver_id = self.last_known_good_id.clone();
+            self.active_driver_id = None;
+        }
+        if self.last_known_good_id.as_deref() == Some(driver_id) {
+            self.last_known_good_id = None;
         }
         self.persist_registry();
         Ok(())
     }
 
-    /// Resolves the driver to open, records `TU_DEBUG=sysmem` toggle atomically, and invokes `loader`.
-    /// On failure, rolls back `active_driver_id` to `last_known_good_id`.
+    /// Resolves the driver to open, records `TU_DEBUG=sysmem` toggle atomically, re-checks the
+    /// library digest recorded at import, and invokes `loader`. On any failure the device's own
+    /// driver becomes active (ADR-0013 decision 3.4); `last_known_good_id` is information only.
     #[allow(clippy::missing_errors_doc)]
     pub fn open_with_loader<F>(
         &mut self,
@@ -347,7 +449,27 @@ impl DriverManager {
         loader: F,
     ) -> Result<*mut c_void, DriverError>
     where
-        F: FnOnce(&Path) -> Result<*mut c_void, DriverError>,
+        F: FnOnce(&DriverInfo) -> Result<*mut c_void, DriverError>,
+    {
+        let result = self.open_checked(driver_id, enable_sysmem_fallback, loader);
+        match &result {
+            Ok(_) => {
+                self.loaded_driver_id.clone_from(&self.active_driver_id);
+                self.persist_registry();
+            }
+            Err(_) => self.rollback_to_device_driver(),
+        }
+        result
+    }
+
+    fn open_checked<F>(
+        &mut self,
+        driver_id: &str,
+        enable_sysmem_fallback: bool,
+        loader: F,
+    ) -> Result<*mut c_void, DriverError>
+    where
+        F: FnOnce(&DriverInfo) -> Result<*mut c_void, DriverError>,
     {
         let target_id = if driver_id.is_empty() {
             self.active_driver_id
@@ -357,35 +479,27 @@ impl DriverManager {
             driver_id.to_owned()
         };
 
-        let info = self
-            .drivers
-            .get(&target_id)
-            .ok_or(DriverError::InvalidArg)?
-            .clone();
+        let Some(info) = self.drivers.get(&target_id).cloned() else {
+            record_load_error(format!("driver {target_id} is not installed"));
+            return Err(DriverError::InvalidArg);
+        };
         if info.status == DriverVerifyStatus::Mismatch {
+            record_load_error(format!(
+                "driver {target_id} does not match its expected SHA-256"
+            ));
             return Err(DriverError::ShaMismatch);
         }
+        verify_library_digest(&info)?;
 
         self.tu_debug_sysmem = enable_sysmem_fallback;
         apply_tu_debug_env(enable_sysmem_fallback);
 
-        match loader(&info.entry_library_path) {
-            Ok(handle) => {
-                self.active_driver_id = Some(target_id.clone());
-                if info.status == DriverVerifyStatus::Verified {
-                    self.last_known_good_id = Some(target_id);
-                }
-                self.persist_registry();
-                Ok(handle)
-            }
-            Err(err) => {
-                if let Some(lkg) = self.last_known_good_id.clone() {
-                    self.active_driver_id = Some(lkg);
-                    self.persist_registry();
-                }
-                Err(err)
-            }
+        let handle = loader(&info)?;
+        self.active_driver_id = Some(target_id.clone());
+        if info.status == DriverVerifyStatus::Verified {
+            self.last_known_good_id = Some(target_id);
         }
+        Ok(handle)
     }
 
     /// Serializes installed drivers to a JSON array for `xe_driver_list`.
@@ -399,7 +513,7 @@ impl DriverManager {
             let active = self.active_driver_id.as_deref() == Some(d.driver_id.as_str());
             let _ = write!(
                 out,
-                "{{\"driver_id\":\"{}\",\"display_name\":\"{}\",\"sha256\":\"{}\",\"mesa_commit\":\"{}\",\"library\":\"{}\",\"status\":\"{}\",\"bundled\":{},\"active\":{}}}",
+                "{{\"driver_id\":\"{}\",\"display_name\":\"{}\",\"sha256\":\"{}\",\"mesa_commit\":\"{}\",\"library\":\"{}\",\"status\":\"{}\",\"bundled\":{},\"active\":{},\"loaded\":{}}}",
                 escape_json(&d.driver_id),
                 escape_json(&d.display_name),
                 escape_json(&d.sha256_hex),
@@ -408,6 +522,7 @@ impl DriverManager {
                 d.status.as_str(),
                 d.is_bundled,
                 active,
+                self.is_loaded(&d.driver_id),
             );
         }
         out.push(']');
@@ -442,6 +557,36 @@ pub fn is_safe_driver_id(id: &str) -> bool {
 
 fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Re-reads the entry library and compares its SHA-256 with the digest recorded at import
+/// (ADR-0013 decision 2.2), recording the reason on failure.
+fn verify_library_digest(info: &DriverInfo) -> Result<(), DriverError> {
+    let name = &info.entry_library_name;
+    let Some(expected) = info.library_sha256.as_deref() else {
+        record_load_error(format!(
+            "driver {} was imported by an older version; import it again",
+            info.driver_id
+        ));
+        return Err(DriverError::LoadFailed);
+    };
+    let Ok(bytes) = fs::read(&info.entry_library_path) else {
+        record_load_error(format!("driver library {name} could not be read"));
+        return Err(DriverError::IoError);
+    };
+    if !is_valid_aarch64_elf(&bytes) {
+        record_load_error(format!(
+            "driver library {name} is not an arm64 shared library with 16 KiB aligned segments and a non-executable stack"
+        ));
+        return Err(DriverError::ElfInvalid);
+    }
+    if !sha256_hex(&bytes).eq_ignore_ascii_case(expected) {
+        record_load_error(format!(
+            "driver library {name} changed on disk since it was imported"
+        ));
+        return Err(DriverError::ShaMismatch);
+    }
+    Ok(())
 }
 
 /// Escapes all JSON-unsafe characters including ASCII control chars `< 0x20` (`CR-m4`, `AS-6`).
@@ -487,12 +632,13 @@ fn serialize_registry_text(
         let comma = if idx + 1 < drivers.len() { "," } else { "" };
         let _ = writeln!(
             out,
-            "    {{\"driver_id\":\"{}\",\"display_name\":\"{}\",\"sha256\":\"{}\",\"mesa_commit\":\"{}\",\"library\":\"{}\",\"status\":\"{}\",\"bundled\":{}}}{comma}",
+            "    {{\"driver_id\":\"{}\",\"display_name\":\"{}\",\"sha256\":\"{}\",\"mesa_commit\":\"{}\",\"library\":\"{}\",\"library_sha256\":\"{}\",\"status\":\"{}\",\"bundled\":{}}}{comma}",
             escape_json(&d.driver_id),
             escape_json(&d.display_name),
             escape_json(&d.sha256_hex),
             escape_json(&d.mesa_commit),
             escape_json(&d.entry_library_name),
+            escape_json(d.library_sha256.as_deref().unwrap_or("")),
             d.status.as_str(),
             d.is_bundled,
         );
@@ -583,10 +729,22 @@ fn parse_registry_text(
                 .unwrap_or_else(|| driver_id.clone());
             let sha256_hex = extract_json_str_field(trimmed, "sha256").unwrap_or_default();
             let mesa_commit = extract_json_str_field(trimmed, "mesa_commit").unwrap_or_default();
-            let status = extract_json_str_field(trimmed, "status")
-                .and_then(|s| DriverVerifyStatus::from_str(&s))
-                .unwrap_or(DriverVerifyStatus::Unverified);
+            let library_sha256 = extract_json_str_field(trimmed, "library_sha256")
+                .filter(|s| is_valid_sha256_hex(s))
+                .map(|s| s.to_ascii_lowercase());
             let is_bundled = extract_json_bool_field(trimmed, "bundled").unwrap_or(false);
+            // Verified needs the library digest and the manifest pin: a line written before the
+            // digest existed, or a user package an older build marked verified from a typed
+            // SHA-256, is not trusted.
+            let status = match extract_json_str_field(trimmed, "status")
+                .and_then(|s| DriverVerifyStatus::from_str(&s))
+            {
+                Some(DriverVerifyStatus::Verified) if library_sha256.is_none() || !is_bundled => {
+                    DriverVerifyStatus::Unverified
+                }
+                Some(s) => s,
+                None => DriverVerifyStatus::Unverified,
+            };
             drivers.insert(
                 driver_id.clone(),
                 DriverInfo {
@@ -596,6 +754,7 @@ fn parse_registry_text(
                     mesa_commit,
                     entry_library_name: library,
                     entry_library_path,
+                    library_sha256,
                     driver_dir,
                     status,
                     is_bundled,
@@ -618,249 +777,37 @@ pub fn is_tu_debug_sysmem_enabled() -> bool {
     TU_DEBUG_SYSMEM_ENABLED.load(Ordering::Acquire)
 }
 
-/// Opens a Turnip ICD shared object with Android 15/16 SELinux & Bionic `sphal` namespace
-/// isolation on Android (`AS-1`, `ADR-0004`), or `dlopen(RTLD_LOCAL | RTLD_NOW)` on Unix host.
-/// Never links or opens `libvulkan.so` (`GATE-C6`).
+/// Opens the Vulkan loader for an installed driver whose digest was already re-checked.
+///
+/// On Android this is the hooked loader of libadrenotools (`adrenotools::open_libvulkan`), with
+/// `native_lib_dir` as its hook directory and the driver's own directory as `customDriverDir`.
+/// Elsewhere it is the host test path, `dlopen` of the entry library. Never links or opens
+/// `libvulkan.so` itself (`GATE-C6`).
+///
+/// # Errors
+/// `LoadFailed` (or `InvalidArg`) with the reason recorded for `last_load_error`.
 #[cfg(target_os = "android")]
-#[allow(clippy::missing_errors_doc)]
-pub fn dlopen_turnip_library_with_dir(
-    so_path: &Path,
+pub fn open_driver_loader(
+    info: &DriverInfo,
     native_lib_dir: Option<&Path>,
 ) -> Result<*mut c_void, DriverError> {
-    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    adrenotools::open_libvulkan(
+        native_lib_dir.unwrap_or_else(|| Path::new("")),
+        &info.driver_dir,
+        &info.entry_library_name,
+    )
+}
 
-    const RTLD_LOCAL: c_int = 0;
-    const RTLD_NOW: c_int = 2;
-    const RTLD_DEFAULT: *mut c_void = core::ptr::null_mut();
-    const ANDROID_DLEXT_USE_LIBRARY_FD: u64 = 0x10;
-    const ANDROID_DLEXT_USE_NAMESPACE: u64 = 0x200;
-    const ANDROID_NAMESPACE_TYPE_ISOLATED: u64 = 1;
-    const ANDROID_NAMESPACE_TYPE_SHARED: u64 = 2;
-    const MFD_CLOEXEC: u32 = 0x0001;
-    const MFD_ALLOW_SEALING: u32 = 0x0002;
-    const F_ADD_SEALS: c_int = 1033;
-    const F_SEAL_SEAL: c_int = 0x0001;
-    const F_SEAL_SHRINK: c_int = 0x0002;
-    const F_SEAL_GROW: c_int = 0x0004;
-    const F_SEAL_WRITE: c_int = 0x0008;
-    const SYS_MEMFD_CREATE_AARCH64: core::ffi::c_long = 279;
-
-    #[repr(C)]
-    struct AndroidDlextInfo {
-        flags: u64,
-        reserved_addr: *mut c_void,
-        reserved_size: usize,
-        relro_fd: c_int,
-        library_fd: c_int,
-        library_fd_offset: i64,
-        library_namespace: *mut c_void,
-    }
-
-    type FnAndroidDlopenExt = unsafe extern "C" fn(
-        filename: *const c_char,
-        flags: c_int,
-        extinfo: *const AndroidDlextInfo,
-    ) -> *mut c_void;
-    type FnGetExportedNamespace = unsafe extern "C" fn(name: *const c_char) -> *mut c_void;
-    type FnCreateNamespace = unsafe extern "C" fn(
-        name: *const c_char,
-        ld_library_path: *const c_char,
-        default_library_path: *const c_char,
-        ns_type: u64,
-        permitted_when_isolated_path: *const c_char,
-        parent: *mut c_void,
-    ) -> *mut c_void;
-
-    extern "C" {
-        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-        fn dlclose(handle: *mut c_void) -> c_int;
-        fn dlerror() -> *const c_char;
-        fn syscall(number: core::ffi::c_long, ...) -> core::ffi::c_long;
-        fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
-        fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
-        fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64;
-    }
-
-    // 1. Read validated .so bytes and stage into a sealed read-only anonymous memfd
-    //    (avoids SELinux neverallow on executing app_data_file in filesDir).
-    let soname = so_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("vulkan.ad08xx.so");
-    // Every failure names its cause: the caller shows it to the user.
-    let fail = |cause: &str, err: DriverError| {
-        record_load_error(format!("driver library {soname} {cause}"));
-        err
-    };
-    let so_bytes =
-        fs::read(so_path).map_err(|_| fail("could not be read", DriverError::IoError))?;
-    if !is_valid_aarch64_elf(&so_bytes) {
-        return Err(fail(
-            "is not an arm64 shared library",
-            DriverError::ElfInvalid,
-        ));
-    }
-
-    let memfd_name = c"xenia_turnip_icd";
-    // SAFETY: memfd_create syscall with valid NUL-terminated name and flags.
-    let raw_fd = unsafe {
-        syscall(
-            SYS_MEMFD_CREATE_AARCH64,
-            memfd_name.as_ptr(),
-            MFD_CLOEXEC | MFD_ALLOW_SEALING,
-        )
-    };
-    if raw_fd < 0 {
-        return Err(fail(
-            "could not be staged in memory (memfd_create failed)",
-            DriverError::LoadFailed,
-        ));
-    }
-    #[allow(clippy::cast_possible_truncation)]
-    let memfd_raw = raw_fd as c_int;
-    // SAFETY: memfd_raw >= 0 is a freshly created memfd owned exclusively here.
-    let memfd = unsafe { OwnedFd::from_raw_fd(memfd_raw) };
-
-    let mut written = 0usize;
-    while written < so_bytes.len() {
-        // SAFETY: memfd is valid and slice pointer/length are in bounds.
-        let n = unsafe {
-            write(
-                memfd.as_raw_fd(),
-                so_bytes[written..].as_ptr().cast::<c_void>(),
-                so_bytes.len() - written,
-            )
-        };
-        if n <= 0 {
-            return Err(fail("could not be staged in memory", DriverError::IoError));
-        }
-        #[allow(clippy::cast_sign_loss)]
-        {
-            written += n as usize;
-        }
-    }
-    // SAFETY: Rewinding memfd offset to 0 before sealing and passing to android_dlopen_ext.
-    if unsafe { lseek(memfd.as_raw_fd(), 0, 0) } != 0 {
-        return Err(fail("could not be staged in memory", DriverError::IoError));
-    }
-    let seals = F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
-    // SAFETY: memfd was created with MFD_ALLOW_SEALING; sealing prevents post-validation tampering.
-    let _ = unsafe { fcntl(memfd.as_raw_fd(), F_ADD_SEALS, seals) };
-
-    // 2. Resolve android_dlopen_ext and linker namespace helpers dynamically (no private link deps).
-    // SAFETY: RTLD_DEFAULT lookup for Bionic public/exported linker symbols.
-    let dlopen_ext_ptr = unsafe { dlsym(RTLD_DEFAULT, c"android_dlopen_ext".as_ptr()) };
-    if dlopen_ext_ptr.is_null() {
-        return Err(fail(
-            "cannot be opened: android_dlopen_ext is unavailable",
-            DriverError::LoadFailed,
-        ));
-    }
-    // SAFETY: Symbol signature matches Bionic <android/dlext.h> android_dlopen_ext.
-    let android_dlopen_ext: FnAndroidDlopenExt = unsafe { core::mem::transmute(dlopen_ext_ptr) };
-
-    // 3. Build an isolated sphal-backed namespace so Turnip can resolve vendor DT_NEEDED
-    //    (libcutils.so, libhardware.so, libsync.so) without touching app default namespace.
-    let mut ns_ptr: *mut c_void = core::ptr::null_mut();
-    // SAFETY: RTLD_DEFAULT lookup for Bionic namespace functions.
-    let get_ns_ptr = unsafe { dlsym(RTLD_DEFAULT, c"android_get_exported_namespace".as_ptr()) };
-    // SAFETY: RTLD_DEFAULT lookup for Bionic namespace functions.
-    let create_ns_ptr = unsafe { dlsym(RTLD_DEFAULT, c"android_create_namespace".as_ptr()) };
-    if !get_ns_ptr.is_null() && !create_ns_ptr.is_null() {
-        // SAFETY: Matches Bionic android_get_exported_namespace signature.
-        let get_ns: FnGetExportedNamespace = unsafe { core::mem::transmute(get_ns_ptr) };
-        // SAFETY: Matches Bionic android_create_namespace signature.
-        let create_ns: FnCreateNamespace = unsafe { core::mem::transmute(create_ns_ptr) };
-        // SAFETY: "sphal" is the standard Android Same-Process HAL exported namespace.
-        let sphal_ns = unsafe { get_ns(c"sphal".as_ptr()) };
-        let mut search_paths = String::from("/vendor/lib64:/system/lib64");
-        if let Some(dir) = so_path.parent().and_then(|p| p.to_str()) {
-            search_paths.push(':');
-            search_paths.push_str(dir);
-        }
-        if let Some(lib_dir) = native_lib_dir.and_then(|p| p.to_str()) {
-            if !lib_dir.is_empty() {
-                search_paths.push(':');
-                search_paths.push_str(lib_dir);
-            }
-        }
-        if let Ok(c_paths) = CString::new(search_paths) {
-            // SAFETY: All CStrings are NUL-terminated; sphal_ns may be null (falls back to default parent).
-            ns_ptr = unsafe {
-                create_ns(
-                    c"xenia_turnip_ns".as_ptr(),
-                    c_paths.as_ptr(),
-                    c_paths.as_ptr(),
-                    ANDROID_NAMESPACE_TYPE_ISOLATED | ANDROID_NAMESPACE_TYPE_SHARED,
-                    c_paths.as_ptr(),
-                    sphal_ns,
-                )
-            };
-        }
-    }
-
-    let c_soname = CString::new(soname).map_err(|_| DriverError::InvalidArg)?;
-    let mut extinfo = AndroidDlextInfo {
-        flags: ANDROID_DLEXT_USE_LIBRARY_FD
-            | if ns_ptr.is_null() {
-                0
-            } else {
-                ANDROID_DLEXT_USE_NAMESPACE
-            },
-        reserved_addr: core::ptr::null_mut(),
-        reserved_size: 0,
-        relro_fd: -1,
-        library_fd: memfd.as_raw_fd(),
-        library_fd_offset: 0,
-        library_namespace: ns_ptr,
-    };
-
-    let dl_flags = RTLD_LOCAL | RTLD_NOW;
-    // SAFETY: c_soname is NUL-terminated, extinfo holds a sealed memfd and optional sphal namespace.
-    let mut handle = unsafe { android_dlopen_ext(c_soname.as_ptr(), dl_flags, &raw const extinfo) };
-    if handle.is_null() {
-        // The first attempt is the one built for a driver, so its reason is the one reported.
-        // dlerror returns null or a string the linker owns until this thread's next dl* call.
-        // SAFETY: the string is NUL-terminated and is copied before any other dl* call.
-        let detail = unsafe {
-            let message = dlerror();
-            if message.is_null() {
-                String::from("the linker gave no reason")
-            } else {
-                core::ffi::CStr::from_ptr(message)
-                    .to_string_lossy()
-                    .into_owned()
-            }
-        };
-        if !ns_ptr.is_null() {
-            // Retry with sealed memfd alone if namespace rejected the load.
-            extinfo.flags = ANDROID_DLEXT_USE_LIBRARY_FD;
-            extinfo.library_namespace = core::ptr::null_mut();
-            // SAFETY: Retry with sealed memfd only.
-            handle = unsafe {
-                android_dlopen_ext(c_soname.as_ptr(), RTLD_LOCAL | RTLD_NOW, &raw const extinfo)
-            };
-        }
-        if handle.is_null() {
-            return Err(fail(
-                &format!("could not be loaded: {detail}"),
-                DriverError::LoadFailed,
-            ));
-        }
-    }
-
-    let sym = c"vkGetInstanceProcAddr";
-    // SAFETY: handle is a valid non-null dlopen handle and sym is a valid NUL-terminated CStr.
-    let proc_addr = unsafe { dlsym(handle, sym.as_ptr()) };
-    if proc_addr.is_null() {
-        // SAFETY: handle is valid and not yet closed.
-        unsafe {
-            let _ = dlclose(handle);
-        }
-        record_load_error(missing_loader_symbol_reason(soname));
-        return Err(DriverError::LoadFailed);
-    }
-    Ok(handle)
+/// Host test path; see the Android variant.
+///
+/// # Errors
+/// `LoadFailed` when the library cannot be opened or lacks `vkGetInstanceProcAddr`.
+#[cfg(not(target_os = "android"))]
+pub fn open_driver_loader(
+    info: &DriverInfo,
+    native_lib_dir: Option<&Path>,
+) -> Result<*mut c_void, DriverError> {
+    dlopen_turnip_library_with_dir(&info.entry_library_path, native_lib_dir)
 }
 
 /// Host Unix fallback for unit tests (`dlopen(RTLD_LOCAL | RTLD_NOW)`).
@@ -908,6 +855,7 @@ pub fn dlopen_turnip_library_with_dir(
 }
 
 /// Reason recorded when a driver library cannot serve as a Vulkan loader.
+#[cfg(unix)]
 fn missing_loader_symbol_reason(library: &str) -> String {
     format!(
         "driver library {library} exports no vkGetInstanceProcAddr (a Mesa HAL module exports only HMI), so it cannot be used as a Vulkan loader"
@@ -916,7 +864,7 @@ fn missing_loader_symbol_reason(library: &str) -> String {
 
 static LAST_LOAD_ERROR: Mutex<String> = Mutex::new(String::new());
 
-fn record_load_error(reason: String) {
+pub(crate) fn record_load_error(reason: String) {
     if let Ok(mut guard) = LAST_LOAD_ERROR.lock() {
         *guard = reason;
     }
@@ -1017,7 +965,8 @@ pub fn open_system_vulkan_loader() -> Result<*mut c_void, DriverError> {
     Err(DriverError::LoadFailed)
 }
 
-/// Convenience wrapper without `native_lib_dir`.
+/// Convenience wrapper without `native_lib_dir` (host test path only).
+#[cfg(not(target_os = "android"))]
 #[allow(clippy::missing_errors_doc)]
 pub fn dlopen_turnip_library(so_path: &Path) -> Result<*mut c_void, DriverError> {
     dlopen_turnip_library_with_dir(so_path, None)
@@ -1047,6 +996,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_os = "android")))]
     #[test]
     fn library_without_loader_entry_is_rejected_with_reason() {
+        let _serial = reason_lock();
         // libc exports neither vkGetInstanceProcAddr nor any Vulkan symbol.
         let rc = dlopen_turnip_library(Path::new("libc.so.6"));
         assert_eq!(rc, Err(DriverError::LoadFailed));
@@ -1055,95 +1005,19 @@ mod tests {
         assert!(reason.contains("HMI"), "{reason}");
     }
 
-    #[allow(clippy::cast_possible_truncation)]
     fn make_stored_zip(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut cd = Vec::new();
-        for &(name, data, ext_attr) in entries {
-            let lfh_off = out.len() as u32;
-            let name_b = name.as_bytes();
-            let sz = data.len() as u32;
-            let crc = crc32_ieee(data);
-            // Local file header
-            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-            out.extend_from_slice(&20u16.to_le_bytes()); // version needed
-            out.extend_from_slice(&0u16.to_le_bytes()); // flags
-            out.extend_from_slice(&0u16.to_le_bytes()); // stored
-            out.extend_from_slice(&0u16.to_le_bytes()); // mtime
-            out.extend_from_slice(&0u16.to_le_bytes()); // mdate
-            out.extend_from_slice(&crc.to_le_bytes());
-            out.extend_from_slice(&sz.to_le_bytes());
-            out.extend_from_slice(&sz.to_le_bytes());
-            out.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes()); // extra len
-            out.extend_from_slice(name_b);
-            out.extend_from_slice(data);
-
-            // Central directory header
-            cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-            cd.extend_from_slice(&((3u16 << 8) | 0x0014u16).to_le_bytes()); // Unix
-            cd.extend_from_slice(&20u16.to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&crc.to_le_bytes());
-            cd.extend_from_slice(&sz.to_le_bytes());
-            cd.extend_from_slice(&sz.to_le_bytes());
-            cd.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&ext_attr.to_le_bytes());
-            cd.extend_from_slice(&lfh_off.to_le_bytes());
-            cd.extend_from_slice(name_b);
-        }
-        let cd_off = out.len() as u32;
-        let cd_len = cd.len() as u32;
-        out.extend_from_slice(&cd);
-        // EOCD
-        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-        out.extend_from_slice(&cd_len.to_le_bytes());
-        out.extend_from_slice(&cd_off.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out
+        zip_safe::test_support::stored_zip(entries)
     }
 
-    /// Builds a minimal valid 64-bit `AArch64` `ET_DYN` ELF with 16 KiB `PT_LOAD` and NX `PT_GNU_STACK`.
+    /// A minimal `AArch64` HAL module: 16 KiB `PT_LOAD`, NX stack, `HMI`, allowed `DT_NEEDED`.
     fn fake_aarch64_elf() -> Vec<u8> {
-        let mut elf = vec![0u8; 64 + 56 * 2];
-        // Elf64_Ehdr
-        elf[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
-        elf[4] = 2; // ELFCLASS64
-        elf[5] = 1; // ELFDATA2LSB
-        elf[6] = 1; // EV_CURRENT
-        elf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
-        elf[18..20].copy_from_slice(&183u16.to_le_bytes()); // EM_AARCH64
-        elf[20..24].copy_from_slice(&1u32.to_le_bytes()); // e_version = 1
-        elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff = 64
-        elf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize = 64
-        elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize = 56
-        elf[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum = 2
+        zip_safe::test_support::turnip_like_elf()
+    }
 
-        // PHDR 0: PT_LOAD aligned to 0x4000
-        let p0 = 64;
-        elf[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
-        elf[p0 + 4..p0 + 8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
-        elf[p0 + 8..p0 + 16].copy_from_slice(&0u64.to_le_bytes()); // p_offset
-        let elf_len = elf.len() as u64;
-        elf[p0 + 32..p0 + 40].copy_from_slice(&elf_len.to_le_bytes()); // p_filesz
-        elf[p0 + 48..p0 + 56].copy_from_slice(&0x4000u64.to_le_bytes()); // p_align = 16 KiB
-
-        // PHDR 1: PT_GNU_STACK (RW, non-executable)
-        let p1 = 64 + 56;
-        elf[p1..p1 + 4].copy_from_slice(&0x6474_e551u32.to_le_bytes()); // PT_GNU_STACK
-        elf[p1 + 4..p1 + 8].copy_from_slice(&6u32.to_le_bytes()); // PF_R | PF_W
-        elf
+    fn reason_lock() -> std::sync::MutexGuard<'static, ()> {
+        zip_safe::test_support::REASON_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     #[test]
@@ -1272,6 +1146,7 @@ mod tests {
         let elf = fake_aarch64_elf();
         let zip = make_stored_zip(&[("vulkan.ad08xx.so", &elf, 0)]);
         let sha = sha256_hex(&zip);
+        test_pins::allow(&sha);
 
         let mut mgr = DriverManager::new();
         // Legacy PENDING_M0_ARTIFACT_PIN sentinel MUST be rejected (AS-4).
@@ -1309,6 +1184,7 @@ mod tests {
             )
             .expect("bundled import");
         assert_eq!(bundled.status, DriverVerifyStatus::Verified);
+        assert_eq!(mgr.active_driver_id(), None, "an import never activates");
 
         // User-imported ZIP without expected SHA -> Unverified.
         let user = mgr
@@ -1332,13 +1208,32 @@ mod tests {
         assert_eq!(reloaded.active_driver_id(), Some("bundled-a8xx"));
         assert_eq!(reloaded.last_known_good_id(), Some("bundled-a8xx"));
 
-        // Opening user driver fails -> rolls back active to last_known_good.
+        // Opening user driver fails -> rolls back to the device driver, not last_known_good.
         mgr.select_active("user-custom").expect("select user");
         let load_err = mgr
             .open_with_loader("user-custom", false, |_| Err(DriverError::LoadFailed))
             .unwrap_err();
         assert_eq!(load_err, DriverError::LoadFailed);
-        assert_eq!(mgr.active_driver_id(), Some("bundled-a8xx"));
+        assert_eq!(mgr.active_driver_id(), None);
+        assert_eq!(mgr.last_known_good_id(), Some("bundled-a8xx"));
+        assert_eq!(DriverManager::load_from_root(&tmp).active_driver_id(), None);
+
+        // The opened driver is reported loaded and cannot be replaced until the app restarts.
+        assert!(mgr
+            .list_to_json()
+            .contains("\"active\":false,\"loaded\":true"));
+        {
+            let _serial = reason_lock();
+            assert_eq!(
+                mgr.import_zip_bytes(&zip, Some(&sha), &tmp, Some("bundled-a8xx"), None, "", true)
+                    .unwrap_err(),
+                DriverError::InvalidArg
+            );
+            assert_eq!(
+                last_load_error(),
+                "driver bundled-a8xx is loaded in this process; restart the app first"
+            );
+        }
 
         // Bundled cannot be deleted; user can be deleted.
         assert_eq!(
@@ -1353,6 +1248,181 @@ mod tests {
         assert_eq!(escape_json("a\"b\\c\x07d"), "a\\\"b\\\\c\\u0007d");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn only_the_manifest_pin_yields_verified_and_imports_never_activate() {
+        let tmp = std::env::temp_dir().join(format!("xf7-turnip-pin-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        // Unique to this test: no other test may pin it.
+        let zip = make_stored_zip(&[
+            ("vulkan.ad08xx.so", &fake_aarch64_elf(), 0),
+            ("notes.txt", b"pin test", 0),
+        ]);
+        let sha = sha256_hex(&zip);
+        let wrong = "0".repeat(64);
+        let mut mgr = DriverManager::new();
+        let _serial = reason_lock();
+
+        let typed = mgr
+            .import_zip_bytes(
+                &zip,
+                Some(&sha.to_ascii_uppercase()),
+                &tmp,
+                None,
+                None,
+                "",
+                false,
+            )
+            .expect("user import with a matching typed digest");
+        assert_eq!(typed.status, DriverVerifyStatus::Unverified);
+        assert!(!typed.is_bundled);
+        assert_eq!(mgr.active_driver_id(), None);
+        assert_eq!(mgr.last_known_good_id(), None);
+
+        assert_eq!(
+            mgr.import_zip_bytes(&zip, Some(&wrong), &tmp, Some("typo"), None, "", false)
+                .unwrap_err(),
+            DriverError::ShaMismatch
+        );
+        assert_eq!(
+            last_load_error(),
+            "the package does not match the expected SHA-256"
+        );
+        assert_eq!(
+            mgr.import_zip_bytes(&zip, None, &tmp, Some("pinned"), None, "", true)
+                .unwrap_err(),
+            DriverError::ShaMismatch
+        );
+        assert!(!tmp.join("typo").exists() && !tmp.join("pinned").exists());
+
+        // The caller's flag is not enough: the digest must be one this build pins.
+        assert_eq!(
+            mgr.import_zip_bytes(&zip, Some(&sha), &tmp, Some("pinned"), None, "", true)
+                .unwrap_err(),
+            DriverError::ShaMismatch
+        );
+        assert_eq!(
+            last_load_error(),
+            "the package is not one this app's driver manifest pins"
+        );
+        assert!(!tmp.join("pinned").exists());
+        test_pins::allow(&sha);
+
+        let pinned = mgr
+            .import_zip_bytes(&zip, Some(&sha), &tmp, Some("pinned"), None, "", true)
+            .expect("pinned import");
+        assert_eq!(pinned.status, DriverVerifyStatus::Verified);
+        assert!(pinned.is_bundled);
+        assert_eq!(mgr.active_driver_id(), None);
+        assert_eq!(mgr.last_known_good_id(), Some("pinned"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn user_ids_carry_128_bits_and_never_replace_a_different_package() {
+        let tmp = std::env::temp_dir().join(format!("xf7-turnip-ids-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let elf = fake_aarch64_elf();
+        let first = make_stored_zip(&[("vulkan.ad08xx.so", &elf, 0)]);
+        let meta = br#"{"libraryName":"vulkan.ad08xx.so"}"#;
+        let second = make_stored_zip(&[("meta.json", meta, 0), ("vulkan.ad08xx.so", &elf, 0)]);
+        let mut mgr = DriverManager::new();
+        let _serial = reason_lock();
+
+        let auto = mgr
+            .import_zip_bytes(&first, None, &tmp, None, None, "", false)
+            .expect("import");
+        assert_eq!(
+            auto.driver_id,
+            format!("user-turnip-{}", &sha256_hex(&first)[..32])
+        );
+
+        mgr.import_zip_bytes(&first, None, &tmp, Some("mine"), None, "", false)
+            .expect("first package");
+        mgr.import_zip_bytes(&first, None, &tmp, Some("mine"), None, "", false)
+            .expect("the same package again");
+        assert_eq!(
+            mgr.import_zip_bytes(&second, None, &tmp, Some("mine"), None, "", false)
+                .unwrap_err(),
+            DriverError::InvalidArg
+        );
+        assert_eq!(
+            last_load_error(),
+            "driver mine is already installed from a different package; delete it first"
+        );
+        assert_eq!(
+            mgr.list()
+                .iter()
+                .find(|d| d.driver_id == "mine")
+                .map(|d| d.sha256_hex.clone()),
+            Some(sha256_hex(&first))
+        );
+
+        // An app update may replace its own pinned package.
+        test_pins::allow(&sha256_hex(&first));
+        test_pins::allow(&sha256_hex(&second));
+        mgr.import_zip_bytes(
+            &first,
+            Some(&sha256_hex(&first)),
+            &tmp,
+            Some("app"),
+            None,
+            "",
+            true,
+        )
+        .expect("pinned v1");
+        let v2 = mgr
+            .import_zip_bytes(
+                &second,
+                Some(&sha256_hex(&second)),
+                &tmp,
+                Some("app"),
+                None,
+                "",
+                true,
+            )
+            .expect("pinned v2");
+        assert_eq!(v2.sha256_hex, sha256_hex(&second));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn display_names_lose_invisible_characters() {
+        let tmp = std::env::temp_dir().join(format!("xf7-turnip-name-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let zip = make_stored_zip(&[("vulkan.ad08xx.so", &fake_aarch64_elf(), 0)]);
+        let mut mgr = DriverManager::new();
+        let info = mgr
+            .import_zip_bytes(
+                &zip,
+                None,
+                &tmp,
+                Some("n"),
+                Some("My\u{202e} driver\n"),
+                "",
+                false,
+            )
+            .expect("import");
+        assert_eq!(info.display_name, "My driver");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_user_driver_an_older_build_marked_verified_loads_as_unverified() {
+        let root = std::env::temp_dir().join(format!("xf7-reg-typed-{}", std::process::id()));
+        let _ = manager_with(&root, "typed");
+        let reg = root.join(REGISTRY_FILENAME);
+        let text = fs::read_to_string(&reg).expect("registry");
+        assert!(text.contains("\"bundled\":false"));
+        fs::write(
+            &reg,
+            text.replace("\"status\":\"unverified\"", "\"status\":\"verified\""),
+        )
+        .expect("write registry");
+        let reloaded = DriverManager::load_from_root(&root);
+        assert_eq!(reloaded.list()[0].status, DriverVerifyStatus::Unverified);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1372,6 +1442,154 @@ mod tests {
         let extracted = extract_driver_zip(&zip_bytes, &tmp).expect("extract bundled turnip");
         assert_eq!(extracted.entry_library_name, "vulkan.ad08xx.so");
         assert!(extracted.entry_library_path.is_file());
+        let library = fs::read(&extracted.entry_library_path).expect("read library");
+        assert_eq!(extracted.library_sha256, sha256_hex(&library));
+        let symbols = zip_safe::read_hal_module_symbols(&library).expect("dynamic section");
+        assert!(symbols.defines_hmi);
+        assert_eq!(symbols.needed.len(), zip_safe::ALLOWED_DT_NEEDED.len());
+        assert!(symbols
+            .needed
+            .iter()
+            .all(|n| zip_safe::ALLOWED_DT_NEEDED.contains(&n.as_str())));
         let _ = fs::remove_dir_all(&tmp);
+
+        // The manifest compiled into this build pins exactly the bundled package.
+        assert_eq!(PINNED_ZIP_SHA256, [sha256_hex(&zip_bytes).as_str()]);
+        let root =
+            std::env::temp_dir().join(format!("xf7-turnip-bundled-pin-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let info = DriverManager::new()
+            .import_zip_bytes(
+                &zip_bytes,
+                Some(PINNED_ZIP_SHA256[0]),
+                &root,
+                Some("turnip-a8xx-v26.0.0-rc08"),
+                None,
+                "",
+                true,
+            )
+            .expect("pinned bundled import");
+        assert_eq!(info.status, DriverVerifyStatus::Verified);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Imports a synthetic package as `id` into `root` and returns the manager.
+    fn manager_with(root: &Path, id: &str) -> DriverManager {
+        let _ = fs::remove_dir_all(root);
+        let zip = make_stored_zip(&[("vulkan.ad08xx.so", &fake_aarch64_elf(), 0)]);
+        let mut mgr = DriverManager::new();
+        mgr.import_zip_bytes(&zip, None, root, Some(id), None, "", false)
+            .expect("import");
+        mgr
+    }
+
+    #[test]
+    fn registry_round_trips_the_library_digest() {
+        let root = std::env::temp_dir().join(format!("xf7-reg-digest-{}", std::process::id()));
+        let mgr = manager_with(&root, "digest");
+        let want = sha256_hex(&fake_aarch64_elf());
+        assert_eq!(mgr.list()[0].library_sha256.as_deref(), Some(want.as_str()));
+        let reloaded = DriverManager::load_from_root(&root);
+        assert_eq!(
+            reloaded.list()[0].library_sha256.as_deref(),
+            Some(want.as_str())
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_registry_line_without_a_digest_is_unverified_and_cannot_open() {
+        let root = std::env::temp_dir().join(format!("xf7-reg-legacy-{}", std::process::id()));
+        let _ = manager_with(&root, "legacy");
+        let reg = root.join(REGISTRY_FILENAME);
+        let text = fs::read_to_string(&reg).expect("registry");
+        let start = text.find(",\"library_sha256\":\"").expect("field");
+        let end = start + ",\"library_sha256\":\"".len() + 64 + 1;
+        let legacy = format!("{}{}", &text[..start], &text[end..])
+            .replace("\"status\":\"unverified\"", "\"status\":\"verified\"");
+        fs::write(&reg, legacy).expect("write legacy registry");
+
+        let mut mgr = DriverManager::load_from_root(&root);
+        let info = &mgr.list()[0];
+        assert_eq!(info.library_sha256, None);
+        assert_eq!(info.status, DriverVerifyStatus::Unverified);
+        let _serial = reason_lock();
+        let mut called = false;
+        let err = mgr
+            .open_with_loader("legacy", false, |_| {
+                called = true;
+                Ok(core::ptr::dangling_mut::<c_void>())
+            })
+            .unwrap_err();
+        assert_eq!(err, DriverError::LoadFailed);
+        assert!(!called);
+        assert_eq!(
+            last_load_error(),
+            "driver legacy was imported by an older version; import it again"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_library_changed_after_import_is_refused_before_loading() {
+        let root = std::env::temp_dir().join(format!("xf7-reg-tamper-{}", std::process::id()));
+        let mut mgr = manager_with(&root, "tamper");
+        mgr.select_active("tamper").expect("select");
+        let path = mgr.list()[0].entry_library_path.clone();
+        let mut bytes = fs::read(&path).expect("read");
+        *bytes.last_mut().expect("non-empty") ^= 0xff;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod");
+        }
+        #[cfg(not(unix))]
+        {
+            let mut perms = fs::metadata(&path).expect("meta").permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            fs::set_permissions(&path, perms).expect("writable");
+        }
+        fs::write(&path, &bytes).expect("tamper");
+
+        let _serial = reason_lock();
+        let mut called = false;
+        let err = mgr
+            .open_with_loader("tamper", false, |_| {
+                called = true;
+                Ok(core::ptr::dangling_mut::<c_void>())
+            })
+            .unwrap_err();
+        assert_eq!(err, DriverError::ShaMismatch);
+        assert!(!called);
+        assert_eq!(
+            last_load_error(),
+            "driver library vulkan.ad08xx.so changed on disk since it was imported"
+        );
+        assert_eq!(mgr.active_driver_id(), None);
+        assert!(!mgr.is_loaded("tamper"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_loaded_driver_cannot_be_deleted() {
+        let root = std::env::temp_dir().join(format!("xf7-reg-loaded-{}", std::process::id()));
+        let mut mgr = manager_with(&root, "inuse");
+        let info = mgr.list()[0].clone();
+        mgr.open_with_loader("inuse", false, |opened| {
+            assert_eq!(opened.driver_dir, info.driver_dir);
+            assert_eq!(opened.entry_library_name, "vulkan.ad08xx.so");
+            Ok(core::ptr::dangling_mut::<c_void>())
+        })
+        .expect("open");
+        assert!(mgr.is_loaded("inuse"));
+        let _serial = reason_lock();
+        assert_eq!(mgr.delete("inuse").unwrap_err(), DriverError::InvalidArg);
+        assert_eq!(
+            last_load_error(),
+            "driver inuse is loaded in this process; restart the app first"
+        );
+        assert!(info.entry_library_path.is_file());
+        let _ = fs::remove_dir_all(&root);
     }
 }

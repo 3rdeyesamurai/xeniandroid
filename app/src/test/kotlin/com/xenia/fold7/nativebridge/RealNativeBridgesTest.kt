@@ -85,6 +85,60 @@ class RealNativeBridgesTest {
         assertEquals(XeStatus.NOT_INITIALIZED, NativeRuntimeBridge(api).setThermalMode(true))
     }
 
+    @Test
+    fun fpsFloorPassesTheValueThroughAndReturnsTheNativeStatus() {
+        val rt = NativeRuntimeBridge(api)
+        assertEquals(XeStatus.OK, rt.setFpsFloor(30))
+        api.statusFor["setFpsFloor"] = XeStatus.INVALID_ARG
+        assertEquals(XeStatus.INVALID_ARG, rt.setFpsFloor(25))
+        assertEquals(listOf("setFpsFloor(30)", "setFpsFloor(25)"), api.calls)
+    }
+
+    // ---- Vulkan driver probe ----
+    @Test
+    fun probeJsonPassesThroughUnchanged() {
+        api.probeJson = "{\"driver_id\":18,\"driver_name\":\"turnip Mesa driver\"}"
+        assertEquals(api.probeJson, NativeDriverBridge(api, "/r").probeVulkanDriverJson())
+        assertEquals(listOf("probeVulkanDriver"), api.calls)
+    }
+
+    @Test
+    fun probeParsesEveryContractFieldIncludingUint32ValuesAboveIntMax() {
+        val p = VulkanDriverProbe.parse(
+            "{\"driver_id\":18,\"driver_name\":\"turnip Mesa driver\",\"driver_info\":\"Mesa 26.0.0-devel (git-9a720fe0e4)\"," +
+                "\"driver_version\":4294967295,\"api_version\":4211023,\"vendor_id\":20803,\"device_id\":1124073472," +
+                "\"device_name\":\"Turnip Adreno (TM) 830\",\"custom_loader\":true,\"custom_requested\":\"turnip-a8xx-pinned\",\"matches\":true}",
+        )!!
+        assertEquals(18L, p.driverId)
+        assertEquals(4294967295L, p.driverVersion)
+        assertEquals(20803L, p.vendorId)
+        assertEquals("Turnip Adreno (TM) 830", p.deviceName)
+        assertEquals("turnip-a8xx-pinned", p.customRequested)
+        assertEquals("1.4.335", p.apiVersionText)
+        assertEquals(XeStatus.OK, p.status)
+        assertTrue(p.turnipActive)
+        assertTrue(p.reportsDriver)
+        assertEquals("turnip Mesa driver (Mesa 26.0.0-devel (git-9a720fe0e4))", p.sessionName)
+    }
+
+    @Test
+    fun turnipIsActiveOnlyForDriverId18WithoutAnError() {
+        assertFalse(VulkanDriverProbe.parse("{\"driver_id\":8,\"driver_name\":\"Qualcomm\",\"custom_requested\":null}")!!.turnipActive)
+        val failed = VulkanDriverProbe.parse("{\"driver_id\":18,\"driver_name\":\"turnip Mesa driver\",\"error_code\":-11}")!!
+        assertFalse(failed.turnipActive)
+        assertEquals(XeStatus.DRIVER_LOAD_FAILED, failed.status)
+        assertNull(VulkanDriverProbe.parse("{\"driver_id\":8,\"driver_name\":\"Qualcomm\",\"custom_requested\":null}")!!.customRequested)
+    }
+
+    @Test
+    fun aBareErrorCodeIsAProbeWithoutADriverAndGarbageIsNull() {
+        val stub = VulkanDriverProbe.parse("{\"error_code\":-18}")!!
+        assertEquals(XeStatus.CORE_NOT_LINKED, stub.status)
+        assertFalse(stub.reportsDriver)
+        assertFalse(stub.turnipActive)
+        for (bad in listOf("", "zzz", "{}", "[]", "{\"driver_id\":\"x\"}")) assertNull(bad, VulkanDriverProbe.parse(bad))
+    }
+
     // ---- turnip_loader ----
     private val verifiedRow = "{\"driver_id\":\"user-turnip-27e400a39cae\",\"display_name\":\"Turnip A8XX Draft (Vulkan 1.4.335)\"," +
         "\"sha256\":\"27e400a39cae06ac22695d74b837449868f712c679662c5793776bd575eca3bd\",\"mesa_commit\":\"\",\"library\":\"vulkan.ad08xx.so\",\"status\":\"verified\",\"bundled\":false,\"active\":true}"
@@ -135,6 +189,24 @@ class RealNativeBridgesTest {
         assertEquals(DriverVerifyStatus.Unverified, r.info!!.status)
         assertEquals("driverImportZip(5,,/r)", api.calls.first())
         assertEquals("no registry row: fall back to the id", "user-turnip-aaaaaaaaaaaa", r.info.displayName)
+    }
+
+    @Test
+    fun thePinnedImportCallsThePinnedJniWithPinnedTrueAndParsesTheSameJson() {
+        api.importJson = "{\"driver_id\":\"turnip-a8xx-v26.0.0-rc08\",\"sha256\":\"$REAL\",\"library\":\"vulkan.ad08xx.so\",\"status\":\"verified\"}"
+        val r = NativeDriverBridge(api, "/r").importPinnedZip(7, " " + REAL.uppercase())
+        assertEquals(XeStatus.OK, r.status)
+        assertEquals(DriverVerifyStatus.Verified, r.info!!.status)
+        assertEquals("driverImportZipPinned(7,$REAL,/r,true)", api.calls.first())
+        api.importJson = "{\"error_code\":-8}"
+        assertEquals(XeStatus.DRIVER_SHA_MISMATCH, NativeDriverBridge(api, "/r").importPinnedZip(7, "").status)
+    }
+
+    @Test
+    fun theUserImportNeverUsesThePinnedJni() {
+        api.importJson = "{\"error_code\":-1}"
+        assertEquals(XeStatus.INVALID_ARG, NativeDriverBridge(api, "/r").importZip(5, "").status)
+        assertTrue(api.calls.none { it.startsWith("driverImportZipPinned") })
     }
 
     @Test

@@ -5,8 +5,14 @@ app/build/
 emulator-core/build/
 emulator-core/.cxx/
 emulator-core/src/main/rust/target/
+# A Windows path such as C:\Users\... given to a tool under bash loses its backslashes.
+emulator-core/src/main/rust/CUsers*/
 local.properties
 *.iml
 .idea/
 captures/
 .kotlin/
+*.apk
+*.iso
+*.xex
+*.god

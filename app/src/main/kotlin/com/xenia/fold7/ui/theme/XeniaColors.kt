@@ -1,5 +1,4 @@
-// GENERATED FILE - DO NOT EDIT.
-// Source of truth: design/tokens/tokens.json (run design/tools/build-tokens.mjs).
+// Hand-maintained; generator (design/tokens) not in tree. Originally generated from design/tokens/tokens.json.
 // Tokens are unverified on a physical Galaxy Z Fold 7 (AGENTS.md honesty rule).
 
 package com.xenia.fold7.ui.theme
@@ -9,15 +8,15 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.Color
 
-/** AMOLED surface tiers (tonal elevation, no shadows). */
+/** AMOLED surface tiers (tonal elevation, no shadows): true black lifted by a faint neon-green tint. */
 object XeniaSurface {
     val lowest = Color(0xFF000000)
-    val base = Color(0xFF07090C)
-    val containerLow = Color(0xFF0E1116)
-    val container = Color(0xFF141820)
-    val containerHigh = Color(0xFF1B2029)
-    val containerHighest = Color(0xFF242A35)
-    val bright = Color(0xFF2D3440)
+    val base = Color(0xFF020503)
+    val containerLow = Color(0xFF07100A)
+    val container = Color(0xFF0B170E)
+    val containerHigh = Color(0xFF102014)
+    val containerHighest = Color(0xFF16291B)
+    val bright = Color(0xFF1E3524)
 }
 
 /** Raw status hues. Never convey state with a hue alone - use XeniaStatusStyle (glyph + label + level). */
@@ -33,15 +32,14 @@ object XeniaPalette {
     val rose = Color(0xFFFF5A91)
 }
 
-/** DPAD / gamepad / keyboard focus ring: 3px ring, 2px offset, 2px dark inner separator on light art. */
+/** DPAD / gamepad / keyboard focus ring: 3px neon ring with a soft glow, 2px offset, 2px dark inner separator on light art. */
 object XeniaFocus {
-    val ring = Color(0xFFFFFFFF)
+    val ring = Color(0xFF39FF14)
     val ringInner = Color(0xFF000000)
 }
 
-/** Telemetry HUD colours. scrim already includes 0.8 alpha; contrast verified worst-case over white. */
+/** Telemetry HUD text. The HUD sits on GlassTone.Overlay; contrast is verified worst-case over white game video. */
 object XeniaHud {
-    val scrim = Color(0xCC000000)
     val text = Color(0xFFFFFFFF)
     val textMuted = Color(0xFFD3DAE5)
 }
@@ -55,34 +53,34 @@ object XeniaGame {
 
 /** Material 3 dark ColorScheme (dark-first; there is no light scheme in v1 - PRD is silent, see HANDOFF D-1). */
 val XeniaDarkColorScheme: ColorScheme = darkColorScheme(
-    primary = Color(0xFF8BE15C),
-    onPrimary = Color(0xFF0A1400),
-    primaryContainer = Color(0xFF244510),
-    onPrimaryContainer = Color(0xFFC9F7AA),
-    inversePrimary = Color(0xFF2F6A12),
-    secondary = Color(0xFFA9BDDF),
-    onSecondary = Color(0xFF0F1B2E),
-    secondaryContainer = Color(0xFF2A3A57),
-    onSecondaryContainer = Color(0xFFD9E5FF),
-    tertiary = Color(0xFFCDBBFF),
-    onTertiary = Color(0xFF251750),
-    tertiaryContainer = Color(0xFF3A2F66),
-    onTertiaryContainer = Color(0xFFE8DEFF),
-    background = Color(0xFF07090C),
-    onBackground = Color(0xFFE9EDF3),
-    surface = Color(0xFF07090C),
-    onSurface = Color(0xFFE9EDF3),
-    surfaceVariant = Color(0xFF2A303B),
-    onSurfaceVariant = Color(0xFFAAB4C3),
-    surfaceTint = Color(0xFF8BE15C),
-    inverseSurface = Color(0xFFE3E8EF),
-    inverseOnSurface = Color(0xFF1A1F27),
-    error = Color(0xFFFF9A78),
+    primary = Color(0xFF39FF14),
+    onPrimary = Color(0xFF031400),
+    primaryContainer = Color(0xFF0E3B08),
+    onPrimaryContainer = Color(0xFFB6FFA0),
+    inversePrimary = Color(0xFF1E7A0C),
+    secondary = Color(0xFF9FE6B0),
+    onSecondary = Color(0xFF00210F),
+    secondaryContainer = Color(0xFF15391F),
+    onSecondaryContainer = Color(0xFFC6F6D2),
+    tertiary = Color(0xFF7DF0E0),
+    onTertiary = Color(0xFF00201C),
+    tertiaryContainer = Color(0xFF0F3A35),
+    onTertiaryContainer = Color(0xFFB8FFF5),
+    background = Color(0xFF000000),
+    onBackground = Color(0xFFE8F5EA),
+    surface = Color(0xFF000000),
+    onSurface = Color(0xFFE8F5EA),
+    surfaceVariant = Color(0xFF16291B),
+    onSurfaceVariant = Color(0xFFB7C9BC),
+    surfaceTint = Color(0xFF39FF14),
+    inverseSurface = Color(0xFFE1F0E3),
+    inverseOnSurface = Color(0xFF0E1A11),
+    error = Color(0xFFFFAB91),
     onError = Color(0xFF3A0E00),
     errorContainer = Color(0xFF5C1F0A),
     onErrorContainer = Color(0xFFFFDBCF),
-    outline = Color(0xFF8590A2),
-    outlineVariant = Color(0xFF323A47),
+    outline = Color(0xFF6FA37A),
+    outlineVariant = Color(0xFF1F3A26),
     scrim = Color(0xFF000000),
     surfaceDim = XeniaSurface.base,
     surfaceBright = XeniaSurface.bright,
@@ -94,7 +92,7 @@ val XeniaDarkColorScheme: ColorScheme = darkColorScheme(
 )
 
 /** Content colour for disabled controls (exempt from contrast; always pair with a state label). */
-val XeniaDisabledContent = Color(0xFF667182)
+val XeniaDisabledContent = Color(0xFF5E7363)
 
 /** Glyph keys; drawable name = ic_xenia_<key with _>. materialSymbol is the closest stock Material Symbol or '(custom vector)'. */
 enum class XeniaGlyph(val key: String, val materialSymbol: String) {

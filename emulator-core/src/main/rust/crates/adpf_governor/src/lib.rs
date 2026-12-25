@@ -95,6 +95,8 @@ pub struct AdpfGovernor {
     last_transition_ns: AtomicU64,
     last_work_ns: AtomicU64,
     ema_work_ns: AtomicU64,
+    /// Sustained 30: lowest target `step` may return; 0 is off (ADR-0013 decision 5.3).
+    fps_floor: AtomicU32,
 }
 
 impl AdpfGovernor {
@@ -113,7 +115,23 @@ impl AdpfGovernor {
             last_transition_ns: AtomicU64::new(NO_TRANSITION),
             last_work_ns: AtomicU64::new(0),
             ema_work_ns: AtomicU64::new(0),
+            fps_floor: AtomicU32::new(0),
         }
+    }
+
+    /// Sets the lowest frame cap `step` may return: `0` (off) or a rung of `FPS_LADDER`.
+    /// Returns false and changes nothing for any other value. `configure` keeps the floor.
+    pub fn set_fps_floor(&self, fps_floor: u32) -> bool {
+        if fps_floor != 0 && !FPS_LADDER.contains(&fps_floor) {
+            return false;
+        }
+        self.fps_floor.store(fps_floor, Ordering::Release);
+        true
+    }
+
+    #[must_use]
+    pub fn fps_floor(&self) -> u32 {
+        self.fps_floor.load(Ordering::Acquire)
     }
 
     pub fn configure(&self, base_target_fps: u32, thermal_mode_enabled: bool) {
@@ -242,7 +260,10 @@ impl AdpfGovernor {
         }
 
         let base_fps = self.base_target_fps.load(Ordering::Acquire);
-        match next {
+        // The floor raises only the cap; the tier, the HUD downsample and the worker count
+        // still report the real thermal state.
+        let floor_fps = self.fps_floor().min(base_fps);
+        let mut target = match next {
             ThermalTier::Cool => XeFramePacingTarget {
                 target_fps: base_fps,
                 max_worker_threads: 6,
@@ -264,69 +285,9 @@ impl AdpfGovernor {
                 hud_downsample: 4,
                 _pad: [0; 2],
             },
-        }
-    }
-}
-
-/// Vulkan present mode constants matching `<vulkan/vulkan_core.h>`.
-pub const VK_PRESENT_MODE_IMMEDIATE_KHR: u32 = 0;
-pub const VK_PRESENT_MODE_FIFO_KHR: u32 = 2;
-
-/// 120 Hz LTPO swapchain pacing contract for 2:1 integer cadence against 60 Hz NTSC frames.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SwapchainPacingConfig {
-    pub present_mode: u32,
-    pub min_image_count: u32,
-    pub preferred_refresh_hz: f32,
-    pub kgsl_pwr_max_submission_interval: u32,
-}
-
-impl Default for SwapchainPacingConfig {
-    fn default() -> Self {
-        Self {
-            present_mode: VK_PRESENT_MODE_FIFO_KHR,
-            min_image_count: 3,
-            preferred_refresh_hz: 120.0,
-            kgsl_pwr_max_submission_interval: 1_000,
-        }
-    }
-}
-
-impl SwapchainPacingConfig {
-    /// Validates that `VK_PRESENT_MODE_IMMEDIATE_KHR` is never selected and `min_image_count >= 3`.
-    #[must_use]
-    pub const fn is_valid(&self) -> bool {
-        self.present_mode == VK_PRESENT_MODE_FIFO_KHR
-            && self.present_mode != VK_PRESENT_MODE_IMMEDIATE_KHR
-            && self.min_image_count >= 3
-            && self.kgsl_pwr_max_submission_interval > 0
-    }
-}
-
-/// Per-SoC empirical ADPF policy: `xendroid-mali` measured a -2 FPS regression under blind
-/// ADPF hints on Mali/Dimensity, so ADPF must be gated by SoC/GPU vendor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AdpfSocPolicy {
-    pub adpf_enabled: bool,
-    pub kgsl_pwr_max_enabled: bool,
-}
-
-impl AdpfSocPolicy {
-    #[must_use]
-    pub fn for_gpu_vendor(vendor_lower: &str) -> Self {
-        if vendor_lower.contains("adreno") || vendor_lower.contains("qualcomm") {
-            Self {
-                adpf_enabled: true,
-                kgsl_pwr_max_enabled: true,
-            }
-        } else {
-            // Mali / Dimensity / unknown: disable ADPF by default until empirically validated.
-            Self {
-                adpf_enabled: false,
-                kgsl_pwr_max_enabled: false,
-            }
-        }
+        };
+        target.target_fps = target.target_fps.max(floor_fps);
+        target
     }
 }
 
@@ -411,6 +372,85 @@ mod tests {
         assert!((T1_ENTER_HEADROOM - THERMAL_MODE_SHIFT - T1_EXIT_HEADROOM).abs() < f32::EPSILON);
     }
 
+    /// Target of a fresh governor driven straight into the tier `headroom` selects.
+    fn target_in_tier(base: u32, floor: u32, headroom: f32) -> XeFramePacingTarget {
+        let gov = AdpfGovernor::new(base, false);
+        gov.configure(base, false);
+        assert!(gov.set_fps_floor(floor));
+        gov.update_thermal_headroom(headroom);
+        gov.step(16_000_000, 1_000_000_000)
+    }
+
+    #[test]
+    fn fps_floor_table_for_every_tier_and_base() {
+        // (base, floor, cool, warm, throttled)
+        let table = [
+            (60, 0, 60, 24, 20),
+            (60, 30, 60, 30, 30),
+            (30, 0, 30, 24, 20),
+            (30, 30, 30, 30, 30),
+            // The floor never lifts the cap above the base target.
+            (24, 30, 24, 24, 24),
+        ];
+        for (base, floor, cool, warm, throttled) in table {
+            for (headroom, tier, want, downsample, workers) in [
+                (0.0, 0u8, cool, 1u8, 6u32),
+                (0.82, 1, warm, 2, 4),
+                (0.96, 2, throttled, 4, 2),
+            ] {
+                let t = target_in_tier(base, floor, headroom);
+                assert_eq!(t.target_fps, want, "base {base} floor {floor} tier {tier}");
+                assert_eq!(t.thermal_tier, tier, "tier stays honest");
+                assert_eq!(t.hud_downsample, downsample);
+                assert_eq!(t.max_worker_threads, workers);
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_fps_floor_is_refused_and_changes_nothing() {
+        let gov = AdpfGovernor::new(60, false);
+        assert!(gov.set_fps_floor(30));
+        for bad in [1, 15, 25, 29, 31, 59, 61, 120, u32::MAX] {
+            assert!(!gov.set_fps_floor(bad), "{bad}");
+            assert_eq!(gov.fps_floor(), 30);
+        }
+        for good in [0, 20, 24, 30, 40, 60] {
+            assert!(gov.set_fps_floor(good));
+            assert_eq!(gov.fps_floor(), good);
+        }
+    }
+
+    #[test]
+    fn configure_keeps_the_fps_floor() {
+        let gov = AdpfGovernor::new(60, false);
+        assert!(gov.set_fps_floor(30));
+        gov.configure(60, true);
+        assert_eq!(gov.fps_floor(), 30);
+        gov.update_thermal_headroom(1.5);
+        let t = gov.step(16_000_000, 1_000_000_000);
+        assert_eq!((t.thermal_tier, t.target_fps), (2, 30));
+    }
+
+    #[test]
+    fn fps_floor_changes_race_with_steps_without_tearing() {
+        let gov = std::sync::Arc::new(AdpfGovernor::new(60, false));
+        gov.update_thermal_headroom(0.96);
+        let writer = {
+            let gov = std::sync::Arc::clone(&gov);
+            std::thread::spawn(move || {
+                for i in 0..50u32 {
+                    assert!(gov.set_fps_floor(if i % 2 == 0 { 30 } else { 0 }));
+                }
+            })
+        };
+        for i in 0..50u64 {
+            let fps = gov.step(16_000_000, i * 1_000_000_000).target_fps;
+            assert!(fps == 20 || fps == 30, "{fps}");
+        }
+        writer.join().expect("writer");
+    }
+
     #[test]
     fn tier_changes_are_never_closer_than_the_dwell() {
         // Sweep headroom up and down in 1 s steps; record the time of every tier change.
@@ -436,18 +476,5 @@ mod tests {
         for pair in changes.windows(2) {
             assert!(pair[1] - pair[0] >= 30, "changes at {pair:?}");
         }
-    }
-
-    #[test]
-    fn swapchain_pacing_forbids_immediate_and_gates_adpf() {
-        let cfg = SwapchainPacingConfig::default();
-        assert!(cfg.is_valid());
-        assert_eq!(cfg.present_mode, VK_PRESENT_MODE_FIFO_KHR);
-        assert_eq!(cfg.min_image_count, 3);
-        let qcom = AdpfSocPolicy::for_gpu_vendor("qualcomm adreno 830");
-        assert!(qcom.kgsl_pwr_max_enabled);
-        let mali = AdpfSocPolicy::for_gpu_vendor("arm immortalis-g925");
-        assert!(!mali.adpf_enabled);
-        assert!(!mali.kgsl_pwr_max_enabled);
     }
 }

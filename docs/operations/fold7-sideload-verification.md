@@ -94,7 +94,7 @@ The target facts (Snapdragon 8 Elite, Adreno 830, Android 15 or later) are *proj
 
 ## 4. Build and audit the APK (host, before touching the phone)
 
-**Build.** The core is compiled from a patched upstream checkout that is not part of this repository. Prepare it as described in [third_party/patches/xenia/README.md](../../third_party/patches/xenia/README.md) (clone `has207/xenia-edge`, check out `8f8d7a3c70a388715e58161fdddbc98f921d0b8a`, update submodules, apply `p*.patch` in file-name order; the resulting tree is `a25906258e497342f0b4f5048e34052e29dce582`). Then, from the repo root:
+**Build.** The core is compiled from a patched upstream checkout that is not part of this repository. Prepare it as described in [third_party/patches/xenia/README.md](../../third_party/patches/xenia/README.md) (clone `has207/xenia-edge`, check out `8f8d7a3c70a388715e58161fdddbc98f921d0b8a`, update submodules, apply `p*.patch` in file-name order). Compare the resulting tree hash with the one that README records. The hash changes whenever the patch queue changes, so it is not copied here. Then, from the repo root:
 
 ```bash
 # optimized build for the Fold 7, sideloadable with the machine's debug key (judge framerate on this one)
@@ -441,7 +441,7 @@ Output `xf7-diag-<serial>-<UTC>/`: `SUMMARY.txt` (device facts, `avc_denied_tota
 | F-3 | `xe_rt_on_frame_presented` reports `audio_underruns_delta`, `io_read_stalls_delta` and `pipeline_cache_hit_permille` as 0, and the CPU/GPU split is not measured (the average frame time stands in for CPU work). The pipeline cache store (`xe_pcs_*`) is not connected to the core. | Audio, I/O and pipeline-cache metrics are inert |
 | F-4 | No logcat tags in app code; where the core logs is not verified. | failures must be inferred from system tags |
 | F-5 | The page-size warning list accepts 4096, 16384 and 65536. | read the value, do not rely on the absence of a warning |
-| F-6 | No PGO-instrumented build recipe or `-PxeniaPgoProfdata` Gradle property exists. | see telemetry runbook section 7 |
+| F-6 | PGO covers the Rust runtime only. `./gradlew :app:assemblePgo -PxeniaPgo=generate` builds a separate `com.xenia.fold7.pgo` APK (`app/build/outputs/apk/pgo/app-pgo.apk`), and the C++ core is not instrumented. | Do not judge framerate on the instrumented APK. See ADR-0006, "Rust PGO runbook", and telemetry runbook section 7. |
 | F-7 | No touch controls; a gamepad is required, also to answer guest dialogs. No rumble; no Xbox media player (XMP) audio. | V6 and V8 need a gamepad |
 | F-8 | A guest thread that never reaches a safepoint keeps a pause request pending (state stays RUNNING). | V8 step 7 |
 

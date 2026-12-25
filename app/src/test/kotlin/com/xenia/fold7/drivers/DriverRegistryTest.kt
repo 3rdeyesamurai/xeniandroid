@@ -34,12 +34,14 @@ class DriverRegistryTest {
     }
 
     @Test
-    fun initFailureRollsBackToLastKnownGood() {
+    fun initFailureFallsBackToTheDeviceDriverAndKeepsKnownGoodForManualRollback() {
         val good = base.onInitSuccess("a").updated().select("b").updated()
         val failed = good.onInitFailure("b", "DriverLoadFailed")
-        assertEquals("a", failed.activeId)
-        assertEquals(RollbackEvent("b", "a", "DriverLoadFailed"), failed.lastRollback)
+        assertNull(failed.activeId)
+        assertEquals(RollbackEvent("b", null, "DriverLoadFailed"), failed.lastRollback)
+        assertEquals("b \u2192 device driver (DriverLoadFailed)", failed.lastRollback?.summary)
         assertEquals("a", failed.lastKnownGoodId)
+        assertEquals("a", failed.manualRollback().updated().activeId)
     }
 
     @Test
@@ -68,9 +70,12 @@ class DriverRegistryTest {
     fun bundledDriverCannotBeDeleted() = assertTrue(base.delete("bundled") is DriverRegistry.Change.Rejected)
 
     @Test
-    fun deletingActiveDriverFallsBackToKnownGood() {
+    fun deletingActiveDriverFallsBackToTheDeviceDriverNotKnownGood() {
         val r = base.onInitSuccess("a").updated().select("b").updated().delete("b").updated()
-        assertEquals("a", r.activeId)
+        assertNull(r.activeId)
+        assertEquals("a", r.lastKnownGoodId)
+        assertEquals(RollbackEvent("b", null, "Active driver deleted"), r.lastRollback)
+        assertEquals("b \u2192 device driver (Active driver deleted)", r.lastRollback?.summary)
         assertEquals(listOf("bundled", "a"), r.drivers.map { it.driverId })
     }
 

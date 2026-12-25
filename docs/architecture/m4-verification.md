@@ -187,3 +187,25 @@ In both runs of 8.2 the busiest guest thread is busy about 97% of the time at 24
 
 The same title was sampled on commit `4f460b6` in a later scene (a guest dialog over a 3D view): 30.0 FPS for a 30 s sample on a cool phone, then 24 and 20 FPS as the tiers rose. There the graphics command thread spent 68% to 82% of a core in the kernel and ran on cores 6 and 7. That scene was not reached again on commit `070c895`, so what the thread bins and P17 do in it is unmeasured.
 
+## 9. Prototype play capture, 2026-12
+
+A diagnosis of one play session, not a test of a fix. On 2026-12-24 the phone of section 8 ran a debug build with the core linked, from the working tree of branch `fable/m5-perf-60fps`; the capture does not record which APK (no hash). The owner played title 4156084E with input, so this is not the opening scene of section 8, and what was on screen was not recorded. The raw files are on the owner's build machine, not in the repository: `logcat.txt` (23:26:32 to 23:42:39), `samples.txt` (written by `sampler.sh`, 60 samples about 2.4 s apart, 23:27:40 to 23:30:04), and the emulator's `config.toml`. Output of the per-thread script (`threads.sh`) was not saved, so no per-thread CPU figure for the play itself exists.
+
+| Item | Value | Source |
+|---|---|---|
+| Profile in force | `framerate_limit = 0`, `occlusion_query = "strict"`, `guest_display_refresh_cap = true`, `vulkan_mid_frame_submission_draws = 1312`; no per-title profile for 4156084E existed yet | `config.toml` |
+| Power | plugged in, battery 100%, full, not charging, in all 8 charging-state updates (23:26:33 to 23:40:40) | logcat, `ChargingInfoManager` |
+| Play window | the app's log runs from 23:30:25.696 (frame 4531, swapchain created) to 23:39:15.043 (frame 10403): 5,872 frames in 529 s, a mean of 11.1 per second including loading and the waits below | logcat, `xenia` tag |
+| Pipeline waits | 10 `Awaited real pipeline ... (occlusion query)` lines, all in the play window: 65.30 to 855.54 ms, median 429.31 ms, 4,290 ms in total; 9 of the 10 are 180 ms or longer | logcat |
+| Pipelines | 62 `Pipeline created`, 25 `Draw skipped, pipeline not ready yet`, 12 vertex-shader interpreter stand-ins | logcat |
+| System thermal status | 1 at 23:29:00, 2 at 23:29:12, 3 at 23:35:50, 2 at 23:40:19 (after the play window), then 1 and 2 alternating to the end | logcat, `ThermalStatusRestriction` |
+| Temperatures during play | skin 40.4 to 45.2 C, application processor 46.3 to 52.6 C (`thermal_core`, about once a second) | logcat |
+| CPU cap | the system's thermal service lowered its `CPUMaxFreq` request from 3072000 kHz (23:30:29) step by step to 1689600 (23:30:46), then alternated between 1401600 and 1200000 from 23:31:06 to 23:34:42 and again at 23:39:21 to 23:39:26, and released it at 23:40:19; the log does not name the cores it applies to | logcat, `limitCPUFreq` and `HYPER-HAL` |
+| Sampler window (before play) | the app was almost idle: from cumulative CPU time in `top`, the graphics command thread used 0.5% of a core and `Guest CPU 0` 0.6%; GPU busy 0 to 12% (one reading of 41%) at 160 to 222 MHz of 1200 MHz; `scaling_max_freq` fell to 2227 MHz (cores 0 to 5) and 2246 MHz (cores 6 and 7) at 23:29:15; system status 2, then 1 from 23:29:01 to 23:29:11, then 2 | `samples.txt` |
+
+**What the waits are.** The text "occlusion query" in these lines is the reason the draw waited for its pipeline to finish compiling, not a wait for a query result. A draw whose pipeline is not ready is skipped, unless it falls inside an occlusion-query measurement; then it waits (`gpu/async_pipeline.h:136`, `gpu/vulkan/vulkan_command_processor.cc:3748`, `skip_allowed = !active_segment_.report_measuring() || viz_survey`). A measurement opens for every occlusion report in the `strict`, `fast` and `fast-alt` modes; only `fake` opens none (`gpu/pm4_command_processor_implement.h:1370`, `gpu/command_processor.cc:1490`).
+
+**Against 8.4.** Section 8.4 found no stall in which the guest waited on an occlusion report. That count was of the graphics thread's idle loop (patch P17): the guest waiting for a report's result, which happens only in `strict` mode. The waits here are a different thing: a draw waiting for a pipeline that is still compiling, which 8.4 did not count. They came in scenes reached by playing, while 8.4 measured the looping opening scene with a different build. Both findings hold.
+
+**Not shown.** Which thread limited the frame rate during play, the per-thread CPU load, the GPU load during play, and whether any change to the profile helps. The profile `games/4156084E.toml` (`occlusion_query = "fast"`, `framerate_limit = 30`) was written from this capture and has not been run on the phone. `fast` stops the guest waiting on query results; it does not remove the pipeline-compile waits above, which only `fake` would, at the cost of effects that depend on occlusion results.
+

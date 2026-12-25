@@ -1,0 +1,40 @@
+diff --git a/src/xenia/ui/vulkan/vulkan_presenter.cc b/src/xenia/ui/vulkan/vulkan_presenter.cc
+index 1134dcc..bfad477 100644
+--- a/src/xenia/ui/vulkan/vulkan_presenter.cc
++++ b/src/xenia/ui/vulkan/vulkan_presenter.cc
+@@ -31,21 +31,32 @@
+ #include "xenia/ui/surface_win.h"
+ #endif
+ 
++// Android defaults to FIFO: each guest frame waits for vertical sync, so a
++// 60 Hz title can present on every second refresh of a 120 Hz panel instead
++// of tearing or dropping frames, at the cost of latency: queued images wait
++// for their vertical sync instead of replacing or racing the displayed one.
++#if XE_PLATFORM_ANDROID
++#define XE_VULKAN_PRESENT_MODE_NON_FIFO_DEFAULT false
++#else
++#define XE_VULKAN_PRESENT_MODE_NON_FIFO_DEFAULT true
++#endif
+ // Note: If the priorities in the description are changed, update the actual
+ // present mode selection logic.
+ DEFINE_bool(
+-    vulkan_allow_present_mode_immediate, true,
++    vulkan_allow_present_mode_immediate,
++    XE_VULKAN_PRESENT_MODE_NON_FIFO_DEFAULT,
+     "When available, allow the immediate presentation mode (1st priority), "
+     "offering the lowest latency with the possibility of tearing in certain "
+     "cases, and, depending on the configuration, variable refresh rate.",
+     "Vulkan");
+ DEFINE_bool(
+-    vulkan_allow_present_mode_mailbox, true,
++    vulkan_allow_present_mode_mailbox, XE_VULKAN_PRESENT_MODE_NON_FIFO_DEFAULT,
+     "When available, allow the mailbox presentation mode (2nd priority), "
+     "offering low latency without the possibility of tearing.",
+     "Vulkan");
+ DEFINE_bool(
+-    vulkan_allow_present_mode_fifo_relaxed, true,
++    vulkan_allow_present_mode_fifo_relaxed,
++    XE_VULKAN_PRESENT_MODE_NON_FIFO_DEFAULT,
+     "When available, allow the relaxed first-in-first-out presentation mode "
+     "(3rd priority), which causes waiting for host display vertical sync, but "
+     "may present with tearing if frames don't meet the host display refresh "

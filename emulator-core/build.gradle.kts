@@ -27,8 +27,24 @@ val isWindowsHost = System.getProperty("os.name").startsWith("Windows")
 // ARMv8.0, so -PxeniaBaselineCpu=true drops the Fold 7 CPU extensions from the Rust and the
 // upstream build. Give such a build its own -PxeniaUpstreamBuildDir.
 val xeniaBaselineCpu = (project.findProperty("xeniaBaselineCpu") as String?) == "true"
+// Rust PGO for the release runtime, opt-in. -PxeniaPgo=generate instruments it (feature
+// pgo_instrument) for the app's separate `pgo` build type (app/build.gradle.kts), which writes
+// files/xenia-pgo-<pid>.profraw on onPause/onStop. -PxeniaPgo=use -PxeniaPgoProfile=<.profdata>
+// (relative to the repo root) optimizes with a profile merged by
+// scripts/pgo/ingest-profdata.sh --lang rust. Unset, the build is unchanged.
+val xeniaPgo = (project.findProperty("xeniaPgo") as String?)?.takeIf { it.isNotBlank() }
+val xeniaPgoProfile: File? = if (xeniaPgo == "use") {
+    val path = (project.findProperty("xeniaPgoProfile") as String?)?.takeIf { it.isNotBlank() }
+        ?: throw GradleException("-PxeniaPgo=use needs -PxeniaPgoProfile=<merged .profdata>")
+    // RUSTFLAGS is split on whitespace.
+    if (path.any { it.isWhitespace() }) throw GradleException("-PxeniaPgoProfile must not contain whitespace: $path")
+    rootProject.file(path).also { if (!it.isFile) throw GradleException("-PxeniaPgoProfile not found: $it") }
+} else {
+    if (xeniaPgo != null && xeniaPgo != "generate") throw GradleException("-PxeniaPgo must be generate or use, not $xeniaPgo")
+    null
+}
 
-fun makeRustFlags(crossLto: Boolean): String {
+fun makeRustFlags(crossLto: Boolean, pgo: Boolean = false): String {
     val cargoHome = System.getenv("CARGO_HOME") ?: (System.getProperty("user.home") + "/.cargo")
     val rustupHome = System.getenv("RUSTUP_HOME") ?: (System.getProperty("user.home") + "/.rustup")
     val base = mutableListOf(
@@ -43,6 +59,13 @@ fun makeRustFlags(crossLto: Boolean): String {
     )
     if (crossLto) {
         base.addAll(listOf("-C", "linker-plugin-lto", "-C", "embed-bitcode=yes"))
+    }
+    if (pgo && xeniaPgo == "generate") {
+        // Only the default file name; xe_rt_flush_pgo_profile sets the real path at run time.
+        base.addAll(listOf("-C", "profile-generate=/data/user/0/com.xenia.fold7.pgo/files"))
+    }
+    if (pgo && xeniaPgoProfile != null) {
+        base.addAll(listOf("-C", "profile-use=${xeniaPgoProfile.absolutePath}"))
     }
     return base.joinToString(" ")
 }
@@ -64,7 +87,7 @@ val cargoNdkBuildDebug = tasks.register<Exec>("cargoNdkBuildDebug") {
 val cargoNdkBuildRelease = tasks.register<Exec>("cargoNdkBuildRelease") {
     workingDir = rustWorkspaceDir
     environment("CARGO_TARGET_DIR", rustTargetDir.absolutePath)
-    environment("CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS", makeRustFlags(isCrossLto))
+    environment("CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS", makeRustFlags(isCrossLto, pgo = true))
     commandLine(
         "cargo", "ndk",
         "-t", "arm64-v8a",
@@ -73,7 +96,22 @@ val cargoNdkBuildRelease = tasks.register<Exec>("cargoNdkBuildRelease") {
         "--locked",
         "--profile", rustReleaseProfile,
         "-p", "xenia-android-runtime",
+        *(if (xeniaPgo == "generate") arrayOf("--features", "pgo_instrument") else emptyArray()),
     )
+    if (xeniaPgo == "generate") {
+        // -Cprofile-generate links profiler_builtins from the target's rust-std. Without it the
+        // runtime's __llvm_profile_* references stay undefined until the .so link, so stop here.
+        doFirst {
+            val sysroot = providers.exec {
+                workingDir = rustWorkspaceDir
+                commandLine("rustc", "--print", "sysroot")
+            }.standardOutput.asText.get().trim()
+            val libDir = File(sysroot, "lib/rustlib/aarch64-linux-android/lib")
+            if (libDir.listFiles { f -> f.name.startsWith("libprofiler_builtins-") && f.name.endsWith(".rlib") }.isNullOrEmpty()) {
+                throw GradleException("-PxeniaPgo=generate: no profiler runtime (libprofiler_builtins-*.rlib) in $libDir")
+            }
+        }
+    }
 }
 
 android {

@@ -1,0 +1,247 @@
+diff --git a/src/xenia/gpu/command_processor.h b/src/xenia/gpu/command_processor.h
+index ae4bfe4f9..0a390aa68 100644
+--- a/src/xenia/gpu/command_processor.h
++++ b/src/xenia/gpu/command_processor.h
+@@ -201,6 +201,9 @@ class CommandProcessor {
+       const std::filesystem::path& cache_root, uint32_t title_id, bool blocking,
+       std::function<void()> completion_callback = nullptr);
+ 
++  // Writes the host driver's pipeline cache to disk. Callable from any thread.
++  virtual bool SaveDriverPipelineCache() { return false; }
++
+   void RequestFrameTrace(const std::filesystem::path& root_path);
+   // Sets the frame numbers to capture as frame traces, counted by the swaps
+   // before them. Must be called before Initialize.
+diff --git a/src/xenia/gpu/vulkan/vulkan_command_processor.h b/src/xenia/gpu/vulkan/vulkan_command_processor.h
+index 29f046f5f..bd02d633b 100644
+--- a/src/xenia/gpu/vulkan/vulkan_command_processor.h
++++ b/src/xenia/gpu/vulkan/vulkan_command_processor.h
+@@ -180,6 +180,10 @@ class VulkanCommandProcessor final : public CommandProcessor {
+       const std::filesystem::path& cache_root, uint32_t title_id, bool blocking,
+       std::function<void()> completion_callback = nullptr) override;
+ 
++  bool SaveDriverPipelineCache() override {
++    return pipeline_cache_ && pipeline_cache_->SaveVkPipelineCache();
++  }
++
+   void RestoreEdramSnapshot(const void* snapshot, size_t size_bytes) override;
+ 
+   void PollCompletedSubmission() override;
+diff --git a/src/xenia/gpu/vulkan/vulkan_pipeline_cache.cc b/src/xenia/gpu/vulkan/vulkan_pipeline_cache.cc
+index fb5646830..5818d3788 100644
+--- a/src/xenia/gpu/vulkan/vulkan_pipeline_cache.cc
++++ b/src/xenia/gpu/vulkan/vulkan_pipeline_cache.cc
+@@ -14,6 +14,13 @@
+ #include <cstring>
+ #include <set>
+ 
++#if XE_PLATFORM_WIN32
++#include <io.h>
++#else
++#include <fcntl.h>
++#include <unistd.h>
++#endif
++
+ #include "third_party/fmt/include/fmt/format.h"
+ #include "xenia/base/assert.h"
+ #include "xenia/base/byte_order.h"
+@@ -400,9 +407,12 @@ void VulkanPipelineCache::Shutdown() {
+   pipelines_.clear();
+ 
+   // Destroy the pipeline cache.
+-  if (vk_pipeline_cache_ != VK_NULL_HANDLE) {
+-    dfn.vkDestroyPipelineCache(device, vk_pipeline_cache_, nullptr);
+-    vk_pipeline_cache_ = VK_NULL_HANDLE;
++  {
++    std::lock_guard<std::mutex> cache_file_lock(vk_pipeline_cache_file_mutex_);
++    if (vk_pipeline_cache_ != VK_NULL_HANDLE) {
++      dfn.vkDestroyPipelineCache(device, vk_pipeline_cache_, nullptr);
++      vk_pipeline_cache_ = VK_NULL_HANDLE;
++    }
+   }
+ 
+   // Destroy all internal shaders.
+@@ -2747,12 +2757,21 @@ void VulkanPipelineCache::InitializeShaderStorage(
+     std::error_code ec;
+     std::filesystem::create_directories(shader_storage_local_root, ec);
+   }
++  const ui::vulkan::VulkanDevice* const vulkan_device =
++      command_processor_.GetVulkanDevice();
++  // Keyed by the driver so caches of different drivers never replace each
++  // other.
++  const ui::vulkan::VulkanDevice::Properties& device_properties =
++      vulkan_device->properties();
++  std::unique_lock<std::mutex> cache_file_lock(vk_pipeline_cache_file_mutex_);
+   vk_pipeline_cache_path_ =
+       shader_storage_local_root /
+-      fmt::format("{:08X}.vk.bin", shader_storage_title_id_);
++      fmt::format("{:08X}.{:02X}-{:08X}.vk.bin", shader_storage_title_id_,
++                  uint32_t(device_properties.driverID),
++                  device_properties.driverVersion);
++  vk_pipeline_cache_saved_size_ = 0;
++  vk_pipeline_cache_saved_hash_ = 0;
+ 
+-  const ui::vulkan::VulkanDevice* const vulkan_device =
+-      command_processor_.GetVulkanDevice();
+   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+   const VkDevice device = vulkan_device->device();
+ 
+@@ -2795,6 +2814,7 @@ void VulkanPipelineCache::InitializeShaderStorage(
+     dfn.vkCreatePipelineCache(device, &pipeline_cache_create_info, nullptr,
+                               &vk_pipeline_cache_);
+   }
++  cache_file_lock.unlock();
+ 
+   if (ReplayStoredPipelines(
+           pipeline_stored_descriptions,
+@@ -2940,32 +2960,97 @@ const char* VulkanPipelineCache::QueueStoredPipeline(
+   return nullptr;
+ }
+ 
+-void VulkanPipelineCache::ShutdownShaderStorage() {
+-  // Save VkPipelineCache to disk before shutting down storage.
+-  if (vk_pipeline_cache_ != VK_NULL_HANDLE &&
+-      !vk_pipeline_cache_path_.empty()) {
+-    const ui::vulkan::VulkanDevice* const vulkan_device =
+-        command_processor_.GetVulkanDevice();
+-    const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+-    const VkDevice device = vulkan_device->device();
+-
+-    size_t cache_size = 0;
++bool VulkanPipelineCache::SaveVkPipelineCache() {
++  std::lock_guard<std::mutex> cache_file_lock(vk_pipeline_cache_file_mutex_);
++  return SaveVkPipelineCacheLocked();
++}
++
++bool VulkanPipelineCache::SaveVkPipelineCacheLocked() {
++  if (vk_pipeline_cache_ == VK_NULL_HANDLE || vk_pipeline_cache_path_.empty()) {
++    return false;
++  }
++  const ui::vulkan::VulkanDevice* const vulkan_device =
++      command_processor_.GetVulkanDevice();
++  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
++  const VkDevice device = vulkan_device->device();
++
++  // Creation threads may grow the cache between the size query and the read
++  // (the cache is not externally synchronized), which VK_INCOMPLETE reports.
++  std::vector<uint8_t> cache_data;
++  size_t cache_size = 0;
++  VkResult result = VK_INCOMPLETE;
++  for (uint32_t attempt = 0; attempt < 3 && result == VK_INCOMPLETE;
++       ++attempt) {
+     if (dfn.vkGetPipelineCacheData(device, vk_pipeline_cache_, &cache_size,
+-                                   nullptr) == VK_SUCCESS &&
+-        cache_size > 0) {
+-      std::vector<uint8_t> cache_data(cache_size);
+-      if (dfn.vkGetPipelineCacheData(device, vk_pipeline_cache_, &cache_size,
+-                                     cache_data.data()) == VK_SUCCESS) {
+-        if (FILE* cache_file =
+-                xe::filesystem::OpenFile(vk_pipeline_cache_path_, "wb")) {
+-          fwrite(cache_data.data(), 1, cache_size, cache_file);
+-          fclose(cache_file);
+-          XELOGI("Saved {} bytes of VkPipelineCache data", cache_size);
+-        }
+-      }
++                                   nullptr) != VK_SUCCESS) {
++      return false;
+     }
++    cache_data.resize(cache_size);
++    result = dfn.vkGetPipelineCacheData(device, vk_pipeline_cache_,
++                                        &cache_size, cache_data.data());
++  }
++  if (result != VK_SUCCESS) {
++    return false;
++  }
++  // The driver may rewrite entries without changing the size, so the content
++  // is compared too.
++  const uint64_t cache_hash = XXH3_64bits(cache_data.data(), cache_size);
++  if (vk_pipeline_cache_saved_size_ != 0 &&
++      cache_size == vk_pipeline_cache_saved_size_ &&
++      cache_hash == vk_pipeline_cache_saved_hash_) {
++    return true;
++  }
++
++  std::filesystem::path temp_path = vk_pipeline_cache_path_;
++  temp_path += ".tmp";
++  FILE* cache_file = xe::filesystem::OpenFile(temp_path, "wb");
++  if (!cache_file) {
++    XELOGW("VulkanPipelineCache: Cannot create {}",
++           xe::strip_pii(xe::path_to_utf8(temp_path)));
++    return false;
++  }
++  bool written =
++      fwrite(cache_data.data(), 1, cache_size, cache_file) == cache_size &&
++      fflush(cache_file) == 0;
++#if XE_PLATFORM_WIN32
++  written = written && _commit(_fileno(cache_file)) == 0;
++#else
++  written = written && fsync(fileno(cache_file)) == 0;
++#endif
++  written = fclose(cache_file) == 0 && written;
++  std::error_code ec;
++  if (written) {
++    std::filesystem::rename(temp_path, vk_pipeline_cache_path_, ec);
++    written = !ec;
++  }
++  if (!written) {
++    std::filesystem::remove(temp_path, ec);
++    XELOGW("VulkanPipelineCache: Failed to write {}",
++           xe::strip_pii(xe::path_to_utf8(vk_pipeline_cache_path_)));
++    return false;
++  }
++#if !XE_PLATFORM_WIN32
++  // Makes the rename durable; best effort, the file itself is already synced.
++  const int dir_fd = open(vk_pipeline_cache_path_.parent_path().c_str(),
++                          O_RDONLY | O_DIRECTORY);
++  if (dir_fd >= 0) {
++    (void)fsync(dir_fd);
++    close(dir_fd);
++  }
++#endif
++  vk_pipeline_cache_saved_size_ = cache_size;
++  vk_pipeline_cache_saved_hash_ = cache_hash;
++  XELOGI("Saved {} bytes of VkPipelineCache data", cache_size);
++  return true;
++}
++
++void VulkanPipelineCache::ShutdownShaderStorage() {
++  // Save VkPipelineCache to disk before shutting down storage.
++  {
++    std::lock_guard<std::mutex> cache_file_lock(vk_pipeline_cache_file_mutex_);
++    SaveVkPipelineCacheLocked();
++    vk_pipeline_cache_path_.clear();
+   }
+-  vk_pipeline_cache_path_.clear();
+ 
+   // Shut down the storage writer (closes files, stops write thread).
+   storage_writer_.ShutdownShaderStorage();
+diff --git a/src/xenia/gpu/vulkan/vulkan_pipeline_cache.h b/src/xenia/gpu/vulkan/vulkan_pipeline_cache.h
+index 09cfc76f3..58094f231 100644
+--- a/src/xenia/gpu/vulkan/vulkan_pipeline_cache.h
++++ b/src/xenia/gpu/vulkan/vulkan_pipeline_cache.h
+@@ -159,6 +159,10 @@ class VulkanPipelineCache : public GuestSpirvShaderCache::Host {
+       const std::filesystem::path& cache_root, uint32_t title_id, bool blocking,
+       std::function<void()> completion_callback = nullptr);
+   void ShutdownShaderStorage();
++  // Writes the driver's VkPipelineCache data atomically (temporary file,
++  // fsync, rename). True when it was written or is unchanged since the last
++  // write. Callable from any thread.
++  bool SaveVkPipelineCache();
+ 
+   void EndSubmission();
+   // Whether the non-blocking storage warm-up is still creating pipelines.
+@@ -662,6 +666,14 @@ class VulkanPipelineCache : public GuestSpirvShaderCache::Host {
+ 
+   // VkPipelineCache persistence path.
+   std::filesystem::path vk_pipeline_cache_path_;
++  // Taken wherever vk_pipeline_cache_ or vk_pipeline_cache_path_ is replaced
++  // or destroyed, and by SaveVkPipelineCache.
++  std::mutex vk_pipeline_cache_file_mutex_;
++  // Size and XXH3 of the last write of the cache file in this session; size 0
++  // for none.
++  size_t vk_pipeline_cache_saved_size_ = 0;
++  uint64_t vk_pipeline_cache_saved_hash_ = 0;
++  bool SaveVkPipelineCacheLocked();
+ };
+ 
+ }  // namespace vulkan

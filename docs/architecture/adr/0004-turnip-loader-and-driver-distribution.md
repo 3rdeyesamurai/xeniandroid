@@ -45,3 +45,39 @@ Recorded after Phase 3 so this ADR matches the shipped code; the Decision above 
 
 ## Verification
 - `GATE-C6` (`check-no-libvulkan.sh`); host unit tests for SHA-256 verification, Zip Slip / symlink / bomb rejection, ELF64 AArch64 validation, `TU_DEBUG=sysmem` env handling, and rollback state machine.
+
+## Amendment 1 (2026-12-25): libadrenotools vendored and patched; rollback goes to the device driver
+
+Full record: [ADR-0013](0013-turnip-adrenotools-sustained-30-and-pipeline-cache.md). Contract: [`turnip-adrenotools-and-sustained-30.md`](../contracts/ffi/turnip-adrenotools-and-sustained-30.md). Not implemented; nothing here is verified on a device.
+
+### Context
+
+- The owner decided on 2026-12-25 to vendor libadrenotools so the bundled Turnip package can be used.
+- Upstream liblinkernsbypass at the decision 2 pin runs a library constructor that makes a page RWX (`EC-3`) and crashes apps with `SIGILL` on Android 17 builds with BTI. The fixes are open upstream PRs (`bylaws/liblinkernsbypass#6`, `bylaws/libadrenotools#27`).
+- libadrenotools' hook falls back to the device's own driver without an error when the custom driver fails to load, so "never silently fall back" cannot be enforced at load time; it has to be checked afterwards.
+- The bundled binary reports `Mesa 26.0.0-devel (git-9a720fe0e4)`. Decision 3's "Mesa `>= 901c006e…`" was not checked against it.
+
+### Decision
+
+1. **Decision 2 is carried out** with the pins it names, plus two vendored patch files that apply the two PRs above. Only the loader, hook and linker-namespace sources are copied (no `bcenabler`, no file-redirect or GPU-allocation hooks). They build as three separate shared libraries (`libadrenotools.so`, `libhook_impl.so`, `libmain_hook.so`) that nothing links. `turnip_loader` `dlopen`s `libadrenotools.so` only when a custom driver is selected. `useLegacyPackaging = true` is now required, because `nativeLibraryDir` is libadrenotools' hook directory. The sealed-`memfd` + `sphal` loader of the Implementation Amendment is removed.
+2. **Decision 4, last bullet, is replaced.** A load failure, a `vkCreateInstance` failure, or a probe that does not report `VK_DRIVER_ID_MESA_TURNIP` rolls back to **the device's own driver** (no active custom driver). It does not roll back to a previous Turnip package. The failure is never silent: the reason is named in `xe_rt_last_error` and shown in the Driver Manager. Success is decided by `VkPhysicalDeviceDriverProperties::driverID`, not by a non-NULL handle. This aligns ADR-0004 with ADR-0011 decision 4.
+3. **Decision 4 gains package checks:**
+   - exactly one ELF entry;
+   - the entry library exports `HMI`;
+   - a `DT_NEEDED` allowlist without `libvulkan.so`;
+   - `meta.json` `libraryName` equals the entry library;
+   - the library's own SHA-256 is recorded at import and re-checked before every load.
+4. **Changing the active driver needs an app restart.** The driver is opened once, at start-up, before any title, with a crash guard: if the previous start with a driver did not finish, that driver is deactivated.
+5. **Kill switch:** `debug.xf7.custom_driver=0` turns custom drivers off.
+
+### Consequences
+
+- **The Implementation Amendment's "Loading" bullet no longer describes the design.** Its claim that SELinux forbids executing an `app_data_file` is restated as unverified risk R13-3. libadrenotools loads the driver from `filesDir`.
+- Decision 3's Mesa minimum needs reconciling with the binary's own version string (ADR-0013 risk R13-2).
+- 16 KiB `PT_LOAD` alignment stays mandatory for imported drivers (`NG-6`), so some community packages are refused.
+
+### Verification
+
+- Host: the `zip_safe` and registry unit tests of ADR-0013's work split.
+- `apk_audit.py` `CHECKS=C4,C5,C6,APK,ADT` on the APK.
+- On device: ADR-0013 device checks 1, 2, 5 and 6.

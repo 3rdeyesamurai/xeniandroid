@@ -6,6 +6,10 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
+#[cfg(all(test, feature = "alloc_guard"))]
+#[global_allocator]
+static ALLOC_GUARD: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
+
 pub const STATUS_OK: i32 = 0;
 pub const STATUS_INVALID_ARG: i32 = -1;
 pub const STATUS_NOT_INITIALIZED: i32 = -2;
@@ -55,26 +59,24 @@ pub struct XeAudioStats {
     pub _pad: [u8; 6],
 }
 
-#[repr(align(64))]
-struct CachePaddedUsize(AtomicUsize);
-
 /// Maximum stereo ring capacity in frames (1 MiB frames = 2M f32 samples = 8 MiB) (`CR-M2`).
 pub const MAX_RING_CAPACITY_FRAMES: usize = 1 << 20;
 
-/// Lock-free SPSC PCM sample ring buffer for real-time AAudio/Oboe callback consumption.
-/// Uses lock-free `AtomicBool` single-producer / single-consumer busy guards so concurrent
-/// same-role callers can never trigger data-race UB on `UnsafeCell` (`CR-M1`).
+/// Wait-free SPSC PCM sample ring for real-time `AAudio` callback consumption, backed by
+/// `rtrb`. The FFI may call either role from any thread, so each half sits behind a
+/// compare-and-swap busy guard: a second caller of the same role gets `0` instead of racing
+/// (`CR-M1`). Neither push nor pop allocates.
 pub struct AudioSpscRing {
-    buf: Box<[UnsafeCell<f32>]>,
-    mask: usize,
-    write_idx: CachePaddedUsize,
-    read_idx: CachePaddedUsize,
+    producer: UnsafeCell<rtrb::Producer<f32>>,
+    consumer: UnsafeCell<rtrb::Consumer<f32>>,
+    capacity: usize,
     producer_busy: AtomicBool,
     consumer_busy: AtomicBool,
 }
 
-// SAFETY: SPSC protocol synchronizes producer vs consumer via Acquire/Release on write_idx and read_idx;
-// producer_busy and consumer_busy CAS guards enforce exclusive access within each role without blocking.
+// SAFETY: `producer` is only touched while `producer_busy` is held and `consumer` only while
+// `consumer_busy` is held (Acquire on take, Release on give back), so each half has one user at a
+// time; rtrb's `Producer` and `Consumer` are `Send` and synchronise with each other internally.
 unsafe impl Sync for AudioSpscRing {}
 
 impl AudioSpscRing {
@@ -84,15 +86,11 @@ impl AudioSpscRing {
         if capacity_samples == 0 || !capacity_samples.is_power_of_two() {
             return None;
         }
-        let mut buf = Vec::with_capacity(capacity_samples);
-        for _ in 0..capacity_samples {
-            buf.push(UnsafeCell::new(0.0));
-        }
+        let (producer, consumer) = rtrb::RingBuffer::new(capacity_samples);
         Some(Self {
-            buf: buf.into_boxed_slice(),
-            mask: capacity_samples - 1,
-            write_idx: CachePaddedUsize(AtomicUsize::new(0)),
-            read_idx: CachePaddedUsize(AtomicUsize::new(0)),
+            producer: UnsafeCell::new(producer),
+            consumer: UnsafeCell::new(consumer),
+            capacity: capacity_samples,
             producer_busy: AtomicBool::new(false),
             consumer_busy: AtomicBool::new(false),
         })
@@ -100,66 +98,51 @@ impl AudioSpscRing {
 
     #[must_use]
     pub fn capacity(&self) -> usize {
-        self.buf.len()
+        self.capacity
+    }
+
+    fn try_take(busy: &AtomicBool) -> bool {
+        busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
     }
 
     /// Producer-only non-blocking push. Returns number of samples written (0 if another producer is active).
     pub fn push_slice(&self, samples: &[f32]) -> usize {
-        if self
-            .producer_busy
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
+        if !Self::try_take(&self.producer_busy) {
             return 0;
         }
-        let w = self.write_idx.0.load(Ordering::Relaxed);
-        let r = self.read_idx.0.load(Ordering::Acquire);
-        let free = self.buf.len().saturating_sub(w.wrapping_sub(r));
-        let n = usize::min(free, samples.len());
-        for (i, &sample) in samples.iter().take(n).enumerate() {
-            let idx = w.wrapping_add(i) & self.mask;
-            // SAFETY: Producer exclusively owns slots in [w, w + n) while producer_busy is true.
-            unsafe {
-                *self.buf[idx].get() = sample;
-            }
-        }
-        if n > 0 {
-            self.write_idx.0.store(w.wrapping_add(n), Ordering::Release);
-        }
+        // SAFETY: `producer_busy` was taken with Acquire above and is released with Release below, so this is the only reference to the producer.
+        let producer = unsafe { &mut *self.producer.get() };
+        let (pushed, _) = producer.push_partial_slice(samples);
+        let n = pushed.len();
         self.producer_busy.store(false, Ordering::Release);
         n
     }
 
     /// Consumer-only RT-safe non-blocking pop. Returns number of samples read (0 if another consumer is active).
     pub fn pop_slice(&self, out: &mut [f32]) -> usize {
-        if self
-            .consumer_busy
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
+        if !Self::try_take(&self.consumer_busy) {
             return 0;
         }
-        let r = self.read_idx.0.load(Ordering::Relaxed);
-        let w = self.write_idx.0.load(Ordering::Acquire);
-        let avail = w.wrapping_sub(r);
-        let n = usize::min(avail, out.len());
-        for (i, dst) in out.iter_mut().take(n).enumerate() {
-            let idx = r.wrapping_add(i) & self.mask;
-            // SAFETY: Consumer exclusively reads slots in [r, r + n) while consumer_busy is true.
-            *dst = unsafe { *self.buf[idx].get() };
-        }
-        if n > 0 {
-            self.read_idx.0.store(r.wrapping_add(n), Ordering::Release);
-        }
+        // SAFETY: `consumer_busy` was taken with Acquire above and is released with Release below, so this is the only reference to the consumer.
+        let consumer = unsafe { &mut *self.consumer.get() };
+        let (popped, _) = consumer.pop_partial_slice(out);
+        let n = popped.len();
         self.consumer_busy.store(false, Ordering::Release);
         n
     }
 
+    /// Samples ready to pop, or `None` if a pop is in flight. Never waits, so it cannot delay
+    /// the consumer callback.
     #[must_use]
-    pub fn available_samples(&self) -> usize {
-        let w = self.write_idx.0.load(Ordering::Acquire);
-        let r = self.read_idx.0.load(Ordering::Acquire);
-        w.wrapping_sub(r)
+    pub fn available_samples(&self) -> Option<usize> {
+        if !Self::try_take(&self.consumer_busy) {
+            return None;
+        }
+        // SAFETY: `consumer_busy` is held (Acquire above, Release below), so no `&mut` to the consumer exists.
+        let slots = unsafe { &*self.consumer.get() }.slots();
+        self.consumer_busy.store(false, Ordering::Release);
+        Some(slots)
     }
 }
 
@@ -716,6 +699,79 @@ mod tests {
         for (got, want) in out.iter().zip(expect) {
             assert!((got - want).abs() < 1e-4, "{out:?} vs {expect:?}");
         }
+    }
+
+    #[test]
+    fn ring_capacity_full_and_empty_semantics() {
+        assert!(AudioSpscRing::new(0).is_none());
+        assert!(AudioSpscRing::new(96).is_none());
+        let ring = AudioSpscRing::new(64).expect("pow2");
+        assert_eq!(ring.capacity(), 64);
+        let mut out = [0.0f32; 8];
+        assert_eq!(ring.pop_slice(&mut out), 0);
+        assert_eq!(ring.push_slice(&[0.5; 100]), 64);
+        assert_eq!(ring.available_samples(), Some(64));
+        assert_eq!(ring.push_slice(&[0.5; 1]), 0);
+        assert_eq!(ring.pop_slice(&mut out), 8);
+        assert_eq!(ring.available_samples(), Some(56));
+        assert_eq!(ring.push_slice(&[0.25; 10]), 8);
+
+        assert!(AudioSpscRing::try_take(&ring.consumer_busy));
+        assert_eq!(ring.available_samples(), None);
+        ring.consumer_busy.store(false, Ordering::Release);
+        assert_eq!(ring.available_samples(), Some(64));
+    }
+
+    #[cfg(feature = "alloc_guard")]
+    #[test]
+    fn callback_render_and_downmix_submit_do_not_allocate() {
+        let stereo = AudioEngine::new(XeAudioConfig {
+            ring_capacity_frames: 512,
+            ..XeAudioConfig::default()
+        })
+        .expect("stereo engine");
+        let pcm = [0.25f32; 2 * 256];
+        assert_eq!(stereo.submit_interleaved(&pcm, 256), Ok(256));
+        let mut period = [0.0f32; 2 * 192];
+        assert_no_alloc::assert_no_alloc(|| stereo.render_stereo_callback(&mut period));
+        assert!(period.iter().all(|&s| (s - 0.25).abs() < 1e-6));
+
+        let surround = AudioEngine::new(XeAudioConfig {
+            channels: 6,
+            ring_capacity_frames: 512,
+            ..XeAudioConfig::default()
+        })
+        .expect("5.1 engine");
+        let block = [0.1f32; 6 * 256];
+        let written = assert_no_alloc::assert_no_alloc(|| surround.submit_interleaved(&block, 256));
+        assert_eq!(written, Ok(256));
+    }
+
+    #[cfg(feature = "alloc_guard")]
+    #[test]
+    fn ffi_render_through_underrun_fade_does_not_allocate() {
+        let _serial = GLOBAL_ENGINE_TEST_LOCK.lock().expect("test lock");
+        let cfg = XeAudioConfig {
+            ring_capacity_frames: 256,
+            ..XeAudioConfig::default()
+        };
+        assert_eq!(xe_audio_init(&raw const cfg), STATUS_OK);
+        let pcm = [0.5f32; 2 * 4];
+        let mut written = 0u32;
+        let mut out = [1.0f32; 2 * 192];
+        let (submit_rc, render_rc) = assert_no_alloc::assert_no_alloc(|| {
+            let submit_rc = xe_audio_submit_f32(pcm.as_ptr(), 4, &raw mut written);
+            // 192 frames requested with 4 queued: the rest is the underrun fade branch.
+            let render_rc = xe_audio_render_stereo_f32(out.as_mut_ptr(), 192);
+            (submit_rc, render_rc)
+        });
+        assert_eq!((submit_rc, render_rc, written), (STATUS_OK, STATUS_OK, 4));
+        assert!(out[..8].iter().all(|&s| s > 0.0));
+        assert!(out[out.len() - 2..].iter().all(|&s| s.abs() < 1e-6));
+        let mut stats = XeAudioStats::default();
+        assert_eq!(xe_audio_get_stats(&raw mut stats), STATUS_OK);
+        assert_eq!(stats.underrun_count, 1);
+        assert_eq!(xe_audio_shutdown(), STATUS_OK);
     }
 
     #[test]

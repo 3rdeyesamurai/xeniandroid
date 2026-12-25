@@ -1,625 +1,430 @@
+//! Bookkeeping-only GPU allocation binning (ADR-0005 amendment 1, `docs/architecture/perf-60fps.md`
+//! rows A-2, A-5, A-7, A-8).
+//!
+//! Library-only: no production caller, no FFI export. It owns no memory (no `VkDeviceMemory`, no
+//! `mmap`, no `madvise`); it hands out offsets and indices that a caller maps onto memory it owns.
+#![forbid(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(clippy::all, clippy::pedantic)]
 
-use core::num::NonZeroU32;
 use std::collections::VecDeque;
 
-use page_size::{align_up, host_page_size, madvise_dontneed_threshold, reclaim_large_buffer};
+use slotmap::SlotMap;
 
 // ---------------------------------------------------------------------------
-// Compile-time BlockCount vs TexelCount Newtypes (Tier 1 BC3 Volume Safety)
+// G-1: offset allocation
 // ---------------------------------------------------------------------------
 
-/// Distinct newtype for block-compressed counts (e.g. `ceil(texels / 4)` for 4x4 S3TC/BC blocks),
-/// preventing 4.0x 3D depth-slice stride bugs at compile time.
-#[repr(transparent)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct BlockCount(pub u32);
-
-/// Distinct newtype for raw texel counts.
-#[repr(transparent)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct TexelCount(pub u32);
-
-impl TexelCount {
-    /// Converts texel extent along one 4x4-block axis into `BlockCount` via `ceil(texels / 4)`.
-    #[must_use]
-    pub const fn to_bc_blocks(self) -> BlockCount {
-        BlockCount(self.0.div_ceil(4))
-    }
-}
-
-/// Computes the exact 3D BC volume slice stride in bytes (`row_pitch * ceil(height / 4)`).
-#[must_use]
-pub const fn bc3d_slice_stride_bytes(row_pitch_bytes: u32, height_texels: TexelCount) -> u64 {
-    (row_pitch_bytes as u64) * (height_texels.to_bc_blocks().0 as u64)
-}
+pub use offset_allocator::{
+    Allocation as OffsetAlloc, Allocator as OffsetAllocator, StorageReport,
+};
 
 // ---------------------------------------------------------------------------
-// Tier 1: O(1) OffsetAllocator (256 Float Bins: 5-bit exp + 3-bit mantissa)
+// G-2: texture cache (generational handles, intrusive LRU, timeline-gated retirement)
 // ---------------------------------------------------------------------------
 
-const NUM_TOP_BINS: usize = 32;
-const BINS_PER_LEAF: usize = 8;
-const NUM_LEAF_BINS: usize = NUM_TOP_BINS * BINS_PER_LEAF; // 256
-const MAX_LEAF_BIN_U32: u32 = 255;
-const MANTISSA_BITS: u32 = 3;
-const MANTISSA_VALUE: u32 = 1 << MANTISSA_BITS;
-const MANTISSA_MASK: u32 = MANTISSA_VALUE - 1;
-const NO_NODE: u32 = u32::MAX;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct OffsetAlloc {
-    pub offset: u32,
-    pub metadata: u32,
+slotmap::new_key_type! {
+    /// Generational handle; a handle whose entry was removed never resolves again.
+    pub struct TexHandle;
 }
 
-#[derive(Debug, Clone, Copy)]
-struct OffsetNode {
-    data_offset: u32,
-    data_size: u32,
-    bin_list_prev: u32,
-    bin_list_next: u32,
-    neighbor_prev: u32,
-    neighbor_next: u32,
-    used: bool,
-}
-
-impl Default for OffsetNode {
-    fn default() -> Self {
-        Self {
-            data_offset: 0,
-            data_size: 0,
-            bin_list_prev: NO_NODE,
-            bin_list_next: NO_NODE,
-            neighbor_prev: NO_NODE,
-            neighbor_next: NO_NODE,
-            used: false,
-        }
-    }
-}
-
-fn uint_to_float_round_up(size: u32) -> u32 {
-    if size < MANTISSA_VALUE {
-        return size;
-    }
-    let highest_bit = size.ilog2();
-    let mantissa_start_bit = highest_bit - MANTISSA_BITS;
-    let exp = mantissa_start_bit + 1;
-    let mut mantissa = (size >> mantissa_start_bit) & MANTISSA_MASK;
-    let low_bits_mask = (1u32 << mantissa_start_bit) - 1;
-    if (size & low_bits_mask) != 0 {
-        mantissa += 1;
-    }
-    (exp << MANTISSA_BITS) + mantissa
-}
-
-fn uint_to_float_round_down(size: u32) -> u32 {
-    if size < MANTISSA_VALUE {
-        return size;
-    }
-    let highest_bit = size.ilog2();
-    let mantissa_start_bit = highest_bit - MANTISSA_BITS;
-    let exp = mantissa_start_bit + 1;
-    let mantissa = (size >> mantissa_start_bit) & MANTISSA_MASK;
-    (exp << MANTISSA_BITS) | mantissa
-}
-
-fn find_lowest_set_bit_after(bit_mask: u32, start_bit_index: u32) -> Option<u32> {
-    if start_bit_index >= 32 {
-        return None;
-    }
-    let mask_before_start = (1u32 << start_bit_index) - 1;
-    let masked = bit_mask & !mask_before_start;
-    if masked == 0 {
-        None
-    } else {
-        Some(masked.trailing_zeros())
-    }
-}
-
-/// Strictly O(1) out-of-band offset allocator using 256 float bins (max 12.5%, avg 6.25% waste)
-/// with O(1) neighbor coalescing for Vulkan staging belts, buffer sub-allocation, and Xenos eDRAM.
-pub struct OffsetAllocator {
-    size: u32,
-    used_bins_top: u32,
-    used_bins: [u8; NUM_TOP_BINS],
-    bin_indices: [u32; NUM_LEAF_BINS],
-    nodes: Vec<OffsetNode>,
-    free_nodes: Vec<u32>,
-    free_storage: u32,
-}
-
-impl OffsetAllocator {
-    /// Creates an allocator managing `size` abstract units (bytes or 5,120-byte eDRAM tiles)
-    /// with pre-reserved node storage up to `max_allocs`.
-    #[must_use]
-    pub fn new(size: u32, max_allocs: u32) -> Self {
-        let cap = (max_allocs as usize).max(16);
-        let mut alloc = Self {
-            size,
-            used_bins_top: 0,
-            used_bins: [0; NUM_TOP_BINS],
-            bin_indices: [NO_NODE; NUM_LEAF_BINS],
-            nodes: Vec::with_capacity(cap),
-            free_nodes: Vec::with_capacity(cap),
-            free_storage: 0,
-        };
-        if size > 0 {
-            alloc.insert_node_into_bin(size, 0);
-        }
-        alloc
-    }
-
-    #[must_use]
-    pub const fn free_storage(&self) -> u32 {
-        self.free_storage
-    }
-
-    /// Allocates `size` units in O(1) time without touching GPU memory.
-    pub fn allocate(&mut self, size: u32) -> Option<OffsetAlloc> {
-        if size == 0 || size > self.free_storage {
-            return None;
-        }
-        let min_bin = uint_to_float_round_up(size).min(MAX_LEAF_BIN_U32);
-        let min_top_bin = (min_bin >> MANTISSA_BITS) as usize;
-        let min_leaf_bin = min_bin & MANTISSA_MASK;
-
-        let mut top_bin_index = min_top_bin;
-        let mut leaf_bin_index: Option<u32> = None;
-
-        if (self.used_bins_top & (1u32 << top_bin_index)) != 0 {
-            leaf_bin_index = find_lowest_set_bit_after(u32::from(self.used_bins[top_bin_index]), min_leaf_bin);
-        }
-        if leaf_bin_index.is_none() {
-            let next_top = find_lowest_set_bit_after(
-                self.used_bins_top,
-                u32::try_from(top_bin_index + 1).ok()?,
-            )?;
-            top_bin_index = next_top as usize;
-            let all_leaf = u32::from(self.used_bins[top_bin_index]);
-            if all_leaf == 0 {
-                return None;
-            }
-            leaf_bin_index = Some(all_leaf.trailing_zeros());
-        }
-
-        let bin_index = (top_bin_index << MANTISSA_BITS) | (leaf_bin_index? as usize);
-        let node_index = self.bin_indices[bin_index];
-        if node_index == NO_NODE {
-            return None;
-        }
-
-        let total_size = self.nodes[node_index as usize].data_size;
-        if total_size < size {
-            return None;
-        }
-        let offset = self.nodes[node_index as usize].data_offset;
-        self.remove_node_from_bin(node_index);
-
-        let remainder = total_size - size;
-        self.nodes[node_index as usize].data_size = size;
-        self.nodes[node_index as usize].used = true;
-
-        if remainder > 0 {
-            let next_node = self.insert_node_into_bin(remainder, offset + size);
-            let old_neighbor_next = self.nodes[node_index as usize].neighbor_next;
-            self.nodes[node_index as usize].neighbor_next = next_node;
-            self.nodes[next_node as usize].neighbor_prev = node_index;
-            self.nodes[next_node as usize].neighbor_next = old_neighbor_next;
-            if old_neighbor_next != NO_NODE {
-                self.nodes[old_neighbor_next as usize].neighbor_prev = next_node;
-            }
-        }
-
-        Some(OffsetAlloc {
-            offset,
-            metadata: node_index,
-        })
-    }
-
-    /// Frees `alloc` in O(1) time with immediate left/right neighbor coalescing.
-    pub fn free(&mut self, alloc: OffsetAlloc) {
-        let node_index = alloc.metadata;
-        let Some(node) = self.nodes.get(node_index as usize).copied() else {
-            return;
-        };
-        if !node.used {
-            return;
-        }
-        let mut offset = node.data_offset;
-        let mut size = node.data_size;
-        let mut prev = node.neighbor_prev;
-        let mut next = node.neighbor_next;
-
-        if prev != NO_NODE && !self.nodes[prev as usize].used {
-            let prev_node = self.nodes[prev as usize];
-            offset = prev_node.data_offset;
-            size += prev_node.data_size;
-            let prev_prev = prev_node.neighbor_prev;
-            self.remove_node_from_bin(prev);
-            self.recycle_node(prev);
-            prev = prev_prev;
-        }
-        if next != NO_NODE && !self.nodes[next as usize].used {
-            let next_node = self.nodes[next as usize];
-            size += next_node.data_size;
-            let next_next = next_node.neighbor_next;
-            self.remove_node_from_bin(next);
-            self.recycle_node(next);
-            next = next_next;
-        }
-
-        self.recycle_node(node_index);
-        let merged = self.insert_node_into_bin(size, offset);
-        self.nodes[merged as usize].neighbor_prev = prev;
-        self.nodes[merged as usize].neighbor_next = next;
-        if prev != NO_NODE {
-            self.nodes[prev as usize].neighbor_next = merged;
-        }
-        if next != NO_NODE {
-            self.nodes[next as usize].neighbor_prev = merged;
-        }
-    }
-
-    fn alloc_node_slot(&mut self) -> u32 {
-        if let Some(idx) = self.free_nodes.pop() {
-            self.nodes[idx as usize] = OffsetNode::default();
-            idx
-        } else {
-            let idx = u32::try_from(self.nodes.len()).unwrap_or(NO_NODE - 1);
-            self.nodes.push(OffsetNode::default());
-            idx
-        }
-    }
-
-    fn recycle_node(&mut self, idx: u32) {
-        self.nodes[idx as usize] = OffsetNode::default();
-        self.free_nodes.push(idx);
-    }
-
-    fn insert_node_into_bin(&mut self, size: u32, offset: u32) -> u32 {
-        let bin_index = uint_to_float_round_down(size).min(MAX_LEAF_BIN_U32) as usize;
-        let top_bin = bin_index >> MANTISSA_BITS;
-        let leaf_bin = bin_index & (MANTISSA_MASK as usize);
-
-        let head = self.bin_indices[bin_index];
-        if head == NO_NODE {
-            self.used_bins[top_bin] |= 1u8 << leaf_bin;
-            self.used_bins_top |= 1u32 << top_bin;
-        }
-
-        let node_idx = self.alloc_node_slot();
-        self.nodes[node_idx as usize].data_offset = offset;
-        self.nodes[node_idx as usize].data_size = size;
-        self.nodes[node_idx as usize].bin_list_next = head;
-        self.nodes[node_idx as usize].used = false;
-        if head != NO_NODE {
-            self.nodes[head as usize].bin_list_prev = node_idx;
-        }
-        self.bin_indices[bin_index] = node_idx;
-        self.free_storage = self.free_storage.saturating_add(size);
-        node_idx
-    }
-
-    fn remove_node_from_bin(&mut self, node_idx: u32) {
-        let node = self.nodes[node_idx as usize];
-        self.free_storage = self.free_storage.saturating_sub(node.data_size);
-        if node.bin_list_prev == NO_NODE {
-            let bin_index =
-                uint_to_float_round_down(node.data_size).min(MAX_LEAF_BIN_U32) as usize;
-            let top_bin = bin_index >> MANTISSA_BITS;
-            let leaf_bin = bin_index & (MANTISSA_MASK as usize);
-            self.bin_indices[bin_index] = node.bin_list_next;
-            if node.bin_list_next == NO_NODE {
-                self.used_bins[top_bin] &= !(1u8 << leaf_bin);
-                if self.used_bins[top_bin] == 0 {
-                    self.used_bins_top &= !(1u32 << top_bin);
-                }
-            } else {
-                self.nodes[node.bin_list_next as usize].bin_list_prev = NO_NODE;
-            }
-        } else {
-            self.nodes[node.bin_list_prev as usize].bin_list_next = node.bin_list_next;
-            if node.bin_list_next != NO_NODE {
-                self.nodes[node.bin_list_next as usize].bin_list_prev = node.bin_list_prev;
-            }
-        }
-        self.nodes[node_idx as usize].bin_list_prev = NO_NODE;
-        self.nodes[node_idx as usize].bin_list_next = NO_NODE;
-    }
-
-    #[must_use]
-    pub const fn total_size(&self) -> u32 {
-        self.size
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Tier 4: Generational SlotMap + Intrusive O(1) LRU Texture Cache
-// ---------------------------------------------------------------------------
-
-/// Generational handle with ABA/stale-handle protection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct TexHandle {
-    pub index: u32,
-    pub generation: NonZeroU32,
-}
-
-#[derive(Debug, Clone, Copy)]
+/// One cached texture. `vram_slice` belongs to the cache while the entry lives; callers must not
+/// free a copy of it.
+#[derive(Clone, Copy)]
 pub struct CachedTexture {
     pub guest_addr: u32,
     pub vram_slice: OffsetAlloc,
     pub last_used_timeline: u64,
-    pub lru_prev: Option<TexHandle>,
-    pub lru_next: Option<TexHandle>,
+    lru_prev: Option<TexHandle>,
+    lru_next: Option<TexHandle>,
 }
 
-struct ArenaSlot {
-    generation: NonZeroU32,
-    entry: Option<CachedTexture>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheError {
+    Full,
+    RetireQueueFull,
+    UnknownHandle,
 }
 
-/// Zero-allocation-per-frame GPU texture cache manager integrating `OffsetAllocator`,
-/// generational handles, intrusive O(1) LRU eviction, and Vulkan timeline-semaphore gating.
+/// Largest accepted `max_entries`: keeps `4 * max_entries + 1` below `offset-allocator`'s
+/// `u32::MAX - 1` node limit, which it enforces with a panic.
+pub const MAX_CACHE_ENTRIES: u32 = (u32::MAX - 3) / 4;
+
+/// Texture cache whose per-frame operations never allocate: the slot map, the allocator's node
+/// pool and the retire queue are sized in [`ZeroAllocTextureCache::new`] and never grow.
 pub struct ZeroAllocTextureCache {
-    slots: Vec<ArenaSlot>,
-    free_slots: Vec<u32>,
-    vram_bins: OffsetAllocator,
+    entries: SlotMap<TexHandle, CachedTexture>,
+    vram: OffsetAllocator,
+    vram_units: u32,
+    max_entries: usize,
+    retire_capacity: usize,
     lru_head: Option<TexHandle>,
     lru_tail: Option<TexHandle>,
+    /// Slices waiting for the GPU timeline; tags never decrease from front to back.
     pending_retire: VecDeque<(u64, OffsetAlloc)>,
 }
 
 impl ZeroAllocTextureCache {
-    /// Pre-allocates dense arena slots and `pending_retire` queue at startup so hot loops
-    /// perform zero heap allocations.
+    /// Reserves everything up front: a slot map for `max_entries`, an allocator over `vram_units`
+    /// with `4 * max_entries + 1` nodes, and a retire queue of `2 * max_entries`.
+    ///
+    /// `max_entries` is clamped to `1..=MAX_CACHE_ENTRIES` (`offset-allocator` panics outside it).
     #[must_use]
-    pub fn new(vram_bytes: u32, max_entries: usize) -> Self {
-        let cap = max_entries.clamp(64, u32::MAX as usize);
-        let mut slots = Vec::with_capacity(cap);
-        let mut free_slots = Vec::with_capacity(cap);
-        for i in 0..cap {
-            slots.push(ArenaSlot {
-                generation: NonZeroU32::MIN,
-                entry: None,
-            });
-            free_slots.push(u32::try_from(cap - 1 - i).unwrap_or(0));
-        }
+    pub fn new(vram_units: u32, max_entries: u32) -> Self {
+        let max_entries = max_entries.clamp(1, MAX_CACHE_ENTRIES);
+        let entries = max_entries as usize;
         Self {
-            slots,
-            free_slots,
-            vram_bins: OffsetAllocator::new(vram_bytes, u32::try_from(cap).unwrap_or(u32::MAX)),
+            entries: SlotMap::with_capacity_and_key(entries),
+            vram: OffsetAllocator::with_max_allocs(vram_units, 4 * max_entries + 1),
+            vram_units,
+            max_entries: entries,
+            retire_capacity: 2 * entries,
             lru_head: None,
             lru_tail: None,
-            pending_retire: VecDeque::with_capacity(cap),
+            pending_retire: VecDeque::with_capacity(2 * entries),
         }
     }
 
-    /// Reclaims completed GPU slices and evicts cold LRU entries without touching global malloc.
-    pub fn allocate_slice(&mut self, bytes: u32, completed_timeline: u64) -> Option<OffsetAlloc> {
-        while let Some(&(tl, _)) = self.pending_retire.front() {
-            if tl <= completed_timeline {
-                let (_, alloc) = self.pending_retire.pop_front()?;
-                self.vram_bins.free(alloc);
-            } else {
-                break;
-            }
+    /// Frees retired slices whose timeline is `<= completed_timeline`, then allocates `units`,
+    /// evicting LRU tail entries whose last use is `<= completed_timeline` until it fits.
+    ///
+    /// Returns `None` (never panics) for `units == 0`, for `units` larger than the whole pool,
+    /// when the LRU tail is still in flight, or when nothing fits after evicting every idle entry.
+    /// `offset-allocator` rounds a request up to its bin size (at most 12.5% more), so a free
+    /// region of exactly `units` can be too small.
+    pub fn allocate_slice(&mut self, units: u32, completed_timeline: u64) -> Option<OffsetAlloc> {
+        self.reclaim(completed_timeline);
+        if units == 0 || units > self.vram_units {
+            return None;
         }
         loop {
-            if let Some(slice) = self.vram_bins.allocate(bytes) {
+            if let Some(slice) = self.vram.allocate(units) {
                 return Some(slice);
             }
             let victim = self.lru_tail?;
-            let entry = self.get(victim)?;
-            if entry.last_used_timeline > completed_timeline {
-                return None; // Graceful skip/defer instead of VRAM corruption or panic
+            if self.entries.get(victim)?.last_used_timeline > completed_timeline {
+                return None;
             }
-            self.evict_tail();
+            self.unlink(victim);
+            let evicted = self.entries.remove(victim)?;
+            self.vram.free(evicted.vram_slice);
         }
     }
 
-    /// Inserts a texture into the pre-allocated arena and links it at the MRU head.
-    pub fn insert(&mut self, guest_addr: u32, vram_slice: OffsetAlloc, timeline: u64) -> Option<TexHandle> {
-        let idx = self.free_slots.pop()?;
-        let slot = &mut self.slots[idx as usize];
-        let handle = TexHandle {
-            index: idx,
-            generation: slot.generation,
-        };
-        slot.entry = Some(CachedTexture {
+    /// Moves `slice` into the cache at the LRU head.
+    ///
+    /// # Errors
+    /// `Err((CacheError::Full, slice))` when `max_entries` entries are live; the slice is handed
+    /// back so the caller can [`free_slice`](Self::free_slice) it.
+    pub fn insert(
+        &mut self,
+        guest_addr: u32,
+        slice: OffsetAlloc,
+        timeline: u64,
+    ) -> Result<TexHandle, (CacheError, OffsetAlloc)> {
+        if self.entries.len() >= self.max_entries {
+            return Err((CacheError::Full, slice));
+        }
+        let handle = self.entries.insert(CachedTexture {
             guest_addr,
-            vram_slice,
+            vram_slice: slice,
             last_used_timeline: timeline,
             lru_prev: None,
-            lru_next: self.lru_head,
+            lru_next: None,
         });
-        if let Some(old_head) = self.lru_head {
-            if let Some(head_entry) = self.get_mut(old_head) {
-                head_entry.lru_prev = Some(handle);
-            }
-        } else {
-            self.lru_tail = Some(handle);
-        }
-        self.lru_head = Some(handle);
-        Some(handle)
+        self.push_front(handle);
+        Ok(handle)
     }
 
-    /// Marks `handle` as recently used in O(1) time.
-    pub fn touch(&mut self, handle: TexHandle, timeline: u64) -> bool {
-        let Some(entry) = self.get(handle) else {
+    #[must_use]
+    pub fn get(&self, h: TexHandle) -> Option<&CachedTexture> {
+        self.entries.get(h)
+    }
+
+    /// Moves `h` to the LRU head and records `timeline` (the recorded value never decreases, so a
+    /// stale timeline cannot make an in-flight entry evictable). Returns `false` for a stale handle.
+    pub fn touch(&mut self, h: TexHandle, timeline: u64) -> bool {
+        let Some(entry) = self.entries.get_mut(h) else {
             return false;
         };
-        if self.lru_head == Some(handle) {
-            if let Some(e) = self.get_mut(handle) {
-                e.last_used_timeline = timeline;
-            }
-            return true;
+        entry.last_used_timeline = entry.last_used_timeline.max(timeline);
+        if self.lru_head != Some(h) {
+            self.unlink(h);
+            self.push_front(h);
         }
-        let prev = entry.lru_prev;
-        let next = entry.lru_next;
-        if let Some(p) = prev {
-            if let Some(pe) = self.get_mut(p) {
-                pe.lru_next = next;
-            }
-        }
-        if let Some(n) = next {
-            if let Some(ne) = self.get_mut(n) {
-                ne.lru_prev = prev;
-            }
-        } else {
-            self.lru_tail = prev;
-        }
-        let old_head = self.lru_head;
-        if let Some(oh) = old_head {
-            if let Some(ohe) = self.get_mut(oh) {
-                ohe.lru_prev = Some(handle);
-            }
-        }
-        if let Some(e) = self.get_mut(handle) {
-            e.lru_prev = None;
-            e.lru_next = old_head;
-            e.last_used_timeline = timeline;
-        }
-        self.lru_head = Some(handle);
         true
     }
 
-    #[must_use]
-    pub fn get(&self, handle: TexHandle) -> Option<&CachedTexture> {
-        let slot = self.slots.get(handle.index as usize)?;
-        if slot.generation != handle.generation {
-            return None;
+    /// Unlinks and removes the entry. Its slice goes to the retire queue and is freed by a later
+    /// [`allocate_slice`](Self::allocate_slice) or [`reclaim`](Self::reclaim) once the GPU has
+    /// passed its tag. The tag is the largest of `last_use_timeline`, the entry's own last use and
+    /// the newest queued tag, so the queue stays ordered and a slice is never freed early.
+    ///
+    /// # Errors
+    /// `UnknownHandle` for a stale handle; `RetireQueueFull` when the queue holds `2 * max_entries`
+    /// slices, in which case the entry stays in place. The queue never grows.
+    pub fn retire(&mut self, h: TexHandle, last_use_timeline: u64) -> Result<(), CacheError> {
+        let Some(entry) = self.entries.get(h) else {
+            return Err(CacheError::UnknownHandle);
+        };
+        if self.pending_retire.len() >= self.retire_capacity {
+            return Err(CacheError::RetireQueueFull);
         }
-        slot.entry.as_ref()
+        let newest = self.pending_retire.back().map_or(0, |&(t, _)| t);
+        let tag = last_use_timeline.max(entry.last_used_timeline).max(newest);
+        self.unlink(h);
+        let Some(removed) = self.entries.remove(h) else {
+            return Err(CacheError::UnknownHandle);
+        };
+        self.pending_retire.push_back((tag, removed.vram_slice));
+        Ok(())
     }
 
-    fn get_mut(&mut self, handle: TexHandle) -> Option<&mut CachedTexture> {
-        let slot = self.slots.get_mut(handle.index as usize)?;
-        if slot.generation != handle.generation {
-            return None;
-        }
-        slot.entry.as_mut()
-    }
-
-    fn evict_tail(&mut self) {
-        if let Some(tail) = self.lru_tail {
-            if let Some(slot) = self.slots.get_mut(tail.index as usize) {
-                if slot.generation == tail.generation {
-                    if let Some(entry) = slot.entry.take() {
-                        slot.generation = slot.generation.checked_add(1).unwrap_or(NonZeroU32::MIN);
-                        self.free_slots.push(tail.index);
-                        self.lru_tail = entry.lru_prev;
-                        if let Some(prev) = self.lru_tail {
-                            if let Some(pe) = self.get_mut(prev) {
-                                pe.lru_next = None;
-                            }
-                        } else {
-                            self.lru_head = None;
-                        }
-                        self.vram_bins.free(entry.vram_slice);
-                    }
-                }
+    /// Frees every retired slice whose tag is `<= completed_timeline`; returns how many.
+    pub fn reclaim(&mut self, completed_timeline: u64) -> usize {
+        let mut freed = 0;
+        while let Some(&(tag, slice)) = self.pending_retire.front() {
+            if tag > completed_timeline {
+                break;
             }
+            self.pending_retire.pop_front();
+            self.vram.free(slice);
+            freed += 1;
         }
+        freed
     }
-}
 
-// ---------------------------------------------------------------------------
-// Vulkan Heap Policy (Adreno 830 sysmem LAZILY_ALLOCATED_BIT Guard & UBWC/AFBC)
-// ---------------------------------------------------------------------------
-
-/// Vulkan memory property bit constants matching `<vulkan/vulkan_core.h>`.
-pub const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: u32 = 0x0000_0001;
-pub const VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT: u32 = 0x0000_0002;
-pub const VK_MEMORY_PROPERTY_HOST_COHERENT_BIT: u32 = 0x0000_0004;
-pub const VK_MEMORY_PROPERTY_HOST_CACHED_BIT: u32 = 0x0000_0008;
-pub const VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT: u32 = 0x0000_0010;
-
-/// Maximum single `VkDeviceMemory` slab allocation (512 MiB, staying safely under Adreno's 1 GB ceiling).
-pub const MAX_ADRENO_SLAB_BYTES: u64 = 512 * 1024 * 1024;
-
-/// Sanitizes requested Vulkan memory property flags against the active Adreno 830 `sysmem` mode.
-/// Critically disables `VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT` when `sysmem` is active to avoid
-/// CPU page-fault overhead behind lazily backed attachments that write out to LPDDR5X.
-#[must_use]
-pub fn sanitize_vulkan_memory_properties(requested_props: u32) -> u32 {
-    if turnip_loader::is_tu_debug_sysmem_enabled() {
-        requested_props & !VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT
-    } else {
-        requested_props
+    /// Frees a slice from [`allocate_slice`](Self::allocate_slice) that was never inserted (or was
+    /// handed back by [`insert`](Self::insert)).
+    ///
+    /// # Panics
+    /// `offset-allocator` asserts when `slice` is already free. Freeing a slice twice, or freeing a
+    /// copy of a slice the cache still owns, is a caller bug (ADR-0012 rule 7).
+    pub fn free_slice(&mut self, slice: OffsetAlloc) {
+        self.vram.free(slice);
     }
-}
 
-// ---------------------------------------------------------------------------
-// Xenos 10 MiB eDRAM Interval-Ownership Tracker (2,048 x 5,120-byte tiles)
-// ---------------------------------------------------------------------------
-
-pub const XENOS_EDRAM_TILE_BYTES: usize = 5_120;
-pub const XENOS_EDRAM_TOTAL_TILES: usize = 2_048;
-
-/// Tracks Xenos eDRAM tile ownership `[base_tile, base_tile + count) mod 2048` in a compact
-/// 256-byte bitset to suppress spurious non-overlapping ownership transfers.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct EdramTileTracker {
-    owned_bits: [u64; XENOS_EDRAM_TOTAL_TILES / 64],
-}
-
-impl EdramTileTracker {
     #[must_use]
-    pub const fn new() -> Self {
-        Self { owned_bits: [0; 32] }
+    pub fn len(&self) -> usize {
+        self.entries.len()
     }
 
-    /// Marks `[base_tile, base_tile + count) mod 2048` as owned and returns `true` if any tile
-    /// overlapped with a previously owned range (requiring a barrier/resolve).
-    pub fn claim_range(&mut self, base_tile: usize, count: usize) -> bool {
-        let mut overlapped = false;
-        for i in 0..count.min(XENOS_EDRAM_TOTAL_TILES) {
-            let tile = (base_tile + i) & (XENOS_EDRAM_TOTAL_TILES - 1);
-            let word = tile >> 6;
-            let bit = 1u64 << (tile & 63);
-            if (self.owned_bits[word] & bit) != 0 {
-                overlapped = true;
-            }
-            self.owned_bits[word] |= bit;
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Number of slices waiting in the retire queue.
+    #[must_use]
+    pub fn pending_retire_len(&self) -> usize {
+        self.pending_retire.len()
+    }
+
+    /// Free space of the underlying allocator.
+    #[must_use]
+    pub fn storage_report(&self) -> StorageReport {
+        self.vram.storage_report()
+    }
+
+    fn push_front(&mut self, h: TexHandle) {
+        let old_head = self.lru_head;
+        if let Some(e) = self.entries.get_mut(h) {
+            e.lru_prev = None;
+            e.lru_next = old_head;
         }
-        overlapped
+        match old_head.and_then(|oh| self.entries.get_mut(oh)) {
+            Some(head) => head.lru_prev = Some(h),
+            None => self.lru_tail = Some(h),
+        }
+        self.lru_head = Some(h);
     }
 
-    pub fn clear(&mut self) {
-        self.owned_bits.fill(0);
+    fn unlink(&mut self, h: TexHandle) {
+        let Some(&CachedTexture {
+            lru_prev, lru_next, ..
+        }) = self.entries.get(h)
+        else {
+            return;
+        };
+        match lru_prev.and_then(|p| self.entries.get_mut(p)) {
+            Some(prev) => prev.lru_next = lru_next,
+            None => self.lru_head = lru_next,
+        }
+        match lru_next.and_then(|n| self.entries.get_mut(n)) {
+            Some(next) => next.lru_prev = lru_prev,
+            None => self.lru_tail = lru_prev,
+        }
+        if let Some(e) = self.entries.get_mut(h) {
+            e.lru_prev = None;
+            e.lru_next = None;
+        }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Android 16 KB Dense-First Slab Allocator & Large-Buffer Reclaim
+// G-3: dense-first slab index
 // ---------------------------------------------------------------------------
 
-/// Tracks occupancy across fixed-size 16 KB-aligned slabs so small metadata objects allocate
-/// from the most-full partially occupied slab (dense-first packing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlotRef {
+    pub slab: u32,
+    pub slot: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlabError {
+    ZeroSlot,
+    SlotLargerThanSlab,
+    /// Every one of `max_slabs` slabs is full; also returned by `new` when the bookkeeping for
+    /// `max_slabs` would not fit in `usize`.
+    Exhausted,
+    OutOfRange,
+    DoubleFree,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FreeOutcome {
+    StillUsed,
+    /// The slab has no live slot left; the owner may discard that slab's page(s).
+    SlabNowEmpty,
+}
+
+/// Slot bookkeeping over slabs of exactly one host page each. It owns no memory: slot `s` of slab
+/// `b` is byte range `[b * page + s * slot_bytes, + slot_bytes)` of memory the caller owns.
 pub struct DenseSlabPool {
-    slab_bytes: usize,
     slot_bytes: usize,
-    slots_per_slab: usize,
-    slabs: Vec<u64>, // 1-bit occupancy per slot (up to 64 slots per slab)
+    slab_bytes: usize,
+    slots_per_slab: u32,
+    words_per_slab: usize,
+    max_slabs: u32,
+    /// Slabs handed out at least once; slabs `>= opened` have never been used.
+    opened: u32,
+    live: Vec<u32>,
+    bitmap: Vec<u64>,
 }
 
 impl DenseSlabPool {
-    /// Creates a dense-first slab pool aligned to `host_page_size()`.
-    #[must_use]
-    pub fn new(slot_bytes: usize) -> Option<Self> {
+    /// `slab_bytes = page_size`, `slots_per_slab = page_size / slot_bytes`, with
+    /// `slots_per_slab.div_ceil(64)` bitmap words per slab. Every vector is sized for `max_slabs`
+    /// here; nothing allocates afterwards.
+    ///
+    /// # Errors
+    /// `ZeroSlot` for `slot_bytes == 0`; `SlotLargerThanSlab` for `slot_bytes > page_size`;
+    /// `OutOfRange` when `page_size / slot_bytes` exceeds `u32::MAX`; `Exhausted` when the
+    /// bookkeeping size overflows `usize`.
+    pub fn new(slot_bytes: usize, max_slabs: u32, page_size: usize) -> Result<Self, SlabError> {
         if slot_bytes == 0 {
-            return None;
+            return Err(SlabError::ZeroSlot);
         }
-        let slab_bytes = align_up(host_page_size());
-        let slots_per_slab = (slab_bytes / slot_bytes).clamp(1, 64);
-        Some(Self {
-            slab_bytes,
+        if slot_bytes > page_size {
+            return Err(SlabError::SlotLargerThanSlab);
+        }
+        let slots_per_slab =
+            u32::try_from(page_size / slot_bytes).map_err(|_| SlabError::OutOfRange)?;
+        let words_per_slab = slots_per_slab.div_ceil(64) as usize;
+        let words = words_per_slab
+            .checked_mul(max_slabs as usize)
+            .ok_or(SlabError::Exhausted)?;
+        Ok(Self {
             slot_bytes,
+            slab_bytes: page_size,
             slots_per_slab,
-            slabs: Vec::new(),
+            words_per_slab,
+            max_slabs,
+            opened: 0,
+            live: vec![0; max_slabs as usize],
+            bitmap: vec![0; words],
         })
+    }
+
+    /// [`new`](Self::new) with `page_size::host_page_size()`.
+    ///
+    /// # Errors
+    /// As for [`new`](Self::new).
+    pub fn with_host_page_size(slot_bytes: usize, max_slabs: u32) -> Result<Self, SlabError> {
+        Self::new(slot_bytes, max_slabs, page_size::host_page_size())
+    }
+
+    /// Takes a free slot from the partially used slab with the most live slots. Opens an empty
+    /// slab (a previously emptied one first, then a never-used one) only when no partial slab has
+    /// room. Selection scans the slabs opened so far, which `max_slabs` bounds.
+    ///
+    /// # Errors
+    /// `Exhausted` when all `max_slabs` slabs are full.
+    pub fn alloc(&mut self) -> Result<SlotRef, SlabError> {
+        let mut best: Option<(usize, u32)> = None;
+        let mut first_empty: Option<usize> = None;
+        for (idx, &live) in self.live[..self.opened as usize].iter().enumerate() {
+            if live == 0 {
+                first_empty = first_empty.or(Some(idx));
+            } else if live < self.slots_per_slab && best.is_none_or(|(_, b)| live > b) {
+                best = Some((idx, live));
+            }
+        }
+        let slab = match (best, first_empty) {
+            (Some((idx, _)), _) | (None, Some(idx)) => idx,
+            (None, None) if self.opened < self.max_slabs => {
+                self.opened += 1;
+                self.opened as usize - 1
+            }
+            (None, None) => return Err(SlabError::Exhausted),
+        };
+        let words = &mut self.bitmap[slab * self.words_per_slab..(slab + 1) * self.words_per_slab];
+        for (w, word) in words.iter_mut().enumerate() {
+            let slot = w * 64 + (!*word).trailing_zeros() as usize;
+            if *word != u64::MAX && slot < self.slots_per_slab as usize {
+                *word |= 1u64 << (slot % 64);
+                self.live[slab] += 1;
+                return Ok(SlotRef {
+                    slab: u32::try_from(slab).map_err(|_| SlabError::OutOfRange)?,
+                    slot: u32::try_from(slot).map_err(|_| SlabError::OutOfRange)?,
+                });
+            }
+        }
+        // `live < slots_per_slab` guarantees a clear bit within the first `slots_per_slab` bits.
+        Err(SlabError::Exhausted)
+    }
+
+    /// Releases `r`.
+    ///
+    /// # Errors
+    /// `OutOfRange` for a slab that was never opened or a slot index past the slab;
+    /// `DoubleFree` when the slot is not live. State is unchanged on error.
+    pub fn free(&mut self, r: SlotRef) -> Result<FreeOutcome, SlabError> {
+        if r.slab >= self.opened || r.slot >= self.slots_per_slab {
+            return Err(SlabError::OutOfRange);
+        }
+        let slab = r.slab as usize;
+        let slot = r.slot as usize;
+        let word = &mut self.bitmap[slab * self.words_per_slab + slot / 64];
+        let bit = 1u64 << (slot % 64);
+        if *word & bit == 0 {
+            return Err(SlabError::DoubleFree);
+        }
+        *word &= !bit;
+        self.live[slab] -= 1;
+        Ok(if self.live[slab] == 0 {
+            FreeOutcome::SlabNowEmpty
+        } else {
+            FreeOutcome::StillUsed
+        })
+    }
+
+    #[must_use]
+    pub const fn slots_per_slab(&self) -> u32 {
+        self.slots_per_slab
+    }
+
+    /// Live slots in `slab`; 0 for a slab that is out of range.
+    #[must_use]
+    pub fn live_slots(&self, slab: u32) -> u32 {
+        self.live.get(slab as usize).copied().unwrap_or(0)
+    }
+
+    /// Slabs holding at least one live slot.
+    #[must_use]
+    pub fn slabs_in_use(&self) -> usize {
+        self.live.iter().filter(|&&l| l > 0).count()
     }
 
     #[must_use]
@@ -631,139 +436,11 @@ impl DenseSlabPool {
     pub const fn slot_bytes(&self) -> usize {
         self.slot_bytes
     }
-
-    /// Allocates `(slab_index, slot_index)` from the most-full partially occupied slab.
-    pub fn alloc_dense_first(&mut self) -> (usize, usize) {
-        let full_mask = if self.slots_per_slab == 64 {
-            u64::MAX
-        } else {
-            (1u64 << self.slots_per_slab) - 1
-        };
-        let mut best: Option<(usize, u32)> = None;
-        for (idx, &mask) in self.slabs.iter().enumerate() {
-            if mask != full_mask {
-                let occ = mask.count_ones();
-                if best.is_none_or(|(_, best_occ)| occ > best_occ) {
-                    best = Some((idx, occ));
-                }
-            }
-        }
-        let slab_idx = if let Some((idx, _)) = best {
-            idx
-        } else {
-            self.slabs.push(0);
-            self.slabs.len() - 1
-        };
-        let free_bit = (!self.slabs[slab_idx]).trailing_zeros() as usize;
-        self.slabs[slab_idx] |= 1u64 << free_bit;
-        (slab_idx, free_bit)
-    }
-
-    /// Frees a slot and returns `true` if the slab is now completely empty and eligible for
-    /// `madvise(MADV_DONTNEED)` above `madvise_dontneed_threshold()`.
-    pub fn free_slot(&mut self, slab_idx: usize, slot_idx: usize) -> bool {
-        let Some(mask) = self.slabs.get_mut(slab_idx) else {
-            return false;
-        };
-        if slot_idx < self.slots_per_slab {
-            *mask &= !(1u64 << slot_idx);
-        }
-        *mask == 0 && self.slab_bytes >= madvise_dontneed_threshold()
-    }
 }
 
-/// Immediately reclaims physical RAM when returning cached temporary buffers > 64 KB.
-///
-/// # Errors
-/// Propagates `page_size::reclaim_large_buffer` error codes.
-pub fn return_temp_buffer_to_cache(ptr: *mut u8, len: usize) -> Result<(), i32> {
-    reclaim_large_buffer(ptr, len)
-}
-
-// ---------------------------------------------------------------------------
-// FFI Paired Deallocator (Prevents Rust <-> C++ Scudo Cross-Allocator Frees)
-// ---------------------------------------------------------------------------
-
-/// Paired FFI deallocator for `u8` buffers allocated in Rust and handed to C++.
-///
-/// # Safety
-/// `ptr` must have been allocated by Rust's global allocator with `len` == `cap` or null.
-#[no_mangle]
-pub unsafe extern "C" fn xe_rust_free_bytes(ptr: *mut u8, len: usize) {
-    if ptr.is_null() || len == 0 {
-        return;
-    }
-    // SAFETY: Caller guarantees `ptr` came from `Box<[u8]>` / `Vec<u8>::into_boxed_slice` of length `len`.
-    unsafe {
-        drop(Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr, len)));
-    }
-}
+#[cfg(all(test, feature = "alloc_guard"))]
+#[global_allocator]
+static ALLOC_GUARD: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bc3d_stride_uses_ceil_blocks_not_texels() {
-        // 64x64x32 BC3 volume, 256-byte row pitch -> 256 * ceil(64/4) = 4,096 bytes/slice
-        assert_eq!(bc3d_slice_stride_bytes(256, TexelCount(64)), 4_096);
-    }
-
-    #[test]
-    fn offset_allocator_alloc_free_and_coalesce() {
-        let mut alloc = OffsetAllocator::new(1024, 32);
-        let a = alloc.allocate(256).expect("alloc a");
-        let b = alloc.allocate(256).expect("alloc b");
-        assert_eq!(a.offset, 0);
-        assert_eq!(b.offset, 256);
-        alloc.free(a);
-        alloc.free(b);
-        assert_eq!(alloc.free_storage(), 1024);
-        let full = alloc.allocate(1024).expect("coalesced full alloc");
-        assert_eq!(full.offset, 0);
-    }
-
-    #[test]
-    fn zero_alloc_texture_cache_timeline_gating_and_eviction() {
-        let mut cache = ZeroAllocTextureCache::new(512, 8);
-        let s1 = cache.allocate_slice(256, 1).expect("s1");
-        let h1 = cache.insert(0x1000, s1, 5).expect("h1");
-        let s2 = cache.allocate_slice(256, 1).expect("s2");
-        let _h2 = cache.insert(0x2000, s2, 10).expect("h2");
-        // Both slices used at timeline 5 and 10 -> timeline 4 cannot evict!
-        assert!(cache.allocate_slice(256, 4).is_none());
-        // At timeline 5, h1 (LRU tail) is retired and safely evicted.
-        let s3 = cache.allocate_slice(256, 5).expect("evicted s1");
-        assert!(cache.get(h1).is_none());
-        let _ = s3;
-    }
-
-    #[test]
-    fn sysmem_disables_lazily_allocated_bit() {
-        let flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT;
-        turnip_loader::apply_tu_debug_env(true);
-        assert_eq!(
-            sanitize_vulkan_memory_properties(flags),
-            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
-        );
-        turnip_loader::apply_tu_debug_env(false);
-        assert_eq!(sanitize_vulkan_memory_properties(flags), flags);
-    }
-
-    #[test]
-    fn edram_tracker_detects_wraparound_overlap() {
-        let mut edram = EdramTileTracker::new();
-        assert!(!edram.claim_range(1008, 1260)); // wraps past 2048 -> 220
-        assert!(edram.claim_range(100, 32)); // overlaps wrapped region!
-        assert!(!edram.claim_range(400, 64)); // disjoint
-    }
-
-    #[test]
-    fn dense_slab_pool_prefers_most_full_slab() {
-        let mut pool = DenseSlabPool::new(1024).expect("pool");
-        let (s0, _) = pool.alloc_dense_first();
-        let (s1, _) = pool.alloc_dense_first();
-        assert_eq!(s0, 0);
-        assert_eq!(s1, 0);
-    }
-}
+mod tests;

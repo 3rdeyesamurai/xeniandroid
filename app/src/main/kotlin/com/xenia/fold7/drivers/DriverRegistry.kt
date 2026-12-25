@@ -3,7 +3,10 @@ package com.xenia.fold7.drivers
 import com.xenia.fold7.nativebridge.DriverInfo
 import com.xenia.fold7.nativebridge.DriverVerifyStatus
 
-data class RollbackEvent(val fromDriverId: String, val toDriverId: String?, val reason: String)
+/** A null [toDriverId] means the device's own Vulkan driver. */
+data class RollbackEvent(val fromDriverId: String, val toDriverId: String?, val reason: String) {
+    val summary: String get() = "$fromDriverId \u2192 ${toDriverId ?: "device driver"} ($reason)"
+}
 
 /**
  * Immutable driver-manager state machine (FR-DRV-5/6). It mirrors, and never replaces, native `turnip_loader` state:
@@ -58,20 +61,23 @@ data class DriverRegistry(
         return Change.Updated(copy(activeId = id, lastKnownGoodId = id, lastRollback = null))
     }
 
-    /** Loader error, `vkCreateInstance` failure or init crash on [id]: fall back to last known-good (FR-DRV-6). */
+    /**
+     * Loader error, failed probe or init crash on [id]: the device's own driver takes over (ADR-0013 decision 3.4). The last
+     * known-good driver stays available for a manual rollback but is not loaded automatically.
+     */
     fun onInitFailure(id: String, reason: String): DriverRegistry {
         if (activeId != id) return copy(lastRollback = RollbackEvent(id, activeId, reason))
-        val target = lastKnownGoodId?.takeIf { it != id && find(it) != null }
-        return copy(activeId = target, lastRollback = RollbackEvent(id, target, reason))
+        return copy(activeId = null, lastRollback = RollbackEvent(id, null, reason))
     }
 
+    /** Deleting the active driver selects the device's own driver, never another custom one. */
     fun delete(id: String): Change {
         val info = find(id) ?: return Change.Rejected("Unknown driver $id")
         if (info.isBundled) return Change.Rejected("The bundled driver cannot be deleted")
         val remaining = drivers.filterNot { it.driverId == id }
         val lkg = lastKnownGoodId?.takeIf { it != id }
-        val active = if (activeId == id) lkg else activeId
-        val rollback = if (activeId == id) RollbackEvent(id, active, "Active driver deleted") else lastRollback
+        val active = if (activeId == id) null else activeId
+        val rollback = if (activeId == id) RollbackEvent(id, null, "Active driver deleted") else lastRollback
         return Change.Updated(copy(drivers = remaining, activeId = active, lastKnownGoodId = lkg, lastRollback = rollback))
     }
 

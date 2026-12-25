@@ -7,6 +7,7 @@ import android.os.Build
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.xenia.fold7.about.LicensesViewModel
 import com.xenia.fold7.core.KeyValueStore
 import com.xenia.fold7.core.SharedPreferencesKeyValueStore
 import com.xenia.fold7.drivers.DriverManagerViewModel
@@ -27,6 +28,7 @@ import com.xenia.fold7.emulation.EmulationViewModel
 import com.xenia.fold7.emulation.TitlePauser
 import com.xenia.fold7.emulation.TitleLauncher
 import com.xenia.fold7.input.GamepadEventRouter
+import com.xenia.fold7.nativebridge.DriverStartup
 import com.xenia.fold7.nativebridge.NativeBridges
 import com.xenia.fold7.nativebridge.NativeBridgesFactory
 import com.xenia.fold7.nativebridge.NativeFallbackPolicy
@@ -34,6 +36,7 @@ import com.xenia.fold7.nativebridge.NativeDiagnosticsViewModel
 import com.xenia.fold7.nativebridge.NativeRuntimeApi
 import com.xenia.fold7.nativebridge.NativeRuntimeLoader
 import com.xenia.fold7.nativebridge.NativeRuntimeProbe
+import com.xenia.fold7.nativebridge.PgoLifecycleHook
 import com.xenia.fold7.nativebridge.RuntimeLifecycle
 import com.xenia.fold7.nativebridge.fake.FakeNativeBridges
 import com.xenia.fold7.telemetry.DeviceKind
@@ -46,6 +49,7 @@ import java.io.File
 import com.xenia.fold7.thermal.BatteryPowerStateSource
 import com.xenia.fold7.thermal.ThermalViewModel
 import java.io.InputStream
+import kotlinx.coroutines.flow.map
 
 /**
  * Manual dependency wiring. When `libxenia_android_core.so` loads, every bridge is backed by Backend's real M1-M4 JNI facade
@@ -69,8 +73,16 @@ class AppContainer(
         ?.let { NativeBridgesFactory.real(it, File(context.filesDir, "drivers").absolutePath) }
         ?: FakeNativeBridges.create()
     val nativeProbe: NativeRuntimeProbe = NativeRuntimeProbe { nativeApi ?: throw UnsatisfiedLinkError("libxenia_android_core.so did not load") }
-    val runtimeLifecycle = RuntimeLifecycle(bridges.runtime, context.filesDir.absolutePath, context.cacheDir.absolutePath, store)
+    val runtimeLifecycle = RuntimeLifecycle(
+        bridges.runtime,
+        context.filesDir.absolutePath,
+        context.cacheDir.absolutePath,
+        store,
+        bridges.drivers,
+        context.applicationInfo.nativeLibraryDir,
+    )
     val gamepadRouter = GamepadEventRouter(bridges.inputEvents)
+    val guestUiInput = com.xenia.fold7.emulation.GuestUiInput(nativeApi)
     val gamepads: GamepadSource = InputManagerGamepadSource(context)
     private val pausePoller = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "xenia-pause-poll").apply { isDaemon = true } }
     val titlePauser = TitlePauser(bridges.runtime) { task -> pausePoller.schedule(task, PAUSE_POLL_MS, java.util.concurrent.TimeUnit.MILLISECONDS) }
@@ -78,6 +90,7 @@ class AppContainer(
         bridges.runtime,
         AssetProfileSource(context.assets),
         File(context.filesDir, "xenia/config"),
+        driverReady = { runtimeLifecycle.driverStartup.value != null },
     )
 
     /** Native ring when linked (badge ON-DEVICE only for real frames on a physical device); otherwise the SIMULATED stream. */
@@ -86,7 +99,9 @@ class AppContainer(
             bridges.telemetry,
             sessionInfo = {
                 NativeSessionInfo(
-                    driverName = store.getString(DriverManagerViewModel.KEY_ACTIVE) ?: "none",
+                    // The probe names the driver that actually answered; without one, the selection is all that is known.
+                    driverName = (runtimeLifecycle.driverStartup.value as? DriverStartup.Loaded)?.probe?.sessionName
+                        ?: store.getString(DriverManagerViewModel.KEY_ACTIVE) ?: "none",
                     driverStatus = "Unverified", // the HUD shows the driver registry's badge, which is authoritative
                     hostPageSizeBytes = nativeApi.hostPageSizeBytes().toInt(),
                     tuDebugSysmem = store.getBoolean(DriverManagerViewModel.KEY_SYSMEM, false),
@@ -113,6 +128,11 @@ class AppContainer(
         }
     }
 
+    /** The profile is app-private (`%p` = process id), so pulling it needs `run-as`: the `.pgo` build is debuggable. */
+    val pgoHook = PgoLifecycleHook(nativeApi, File(context.filesDir, "xenia-pgo-%p.profraw").absolutePath) {
+        android.util.Log.w("XeniaPgo", it)
+    }
+
     private fun diagnosticZipPath(): String {
         val dir = context.getExternalFilesDir("diagnostics") ?: File(context.filesDir, "diagnostics")
         if (!dir.isDirectory && !dir.mkdirs()) return ""
@@ -133,6 +153,7 @@ class AppContainer(
                 handoff,
                 launcher = titleLauncher,
                 localGamesDir = context.getExternalFilesDir("games"),
+                driverReady = runtimeLifecycle.driverStartup.map { it != null },
             )
         }
         initializer { EmulationViewModel(bridges.runtime) }
@@ -141,15 +162,19 @@ class AppContainer(
                 bridges.drivers,
                 manifest,
                 store,
-                context.applicationInfo.nativeLibraryDir,
                 bundledAssets = AssetBundledDriverAssets(context),
                 lastError = bridges.runtime::lastError,
+                driverStartup = runtimeLifecycle.driverStartup,
+                log = { android.util.Log.w("XeniaDrivers", it) },
             )
         }
         initializer { PostureViewModel(bridges.runtime, store) }
         initializer { ThermalViewModel(bridges.runtime, store, BatteryPowerStateSource(context), Build.MANUFACTURER) }
         initializer { ControllerMapperViewModel(store, bridges.input) }
         initializer { HudViewModel(telemetrySource, store) }
+        initializer {
+            LicensesViewModel({ context.assets.open(LicensesViewModel.LICENSES_ASSET).bufferedReader().use { it.readText() } })
+        }
         initializer {
             NativeDiagnosticsViewModel(
                 nativeProbe,

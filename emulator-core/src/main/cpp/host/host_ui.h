@@ -13,7 +13,10 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <unordered_set>
 
+#include "xenia/ui/ui_event.h"
+#include "xenia/ui/virtual_key.h"
 #include "xenia/ui/window.h"
 #include "xenia/ui/windowed_app_context.h"
 
@@ -58,6 +61,19 @@ class HostWindow final : public xe::ui::Window {
   // maximum. The vote is repeated on every surface the window is given.
   void SetContentFrameRate(uint32_t fps);
 
+  // UI thread only. Forwards a touch as mouse press/move/release, and a key or
+  // UTF-16 character, to the window's input listeners (the ImGui drawer, while
+  // a dialog is open). Mouse events are used because ImGui 1.93 reads clicks
+  // from AddMouseButtonEvent, which ImGuiDrawer emits for mouse input.
+  void DispatchTouch(uint32_t pointer_id, xe::ui::TouchEvent::Action action,
+                     float x, float y);
+  void DispatchKey(xe::ui::VirtualKey key, bool down);
+  void DispatchChar(uint16_t utf16);
+
+  // UI thread only. Called after each paint so the host can refresh dialog
+  // input flags once ImGui has processed the latest frame.
+  void SetAfterPaint(std::function<void()> after_paint);
+
  protected:
   bool OpenImpl() override { return true; }
   void RequestCloseImpl() override;
@@ -69,6 +85,8 @@ class HostWindow final : public xe::ui::Window {
   ANativeWindow* native_window_ = nullptr;
   uint32_t content_fps_ = 0;
   std::atomic<bool> paint_pending_{false};
+  std::function<void()> after_paint_;
+  std::unordered_set<uint16_t> keys_down_;
 };
 
 }  // namespace fold7

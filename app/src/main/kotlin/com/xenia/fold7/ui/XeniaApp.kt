@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
@@ -38,7 +39,13 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
+import com.xenia.fold7.ui.components.glassBar
+import com.xenia.fold7.ui.components.glassNavigationBarItemColors
+import com.xenia.fold7.ui.components.glassNavigationRailItemColors
+import com.xenia.fold7.ui.components.xeniaBackdrop
+import com.xenia.fold7.ui.theme.xeniaFocusRing
 import androidx.compose.ui.res.painterResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -47,6 +54,8 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.xenia.fold7.AppContainer
+import com.xenia.fold7.about.LicensesDialog
+import com.xenia.fold7.about.LicensesViewModel
 import com.xenia.fold7.drivers.DriverBadgeKind
 import com.xenia.fold7.drivers.DriverManagerScreen
 import com.xenia.fold7.drivers.DriverManagerViewModel
@@ -79,6 +88,7 @@ fun XeniaApp(container: AppContainer, callbacks: ShellCallbacks, driverExpectedS
     val hud = viewModel<HudViewModel>(factory = factory)
     val nativeDiagnostics = viewModel<NativeDiagnosticsViewModel>(factory = factory)
     val emulation = viewModel<EmulationViewModel>(factory = factory)
+    val licenses = viewModel<LicensesViewModel>(factory = factory)
 
     val postureState by posture.state.collectAsStateWithLifecycle()
     val libraryState by library.state.collectAsStateWithLifecycle()
@@ -89,6 +99,7 @@ fun XeniaApp(container: AppContainer, callbacks: ShellCallbacks, driverExpectedS
     val nativeState by nativeDiagnostics.state.collectAsStateWithLifecycle()
     val nativeLive by nativeDiagnostics.live.collectAsStateWithLifecycle()
     val emulationState by emulation.state.collectAsStateWithLifecycle()
+    val licensesState by licenses.state.collectAsStateWithLifecycle()
 
     LaunchedEffect(Unit) {
         container.gamepads.gamepads().collect {
@@ -145,6 +156,7 @@ fun XeniaApp(container: AppContainer, callbacks: ShellCallbacks, driverExpectedS
                     onStop = emulation::stop,
                     onViewport = posture::setViewport,
                     onSurface = posture::setSurface,
+                    guestUi = container.guestUiInput,
                     driverBadge = driverState.registry.active?.let(DriverBadgeKind::of))
             }
             composable(AppDestination.Drivers.route) {
@@ -158,6 +170,9 @@ fun XeniaApp(container: AppContainer, callbacks: ShellCallbacks, driverExpectedS
                     onRollback = drivers::rollback,
                     onSysmemChange = drivers::setSysmemFallback,
                     onMessageShown = drivers::consumeMessage,
+                    onUseDeviceDriver = drivers::selectDeviceDriver,
+                    onRestartNow = callbacks.onRestartProcess,
+                    onDismissRestart = drivers::dismissRestartPrompt,
                 )
             }
             composable(AppDestination.Controller.route) {
@@ -183,10 +198,15 @@ fun XeniaApp(container: AppContainer, callbacks: ShellCallbacks, driverExpectedS
                     onReenableGuidance = thermal::reenableGuidance,
                     onHudChange = hud::setEnabled,
                     onFlexSplitChange = posture::setFlexSplitEnabled,
+                    onSustained30 = thermal::requestSustained30,
+                    onConfirmSustained30 = thermal::confirmSustained30,
+                    onCancelSustained30 = thermal::cancelSustained30,
                     nativeRuntime = nativeState,
                     nativeLive = nativeLive,
                     onExportDiagnostics = nativeDiagnostics::exportDiagnostics,
+                    onOpenLicenses = licenses::open,
                 )
+                LicensesDialog(licensesState, onClose = licenses::close)
             }
         }
     }
@@ -196,12 +216,12 @@ fun XeniaApp(container: AppContainer, callbacks: ShellCallbacks, driverExpectedS
     val latestDestinations by rememberUpdatedState(destinations)
     val movableDestinations = remember { movableContentOf { latestDestinations() } }
 
-    Surface(Modifier.fillMaxSize()) {
+    Surface(Modifier.fillMaxSize().xeniaBackdrop(), color = Color.Transparent, contentColor = MaterialTheme.colorScheme.onBackground) {
         val flex = postureState.layout as? GameLayout.FlexSplit
         if (flex != null) {
             FlexShell(flex, current, navigate, movableDestinations)
         } else {
-            Scaffold(bottomBar = { if (compact) ShellNavigationBar(current, navigate) }) { inner ->
+            Scaffold(containerColor = Color.Transparent, bottomBar = { if (compact) ShellNavigationBar(current, navigate) }) { inner ->
                 Row(Modifier.fillMaxSize().padding(inner)) {
                     if (!compact) ShellNavigationRail(current, navigate)
                     Box(Modifier.weight(1f), contentAlignment = Alignment.TopCenter) {
@@ -247,14 +267,16 @@ private fun FlexShell(
 
 @Composable
 private fun ShellNavigationBar(current: AppDestination, navigate: (AppDestination) -> Unit) {
-    NavigationBar {
+    NavigationBar(Modifier.glassBar(), containerColor = Color.Transparent) {
         AppDestination.entries.forEach { d ->
             NavigationBarItem(
                 selected = d == current,
                 onClick = { navigate(d) },
                 icon = { Icon(painterResource(d.iconRes), contentDescription = null) },
+                modifier = Modifier.xeniaFocusRing(inset = true),
                 label = { Text(d.label) },
                 alwaysShowLabel = true,
+                colors = glassNavigationBarItemColors(),
             )
         }
     }
@@ -262,14 +284,16 @@ private fun ShellNavigationBar(current: AppDestination, navigate: (AppDestinatio
 
 @Composable
 private fun ShellNavigationRail(current: AppDestination, navigate: (AppDestination) -> Unit) {
-    NavigationRail {
+    NavigationRail(Modifier.glassBar(vertical = true), containerColor = Color.Transparent) {
         AppDestination.entries.forEach { d ->
             NavigationRailItem(
                 selected = d == current,
                 onClick = { navigate(d) },
                 icon = { Icon(painterResource(d.iconRes), contentDescription = null) },
+                modifier = Modifier.xeniaFocusRing(inset = true),
                 label = { Text(d.label) },
                 alwaysShowLabel = true,
+                colors = glassNavigationRailItemColors(),
             )
         }
     }

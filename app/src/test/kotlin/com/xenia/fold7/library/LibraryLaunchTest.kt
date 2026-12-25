@@ -1,6 +1,8 @@
 package com.xenia.fold7.library
 
+import com.xenia.fold7.emulation.LaunchOutcome
 import com.xenia.fold7.emulation.TitleLauncher
+import kotlinx.coroutines.flow.MutableStateFlow
 import com.xenia.fold7.nativebridge.RuntimeBridge
 import com.xenia.fold7.nativebridge.XeStatus
 import com.xenia.fold7.nativebridge.fake.FakeRuntimeBridge
@@ -223,5 +225,53 @@ class LibraryLaunchTest {
         val v = vm(fd, FakeSafVfsBridge(), null)
         v.launchTitle(title)
         assertTrue(v.state.value.message!!.contains("not available"))
+    }
+
+    // ---- no launch before start-up has decided the Vulkan driver ----
+
+    @Test
+    fun launchIsDisabledAndRefusedUntilTheDriverStartupIsDecided() {
+        val saf = FakeSafVfsBridge()
+        val rt = FakeRuntimeBridge().apply { launchStatus = XeStatus.OK }
+        val ready = MutableStateFlow(false)
+        val v = LibraryViewModel(
+            Gateway(),
+            lister,
+            SafFdHandoff(
+                object : FileDescriptorSource {
+                    override fun open(uriKey: String) = fd
+
+                    override fun closeRaw(fd: Int) {}
+                },
+                saf,
+            ),
+            Dispatchers.Unconfined,
+            TitleLauncher(rt, FakeProfileSource(), tmp.root.resolve("xenia/config")) { ready.value },
+            driverReady = ready,
+        )
+        assertFalse(v.state.value.launchReady)
+        v.launchTitle(title)
+        assertEquals(TitleLauncher.DRIVER_NOT_READY_MESSAGE, v.state.value.message)
+        assertTrue("no handoff either", saf.registrations.isEmpty())
+        assertNull(rt.launched)
+        assertFalse(v.state.value.openEmulation)
+        ready.value = true
+        assertTrue(v.state.value.launchReady)
+        v.launchTitle(title)
+        assertEquals("content://doc/game", rt.launched)
+        assertTrue(v.state.value.openEmulation)
+    }
+
+    @Test
+    fun theLauncherItselfRefusesBeforeAnyNativeCallUntilTheDriverIsReady() {
+        val rt = FakeRuntimeBridge().apply { launchStatus = XeStatus.OK }
+        var ready = false
+        val l = TitleLauncher(rt, FakeProfileSource(), tmp.root.resolve("xenia/config")) { ready }
+        assertEquals(LaunchOutcome.DriverNotReady, l.launch("/games/a.iso"))
+        assertTrue(rt.launchRequests.isEmpty())
+        assertFalse("presets are not even written", tmp.root.resolve("xenia/config").exists())
+        assertEquals(TitleLauncher.DRIVER_NOT_READY_MESSAGE, TitleLauncher.describe("A", LaunchOutcome.DriverNotReady))
+        ready = true
+        assertEquals(LaunchOutcome.Launched, l.launch("/games/a.iso"))
     }
 }

@@ -5,6 +5,10 @@ use core::ptr;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use page_size::host_page_size;
 
+#[cfg(all(test, feature = "alloc_guard"))]
+#[global_allocator]
+static ALLOC_GUARD: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
+
 pub const STATUS_OK: i32 = 0;
 pub const STATUS_INVALID_ARG: i32 = -1;
 pub const STATUS_OUT_OF_MEMORY: i32 = -4;
@@ -67,6 +71,14 @@ impl WriteWatchBitmap {
     #[must_use]
     pub const fn page_count(&self) -> usize {
         self.page_count
+    }
+
+    /// Bytes the bitmap covers from offset 0: page count times page size (saturating).
+    #[must_use]
+    pub fn covered_bytes(&self) -> u64 {
+        let pages = u64::try_from(self.page_count).unwrap_or(u64::MAX);
+        let page = u64::try_from(self.page_size).unwrap_or(u64::MAX);
+        pages.saturating_mul(page)
     }
 
     #[must_use]
@@ -184,9 +196,12 @@ impl WriteWatchBitmap {
 /// Fixed-capacity lock-free handle slot with quiescent active-reader reclamation (`CR-M5`).
 /// Zero locks in async-signal-safe `xe_ww_mark_dirty`; `xe_ww_destroy` waits for all
 /// active readers/signal handlers to exit before freeing the allocation.
+/// `generation` is bumped by every destroy, so a handle minted before a slot was reused no longer
+/// resolves to it.
 struct HandleSlot {
     ptr: AtomicPtr<WriteWatchBitmap>,
     active_readers: core::sync::atomic::AtomicUsize,
+    generation: core::sync::atomic::AtomicUsize,
 }
 
 impl HandleSlot {
@@ -194,6 +209,7 @@ impl HandleSlot {
         Self {
             ptr: AtomicPtr::new(ptr::null_mut()),
             active_readers: core::sync::atomic::AtomicUsize::new(0),
+            generation: core::sync::atomic::AtomicUsize::new(0),
         }
     }
 }
@@ -219,17 +235,39 @@ impl Drop for BitmapGuard {
 const MAX_HANDLES: usize = 64;
 static HANDLE_SLOTS: [HandleSlot; MAX_HANDLES] = [const { HandleSlot::new() }; MAX_HANDLES];
 
+/// Handle layout: low `HANDLE_INDEX_BITS` hold `slot index + 1` (never 0), the rest hold the
+/// slot generation modulo `HANDLE_GENERATION_MASK + 1`.
+const HANDLE_INDEX_BITS: u32 = 8;
+const HANDLE_INDEX_MASK: usize = (1 << HANDLE_INDEX_BITS) - 1;
+const HANDLE_GENERATION_MASK: usize = usize::MAX >> HANDLE_INDEX_BITS;
+const _: () = assert!(MAX_HANDLES <= HANDLE_INDEX_MASK);
+
+const fn encode_handle(idx: usize, generation: usize) -> usize {
+    ((generation & HANDLE_GENERATION_MASK) << HANDLE_INDEX_BITS) | (idx + 1)
+}
+
+fn decode_handle(handle: usize) -> Option<(&'static HandleSlot, usize)> {
+    let idx = (handle & HANDLE_INDEX_MASK).checked_sub(1)?;
+    Some((HANDLE_SLOTS.get(idx)?, handle >> HANDLE_INDEX_BITS))
+}
+
 fn acquire_bitmap(handle: usize) -> Option<BitmapGuard> {
-    let idx = handle.checked_sub(1)?;
-    let slot = HANDLE_SLOTS.get(idx)?;
-    // SeqCst pair with xe_ww_destroy's ptr.swap(null, SeqCst) + active_readers.load(SeqCst).
+    let (slot, generation) = decode_handle(handle)?;
+    // SeqCst pair with xe_ww_destroy's generation bump + ptr.swap(null, SeqCst) + active_readers.load(SeqCst).
     slot.active_readers.fetch_add(1, Ordering::SeqCst);
     let ptr = slot.ptr.load(Ordering::SeqCst).cast_const();
-    if ptr.is_null() {
+    if ptr.is_null() || slot.generation.load(Ordering::SeqCst) != generation {
         slot.active_readers.fetch_sub(1, Ordering::Release);
         return None;
     }
     Some(BitmapGuard { slot, ptr })
+}
+
+/// Control-plane lookup of the bytes covered by a live handle's bitmap; `None` for an unknown or
+/// destroyed handle. Takes the same reader guard as `xe_ww_mark_dirty`.
+#[must_use]
+pub fn handle_covered_bytes(handle: usize) -> Option<u64> {
+    acquire_bitmap(handle).map(|guard| guard.as_ref().covered_bytes())
 }
 
 /// FFI export: allocates an atomic dirty bitmap for `region_bytes` at runtime host page size.
@@ -249,9 +287,11 @@ pub extern "C" fn xe_ww_create(region_bytes: u64, out_handle: *mut usize) -> i32
             .compare_exchange(ptr::null_mut(), raw, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
         {
+            // Read after the CAS: the destroy that emptied this slot bumped it before its swap.
+            let generation = slot.generation.load(Ordering::SeqCst);
             // SAFETY: out_handle was checked non-null and is caller-owned.
             unsafe {
-                *out_handle = idx + 1;
+                *out_handle = encode_handle(idx, generation);
             }
             return STATUS_OK;
         }
@@ -265,12 +305,22 @@ pub extern "C" fn xe_ww_create(region_bytes: u64, out_handle: *mut usize) -> i32
 /// FFI export: destroys a writewatch handle after waiting for active readers/handlers to quiesce.
 #[no_mangle]
 pub extern "C" fn xe_ww_destroy(handle: usize) -> i32 {
-    let Some(idx) = handle.checked_sub(1) else {
+    let Some((slot, generation)) = decode_handle(handle) else {
         return STATUS_INVALID_ARG;
     };
-    let Some(slot) = HANDLE_SLOTS.get(idx) else {
+    if slot.ptr.load(Ordering::SeqCst).is_null()
+        || slot
+            .generation
+            .compare_exchange(
+                generation,
+                generation.wrapping_add(1) & HANDLE_GENERATION_MASK,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_err()
+    {
         return STATUS_INVALID_ARG;
-    };
+    }
     let raw = slot.ptr.swap(ptr::null_mut(), Ordering::SeqCst);
     if raw.is_null() {
         return STATUS_INVALID_ARG;
@@ -479,5 +529,78 @@ mod tests {
         assert_eq!(xe_ww_destroy(handle), STATUS_OK);
         t.join().expect("marker thread");
         assert_eq!(xe_ww_mark_dirty(handle, 0), STATUS_INVALID_ARG);
+    }
+
+    #[test]
+    fn covered_bytes_rounds_up_to_whole_pages_and_tracks_handle_lifetime() {
+        let bm = WriteWatchBitmap::with_page_size(PAGE_16K as u64 * 3 + 1, PAGE_16K).expect("bm");
+        assert_eq!(bm.covered_bytes(), PAGE_16K as u64 * 4);
+
+        let ps = host_page_size() as u64;
+        let mut handle = 0usize;
+        assert_eq!(xe_ww_create(ps * 5, &raw mut handle), STATUS_OK);
+        assert_eq!(handle_covered_bytes(handle), Some(ps * 5));
+        assert_eq!(xe_ww_destroy(handle), STATUS_OK);
+        assert_eq!(handle_covered_bytes(handle), None);
+        assert_eq!(handle_covered_bytes(0), None);
+        assert_eq!(handle_covered_bytes(MAX_HANDLES + 1), None);
+    }
+
+    #[test]
+    fn reused_slot_gets_a_new_generation_and_stale_handles_stay_dead() {
+        assert_eq!(encode_handle(0, 0), 1);
+        assert_eq!(encode_handle(MAX_HANDLES - 1, 0), MAX_HANDLES);
+        assert_ne!(encode_handle(0, HANDLE_GENERATION_MASK), 0);
+        assert_eq!(
+            encode_handle(3, HANDLE_GENERATION_MASK + 1),
+            encode_handle(3, 0)
+        );
+        assert!(decode_handle(usize::MAX).is_none());
+
+        let ps = host_page_size() as u64;
+        let mut old = 0usize;
+        assert_eq!(xe_ww_create(ps * 16, &raw mut old), STATUS_OK);
+        let slot_idx = (old & HANDLE_INDEX_MASK) - 1;
+        assert_eq!(xe_ww_destroy(old), STATUS_OK);
+
+        // Other tests share the slot table, so retry until this slot is the one handed back.
+        let mut held = Vec::new();
+        let new = loop {
+            let mut h = 0usize;
+            if xe_ww_create(ps, &raw mut h) != STATUS_OK {
+                break None;
+            }
+            if (h & HANDLE_INDEX_MASK) - 1 == slot_idx {
+                break Some(h);
+            }
+            held.push(h);
+        };
+        for h in held {
+            assert_eq!(xe_ww_destroy(h), STATUS_OK);
+        }
+        let new = new.expect("slot held by a concurrent test until the table filled");
+        assert_ne!(new, old);
+        assert_eq!(handle_covered_bytes(old), None);
+        assert_eq!(handle_covered_bytes(new), Some(ps));
+        assert_eq!(xe_ww_mark_dirty(old, 0), STATUS_INVALID_ARG);
+        assert_eq!(xe_ww_destroy(old), STATUS_INVALID_ARG);
+        assert_eq!(xe_ww_destroy(new), STATUS_OK);
+    }
+
+    #[cfg(feature = "alloc_guard")]
+    #[test]
+    fn mark_and_drain_into_caller_buffer_do_not_allocate() {
+        let ps = host_page_size() as u64;
+        let bm = WriteWatchBitmap::new(ps * 200).expect("bitmap");
+        let mut ranges = [XeDirtyRange::default(); 8];
+        let n = assert_no_alloc::assert_no_alloc(|| {
+            for page in [0u64, 1, 2, 63, 64, 130] {
+                assert!(bm.mark_dirty_offset(page * ps + 1));
+            }
+            bm.drain_ranges(&mut ranges)
+        });
+        assert_eq!(n, 3);
+        assert_eq!(ranges[1].guest_offset, ps * 63);
+        assert_eq!(ranges[1].length_bytes, ps * 2);
     }
 }

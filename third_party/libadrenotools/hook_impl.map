@@ -1,0 +1,14 @@
+/* libhook_impl.so: init_hook_param and init_gsl are dlsym'd (src/driver.cpp, src/hook/hook_impl.cpp);
+   libmain_hook.so binds the two hook_android_* functions through DT_NEEDED.
+   hook_fopen and hook_gsl_memory_*_pure are left hidden: only libfile_redirect_hook.so and libgsl_alloc_hook.so
+   use them, and those are neither built nor packaged (ADRENOTOOLS_DRIVER_FILE_REDIRECT and
+   ADRENOTOOLS_DRIVER_GPU_MAPPING_IMPORT are never passed). */
+{
+  global:
+    init_hook_param;
+    init_gsl;
+    hook_android_dlopen_ext;
+    hook_android_load_sphal_library;
+  local:
+    *;
+};

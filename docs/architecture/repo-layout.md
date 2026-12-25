@@ -72,7 +72,7 @@ xenia-fold7-apk/
 │       │       ├── xenia_android_ffi.h        # C ABI of the Rust runtime (xe_rt_* and subsystem calls), documented in contracts/ffi/
 │       │       └── xenia_host.h               # C ABI of the emulator host (xe_host_*)
 │       │
-│       └── rust/                              # Layer 4 — Single Cargo Workspace (12 Crates, no external crates)
+│       └── rust/                              # Layer 4 — Single Cargo Workspace (14 Crates; external crates only per ADR-0012)
 │           ├── Cargo.toml                     # Workspace manifest + release, release-cross-lto & release-fat-fallback profiles
 │           ├── Cargo.lock
 │           ├── .cargo/config.toml             # aarch64-linux-android rustflags (+crc,+dotprod,+fp16,+lse,-sve,-sve2, 16 KiB)

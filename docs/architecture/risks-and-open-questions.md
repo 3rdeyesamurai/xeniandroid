@@ -1,6 +1,6 @@
 # Risks & Open Questions (Gate 2)
 
-> **Settled Gate 1 Decisions (NOT re-asked here):** Host/CI verification needs no connected device; bundle one pinned SHA-256 Turnip A8xx build + allow user ZIP import; all 12 Rust crates; `< 200 LOC` C++ bridges; no `INTERNET` permission in v1; local dev/RC keystore + Gate 4 user keystore; adaptive pipeline cache cap `min(4 GiB, free - 2 GiB)`; crypto project paused.
+> **Settled Gate 1 Decisions (NOT re-asked here):** Host/CI verification needs no connected device; bundle one pinned SHA-256 Turnip A8xx build + allow user ZIP import; all 12 Rust crates (14 since ADR-0005 amendment 1); `< 200 LOC` C++ bridges; no `INTERNET` permission in v1; local dev/RC keystore + Gate 4 user keystore; adaptive pipeline cache cap `min(4 GiB, free - 2 GiB)`; crypto project paused.
 
 ---
 
@@ -16,7 +16,7 @@
 | **R-6** | **Box RAM ceiling (15 GiB, 0 swap) & no Docker/Podman installed.** Linking Xenia Core + LTO concurrently could OOM; container builds cannot be tested locally without Docker/Podman approval. | **Med** | Cap Ninja/Cargo link jobs (`-j4`) in `ci-local.sh`; provision pinned native toolchain under `/workspace/toolchains/` (proven in `devops-toolchain-check.md`) and mirror pins in `Dockerfile.build`. | DevOps |
 | **R-9** | **CMake 4.4.5 submodule compatibility & Rust 1.94.1 pin age (~8 mo behind stable).** Older Xenia submodules may declare `cmake_minimum_required < 3.5`; Rust 1.94.1 is pinned for LLVM 21 Cross-LTO with NDK r29. | **Low–Med** | Pass `-DCMAKE_POLICY_VERSION_MINIMUM=3.5` (fallback to SDK `cmake;3.31.6` if M0.1 fails); keep `release-fat-fallback` green in CI so upgrading Rust never blocks releases (`ADR-0006`). | DevOps / Architect |
 | **R-7** | **Register pressure in A64 allocator (only 7 allocatable GPRs, `x22–x28`).** Limits peak CPU emulation throughput on heavy titles. | **Med** | Do NOT rewrite the allocator in v1 (too divergent from upstream); rely on edge's VEC128 context promotion, LSE atomics, inline `CNTVCT_EL0`, and future device-collected PGO. | Backend / Data & AI |
-| **R-8** | **Legal / license compliance.** Bundling Mesa Turnip (MIT) and compiling Xenia (BSD-3) (`libadrenotools` and Oboe are not in the tree); zero copyrighted ROMs/keys. | **Low–Med** | Enforce `NG-2` (synthetic test fixtures only), ship `THIRD_PARTY_NOTICES.md` (not in the tree) + in-app Notices screen, include neutral README legal disclaimer (`OQ-9`). | AppSec / Tech Writer |
+| **R-8** | **Legal / license compliance.** Bundling Mesa Turnip (MIT) and compiling Xenia (BSD-3) (`libadrenotools` and Oboe are not in the tree); zero copyrighted ROMs/keys. | **Low–Med** | Enforce `NG-2` (synthetic test fixtures only), complete `THIRD_PARTY_NOTICES.md` (at the repo root; today it covers only `rtrb`) and package it with an in-app Notices screen (neither is in the APK yet), include neutral README legal disclaimer (`OQ-9`). | AppSec / Tech Writer |
 
 ---
 

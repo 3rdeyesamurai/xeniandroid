@@ -30,8 +30,12 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import com.xenia.fold7.ui.components.CollapsibleHeader
+import com.xenia.fold7.ui.components.CollapsibleSection
+import com.xenia.fold7.ui.components.GlassPanel
 import com.xenia.fold7.ui.components.LabeledSwitch
 import com.xenia.fold7.ui.components.SectionCard
+import com.xenia.fold7.ui.components.rememberCollapsibleState
 import com.xenia.fold7.ui.theme.LocalDesignTokens
 
 @Composable
@@ -48,10 +52,22 @@ fun ControllerScreen(
     modifier: Modifier = Modifier,
 ) {
     val t = LocalDesignTokens.current
+    // Hoisted: the mapping rows are separate lazy items, so the header and the rows share one state.
+    val mapping = rememberCollapsibleState(initiallyExpanded = true)
     LazyColumn(modifier.fillMaxSize().padding(t.spacing.md.dp), verticalArrangement = Arrangement.spacedBy(t.spacing.md.dp)) {
-        item { Text("Controller", style = MaterialTheme.typography.headlineMedium, color = MaterialTheme.colorScheme.onBackground) }
-        item {
-            SectionCard("Connected controllers") {
+        // Keyed so each section keeps its saved state when the key-capture panel appears above it. The "section:" prefix
+        // can never equal a button key.
+        item(key = "section:heading") { Text("Controller", style = MaterialTheme.typography.headlineMedium, color = MaterialTheme.colorScheme.onBackground) }
+        item(key = "section:controllers") {
+            CollapsibleSection(
+                "Connected controllers",
+                initiallyExpanded = true,
+                summary = when (val n = state.gamepads.size) {
+                    0 -> "None detected"
+                    1 -> "1 connected"
+                    else -> "$n connected"
+                },
+            ) {
                 if (state.gamepads.isEmpty()) {
                     Text("None detected. Connect a gamepad over USB-C or Bluetooth.", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
@@ -65,21 +81,36 @@ fun ControllerScreen(
             }
         }
         state.listeningFor?.let { target ->
-            item { KeyCapturePanel(target, state.pendingConflict, onCancel, onKeyCaptured, onSwap) }
+            item(key = "section:key-capture") { KeyCapturePanel(target, state.pendingConflict, onCancel, onKeyCaptured, onSwap) }
         }
-        item {
-            SectionCard("Deadzones") {
+        item(key = "section:deadzones") {
+            val dz = state.deadzones
+            CollapsibleSection(
+                "Deadzones",
+                summary = "Left ${percent(dz.leftStick)} \u00b7 Right ${percent(dz.rightStick)} \u00b7 Triggers ${percent(dz.trigger)}",
+            ) {
                 DeadzoneSlider("Left stick", state.deadzones.leftStick) { onDeadzones(it, state.deadzones.rightStick, state.deadzones.trigger) }
                 DeadzoneSlider("Right stick", state.deadzones.rightStick) { onDeadzones(state.deadzones.leftStick, it, state.deadzones.trigger) }
                 DeadzoneSlider("Triggers", state.deadzones.trigger) { onDeadzones(state.deadzones.leftStick, state.deadzones.rightStick, it) }
             }
         }
-        item {
+        item(key = "section:reset-all") {
             Row(horizontalArrangement = Arrangement.spacedBy(t.spacing.sm.dp)) {
                 OutlinedButton(onClick = onResetAll) { Text("Reset everything to default") }
             }
         }
-        items(XInputButton.entries, key = { it.name }) { button ->
+        item(key = "section:mapping-header") {
+            val remapped = XInputButton.entries.count { state.mapping.keyCodeFor(it) != it.defaultKeyCode }
+            GlassPanel(Modifier.fillMaxWidth()) {
+                CollapsibleHeader(
+                    "Button mapping",
+                    mapping,
+                    Modifier.padding(horizontal = t.spacing.md.dp, vertical = t.spacing.sm.dp),
+                    summary = "${XInputButton.entries.size} buttons \u00b7 $remapped remapped",
+                )
+            }
+        }
+        if (mapping.expanded) items(XInputButton.entries, key = { "button:${it.name}" }) { button ->
             val keyCode = state.mapping.keyCodeFor(button)
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(t.spacing.sm.dp)) {
                 Column(Modifier.weight(1f)) {
@@ -93,10 +124,12 @@ fun ControllerScreen(
     }
 }
 
+private fun percent(value: Float) = "${(value * 100).toInt()}%"
+
 @Composable
 private fun DeadzoneSlider(label: String, value: Float, onChange: (Float) -> Unit) {
     Column {
-        Text("$label: ${(value * 100).toInt()}%", color = MaterialTheme.colorScheme.onSurface)
+        Text("$label: ${percent(value)}", color = MaterialTheme.colorScheme.onSurface)
         Slider(
             value = value,
             onValueChange = onChange,

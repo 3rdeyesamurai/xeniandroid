@@ -1,4 +1,4 @@
-# FFI Conventions & Bridge Budget (All 12 Rust Crates)
+# FFI Conventions & Bridge Budget (All 14 Rust Crates)
 
 ## 1. Unified Panic-Free Status Codes (`XeStatus`)
 
@@ -37,7 +37,7 @@ pub enum XeStatus {
 - **`[LOCK-FREE]`:** Uses atomics only (`Acquire`/`Release`/`Relaxed`); never blocks.
 - **`[CONTROL-PLANE]`:** Called from UI/lifecycle threads; may acquire rank-1/rank-2 locks or do bounded I/O.
 
-## 3. Complete 12-Crate FFI & C++ Bridge Budget Table (`GATE-C7`)
+## 3. Complete 14-Crate FFI & C++ Bridge Budget Table (`GATE-C7`)
 
 Every file under `emulator-core/src/main/cpp/bridges/` (ten bridge sources and `jni_utf8.h`) is strictly **< 200 LOC**. The bridges are JNI or thin C wrappers over the `extern "C"` symbols in `xenia_android_ffi.h`; there is no `cxx` bridge. The emulator host (`emulator-core/src/main/cpp/host/`) is a separate layer behind the C ABI in `xenia_host.h`, specified in [core-runtime-and-memory.md](core-runtime-and-memory.md) section 2.
 
@@ -55,3 +55,7 @@ Every file under `emulator-core/src/main/cpp/bridges/` (ten bridge sources and `
 | 10 | `pipeline_cache_store` | `#[repr(C)]` | none (not declared in `xenia_android_ffi.h`, not connected to the core) | [gpu-thermal-and-telemetry.md](gpu-thermal-and-telemetry.md) |
 | 11 | `adpf_governor` | `#[repr(C)]` | `adpf_ndk_bridge.cpp` (NDK thermal and performance-hint calls), `xenia_telemetry_bridge.cpp` (shared) | [gpu-thermal-and-telemetry.md](gpu-thermal-and-telemetry.md) |
 | 12 | `telemetry_ring` | `#[repr(C)]` | `xenia_telemetry_bridge.cpp` (shared) | [gpu-thermal-and-telemetry.md](gpu-thermal-and-telemetry.md) |
+| 13 | `gpu_mem_pool` | none (library-only; no `#[no_mangle]` symbol, not linked into the runtime) | none | [../../perf-60fps.md](../../perf-60fps.md) section 3.6; [ADR-0005](../../adr/0005-twelve-crate-rust-workspace.md) amendment 1 |
+| 14 | `xenos_texture` | none (library-only; no `#[no_mangle]` symbol, not linked into the runtime) | none | [../../perf-60fps.md](../../perf-60fps.md) section 3.7; [ADR-0005](../../adr/0005-twelve-crate-rust-workspace.md) amendment 1 |
+
+Rust-owned memory never crosses the FFI. Every export writes into a buffer the caller owns, so there is no Rust deallocator export (`xe_rust_free_bytes` was removed on 2026-12-24).

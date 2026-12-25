@@ -25,4 +25,23 @@ size_t xe_host_last_error(char* out_utf8, size_t cap) {
   return 0;
 }
 
+int32_t xe_host_probe_vulkan(XeVulkanDriverInfo* out_info) {
+  if (out_info == nullptr) return XE_STATUS_INVALID_ARG;
+  *out_info = XeVulkanDriverInfo{};
+  return XE_STATUS_CORE_NOT_LINKED;
+}
+
+int32_t xe_host_save_pipeline_cache(uint32_t) { return XE_STATUS_CORE_NOT_LINKED; }
+
+int32_t xe_host_ui_touch(uint32_t, uint8_t, float, float) {
+  return XE_STATUS_CORE_NOT_LINKED;
+}
+int32_t xe_host_ui_key(uint16_t, uint8_t) { return XE_STATUS_CORE_NOT_LINKED; }
+int32_t xe_host_ui_char(uint16_t) { return XE_STATUS_CORE_NOT_LINKED; }
+int32_t xe_host_ui_wants_text(uint8_t* out_wants) {
+  if (out_wants == nullptr) return XE_STATUS_INVALID_ARG;
+  *out_wants = 0;
+  return XE_STATUS_CORE_NOT_LINKED;
+}
+
 }  // extern "C"

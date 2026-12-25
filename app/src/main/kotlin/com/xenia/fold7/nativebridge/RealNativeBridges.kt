@@ -46,6 +46,8 @@ class NativeRuntimeBridge(private val api: NativeRuntimeApi) : RuntimeBridge {
         api.updateSurface(update.surface, update.widthPx, update.heightPx, update.posture.code, update.flexSplitEnabled)
 
     override fun setThermalMode(enabled: Boolean): XeStatus = api.setThermalMode(enabled)
+
+    override fun setFpsFloor(fps: Int): XeStatus = api.setFpsFloor(fps)
 }
 
 /**
@@ -58,8 +60,13 @@ class NativeDriverBridge(
     /** Directory the driver ZIPs are extracted into (`<extractRoot>/<driver_id>/`); must be app-private. */
     private val extractRoot: String,
 ) : DriverBridge {
-    override fun importZip(zipFd: Int, expectedSha256: String): DriverImportResult {
-        val raw = api.driverImportZipJson(zipFd, expectedSha256.trim().lowercase(), extractRoot)
+    override fun importZip(zipFd: Int, expectedSha256: String): DriverImportResult =
+        importResult(api.driverImportZipJson(zipFd, expectedSha256.trim().lowercase(), extractRoot))
+
+    override fun importPinnedZip(zipFd: Int, pinnedSha256: String): DriverImportResult =
+        importResult(api.driverImportZipPinnedJson(zipFd, pinnedSha256.trim().lowercase(), extractRoot, pinned = true))
+
+    private fun importResult(raw: String): DriverImportResult {
         val parsed = try {
             json.decodeFromString(ImportResponse.serializer(), raw)
         } catch (e: SerializationException) {
@@ -102,6 +109,8 @@ class NativeDriverBridge(
 
     override fun openVulkan(driverId: String, nativeLibDir: String, enableSysmemFallback: Boolean): XeStatus =
         api.openVulkanDriver(driverId, nativeLibDir, enableSysmemFallback)
+
+    override fun probeVulkanDriverJson(): String = api.probeVulkanDriverJson()
 
     /** Anything that is not exactly `verified` or `unverified` is treated as the strictest status, Mismatch. */
     private fun parseStatus(s: String?): DriverVerifyStatus = when (s?.lowercase()) {

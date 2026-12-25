@@ -48,3 +48,44 @@
 ## Verification
 
 See `docs/architecture/m4-verification.md` for the commands and results recorded on the build host. Nothing in this ADR is verified on a Galaxy Z Fold 7.
+
+## Amendment 1 (2026-12-25): hooked loader, driver probe, Sustained 30, pipeline-cache save
+
+Full record: [ADR-0013](0013-turnip-adrenotools-sustained-30-and-pipeline-cache.md). Contract: [`turnip-adrenotools-and-sustained-30.md`](../contracts/ffi/turnip-adrenotools-and-sustained-30.md). Not implemented; nothing here is verified on a device.
+
+### Context
+
+- **The deferred "Vendor libadrenotools now" alternative is now an owner decision** (2026-12-25), so the hooked loader of context 4 is coming.
+- **Owner goal:** steady 30 FPS. The app's own governor caps Warm at 24 FPS and Throttled at 20 FPS, and votes for those display rates (decision 9).
+- **The driver pipeline cache never reaches disk.** Upstream writes it only in `ShutdownShaderStorage`, which never runs because decision 5 ends a title with a process kill. Every launch therefore recompiles every stored pipeline in the driver.
+
+### Decision
+
+1. **Decision 4, extended.**
+   - `xe_vulkan_get_injected_handle()` returns the libadrenotools loader handle when a custom driver was opened at start-up; otherwise it returns the system loader, as before.
+   - The driver is opened once per process, before any title, and refused once any Vulkan handle has been handed out.
+   - A new probe (`xe_rt_probe_vulkan_driver` → `xe_host_probe_vulkan`, in `host/host_vulkan_probe.cc`) creates a throw-away instance and reads `VkPhysicalDeviceDriverProperties`.
+   - A custom driver counts as loaded only when `driverID == VK_DRIVER_ID_MESA_TURNIP`. Otherwise the custom handle is dropped, the system loader stays, and the reason is named. This catches libadrenotools' own silent fallback, so the system loader remains "the stated baseline, never a silent substitute".
+   - `GATE-C6` is unchanged: nothing links `libvulkan.so`, and libadrenotools opens a private copy of the system loader at run time.
+2. **Decision 5, extended.**
+   - Changing the Vulkan driver is one more reason for the process restart that decision 5 already requires.
+   - Before `xe_host_stop()`, the runtime calls the new `xe_host_save_pipeline_cache(1500)`, which uses upstream patch P20: `CommandProcessor::SaveDriverPipelineCache()` → `VulkanPipelineCache::SaveVkPipelineCache()`. That function does an atomic write, and the file name is keyed by driver ID and version.
+   - The runtime also saves without waiting on pause, 90 s after the first frame, and every 300 s after that.
+   - The stop proceeds even if the save fails or times out.
+3. **Decision 9, extended.**
+   - An opt-in setting, *Sustained 30* (default off, confirmed through a heat warning), sets a governor floor through `xe_rt_set_fps_floor(30)`.
+   - The governor then never returns a target below 30 FPS, so the host's cap and its `ANativeWindow_setFrameRate` vote stay at or above 30 in every tier. 30 divides 120.
+   - The host code is unchanged. `thermal_tier` still reports the real tier.
+   - `XeFramePacingTarget::max_worker_threads` stays unwired; it is advisory and unused (ADR-0013 decision 5.5).
+   - Nothing changes OS thermal behaviour: no hint session, sysfs or KGSL writes, and no turbo.
+
+### Consequences
+
+- **Consequence 1 ("The bundled Turnip driver cannot be selected …") is superseded.** Turnip becomes selectable. Whether it works on the Adreno 830 is unverified.
+- **Stopping a title can take up to 1.5 s longer** while the driver cache is written.
+- **With Sustained 30 on, the phone runs hotter.** Android's own clock caps still apply, so 30 FPS is not guaranteed.
+
+### Verification
+
+- Build-host checks are listed in ADR-0013's work split.
+- On device: ADR-0013 device checks 1 to 4, 7 and 8.

@@ -20,13 +20,13 @@ from typing import Any
 class CVar:
     section: str
     name: str
-    kind: str  # "bool" or "int"
+    kind: str  # "bool", "int" or "str"
     source: str  # upstream DEFINE_* location, relative to src/xenia
-    default: bool | int  # Android default
+    default: bool | int | str  # Android default
     minimum: int | None = None
     maximum: int | None = None
     multiple_of: int | None = None
-    enum: tuple[int, ...] | None = None
+    enum: tuple[int, ...] | tuple[str, ...] | None = None
 
 
 CVARS: tuple[CVar, ...] = (
@@ -41,14 +41,22 @@ CVARS: tuple[CVar, ...] = (
         True,
     ),
     CVar("Memory", "writable_executable_memory", "bool", "base/memory.cc:25", False),
-    CVar(
-        "GPU", "draw_resolution_scale_x", "int", "gpu/texture_cache.cc:38", 1, enum=(1, 2)
-    ),
-    CVar(
-        "GPU", "draw_resolution_scale_y", "int", "gpu/texture_cache.cc:51", 1, enum=(1, 2)
-    ),
+    CVar("GPU", "draw_resolution_scale_x", "int", "gpu/texture_cache.cc:38", 1, enum=(1, 2)),
+    CVar("GPU", "draw_resolution_scale_y", "int", "gpu/texture_cache.cc:51", 1, enum=(1, 2)),
     CVar("GPU", "shared_memory_zero_copy", "bool", "gpu/gpu_flags.cc:25", False),
     CVar("GPU", "enable_host_buffer", "bool", "gpu/gpu_flags.cc:41", False),
+    # Host present cap in FPS (0 = unlimited); guest vblank timing is unchanged. The host
+    # applies min(this, thermal target) while the thermal tier is above Cool.
+    CVar("GPU", "framerate_limit", "int", "gpu/gpu_flags.cc:76", 0, minimum=0),
+    # Any other string falls back to "fake" (ParseZPDMode, gpu/command_processor.cc:177).
+    CVar(
+        "GPU",
+        "occlusion_query",
+        "str",
+        "gpu/command_processor.cc:61",
+        "strict",
+        enum=("fake", "fast", "fast-alt", "strict"),
+    ),
     CVar(
         "Vulkan",
         "vulkan_dynamic_rendering",
@@ -92,7 +100,9 @@ def sections() -> tuple[str, ...]:
 
 
 def _property(cvar: CVar) -> dict[str, Any]:
-    prop: dict[str, Any] = {"type": "boolean" if cvar.kind == "bool" else "integer"}
+    prop: dict[str, Any] = {
+        "type": {"bool": "boolean", "int": "integer", "str": "string"}[cvar.kind]
+    }
     if cvar.enum is not None:
         prop["enum"] = list(cvar.enum)
     if cvar.minimum is not None:

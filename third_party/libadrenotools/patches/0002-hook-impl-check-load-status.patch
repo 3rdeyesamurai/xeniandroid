@@ -1,0 +1,45 @@
+From 2b227dd57b39e5ff29112e734ea05458b21161cf Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Henrik=20Rydg=C3=A5rd?= <hrydgard@gmail.com>
+Date: Mon, 9 Nov 2026 22:19:09 +0100
+Subject: [PATCH] hook_impl: Check linkernsbypass_load_status() before using it
+
+linkernsbypass is changing to resolve its linker symbols on first use
+(in linkernsbypass_load_status()) rather than from a constructor.
+libhook_impl.so links its own copy of the library, so it has to call
+that before its first android_create_namespace() or
+android_get_exported_namespace(), or it will call through null
+function pointers. With the current linkernsbypass, this just checks
+the status the constructor set.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/hook/hook_impl.cpp | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/src/hook/hook_impl.cpp b/src/hook/hook_impl.cpp
+index 50e79a9..91acafd 100644
+--- a/src/hook/hook_impl.cpp
++++ b/src/hook/hook_impl.cpp
+@@ -52,6 +52,12 @@ __attribute__((visibility("default"))) void *hook_android_dlopen_ext(const char
+         return fallback();
+     }
+ 
++    // This library has its own copy of linkernsbypass, which resolves its symbols on first use
++    if (!linkernsbypass_load_status()) {
++        LOGI("hook_android_dlopen_ext: hook failed: linkernsbypass failed to load!");
++        return fallback();
++    }
++
+     // customDriverDir will be empty if ADRENOTOOLS_DRIVER_CUSTOM isn't set therefore it's fine to have either way
+     auto driverNs{android_create_namespace(filename, hook_params->customDriverDir.c_str(),
+                                            hook_params->hookLibDir.c_str(), ANDROID_NAMESPACE_TYPE_SHARED,
+@@ -142,6 +148,9 @@ __attribute__((visibility("default"))) void *hook_android_dlopen_ext(const char
+ __attribute__((visibility("default"))) void *hook_android_load_sphal_library(const char *filename, int flags) {
+     LOGI("hook_android_load_sphal_library: filename: %s", filename);
+ 
++    if (!linkernsbypass_load_status())
++        return nullptr;
++
+     // https://android.googlesource.com/platform/system/core/+/master/libvndksupport/linker.cpp
+     for (const char *name : {"sphal", "vendor", "default"}) {
+         if (auto vendorNs{android_get_exported_namespace(name)}) {

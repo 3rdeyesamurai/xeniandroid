@@ -4,7 +4,7 @@
 # usage: scripts/ci/ci-local.sh [mode] [options]
 #   (no mode)            toolchain check + every gate whose inputs exist (C1..C9, C11, NFR-14, EC-2). Same as the AGENTS.md §6 gate.
 #   --check-toolchain    ONLY verify the installed toolchain against scripts/ci/toolchain-pins.env (and Dockerfile drift).
-#   --audit <apk|dir|so> ONLY run the binary audit (C4,C5,C6,APK) on that target; for an .apk also C9 + NFR-14.
+#   --audit <apk|dir|so> ONLY run the binary audit (C4,C5,C6,APK) on that target; for an .apk also ADT, C9 + NFR-14.
 #   --all                everything in default mode PLUS GATE-C10 (two clean release builds, byte-identical unsigned APK; slow).
 #   --repro              ONLY GATE-C10.
 #   --selftest           ONLY the audit self-test (synthetic positive/negative fixtures built with the pinned NDK).
@@ -118,18 +118,56 @@ rust_ws() { [ -f "$RUST_WS/Cargo.toml" ] || skip "no Cargo workspace at emulator
 gate_fmt()    { rust_ws; cargo fmt --manifest-path "$RUST_WS/Cargo.toml" --all -- --check; }
 gate_clippy() { rust_ws; cargo clippy --manifest-path "$RUST_WS/Cargo.toml" --workspace --all-targets -- -D warnings; }
 gate_test()   { rust_ws; cargo test --manifest-path "$RUST_WS/Cargo.toml" --workspace --locked; }
-gate_miri() {
-  rust_ws; local n=0 c
-  for c in audio_pipeline telemetry_ring writewatch_tracker pipeline_cache_store input_mapper exception_bridge; do
+gate_alloc_guard() { # assert_no_alloc around the per-frame hot paths (paper step 3)
+  rust_ws
+  cargo metadata --manifest-path "$RUST_WS/Cargo.toml" --no-deps --format-version 1 | grep -q '"alloc_guard":' \
+    || skip "no crate declares the alloc_guard feature yet"
+  cargo test --manifest-path "$RUST_WS/Cargo.toml" --workspace --locked --features alloc_guard
+}
+MIRI_CRATES="audio_pipeline telemetry_ring writewatch_tracker pipeline_cache_store input_mapper exception_bridge page_size:-Zmiri-tree-borrows gpu_mem_pool adpf_governor adpf_governor:-Zmiri-tree-borrows"
+gate_miri() { # entries are crate[:MIRIFLAGS]
+  rust_ws; local n=0 e c f
+  for e in $MIRI_CRATES; do
+    c="${e%%:*}"; f=""; [ "$c" = "$e" ] || f="${e#*:}"
     [ -d "$RUST_WS/crates/$c" ] || { echo "(crate $c not present yet)"; continue; }
-    n=$((n+1)); echo "--- miri: $c"
-    cargo +"$XENIA_MIRI_TOOLCHAIN" miri test --manifest-path "$RUST_WS/Cargo.toml" -p "$c" || return 1
+    n=$((n+1)); echo "--- miri: $c${f:+ (MIRIFLAGS=$f)}"
+    MIRIFLAGS="${MIRIFLAGS:-} $f" cargo +"$XENIA_MIRI_TOOLCHAIN" miri test --manifest-path "$RUST_WS/Cargo.toml" -p "$c" || return 1
   done
   [ "$n" -gt 0 ] || skip "no lock-free crates present yet"
 }
 gate_audit_apk() {
   local apk; apk="$(find_apk debug)"; [ -n "$apk" ] || skip "no debug APK built yet (app/build/outputs/apk/debug)"
-  python3 "$CI_DIR/apk_audit.py" --legacy-packaging "$apk"
+  CHECKS=C4,C5,C6,APK,ADT,LIC python3 "$CI_DIR/apk_audit.py" --legacy-packaging "$apk"
+}
+ADT_DIR="$REPO_ROOT/third_party/libadrenotools"
+gate_adt_src() { # EC-3 / ADR-0013 decision 1.2: the patched vendored sources map nothing W+X and run no constructor
+  [ -d "$ADT_DIR" ] || skip "no third_party/libadrenotools yet"
+  local hits
+  hits=$(grep -rnE --include='*.c' --include='*.cc' --include='*.cpp' --include='*.h' --include='*.hpp' --include='*.s' --include='*.S' \
+           'PROT_WRITE.*PROT_EXEC|PROT_EXEC.*PROT_WRITE|__attribute__ *\(\( *constructor' \
+           "$ADT_DIR/include" "$ADT_DIR/src" "$ADT_DIR/lib" || true)
+  local rc=0 f
+  if [ -n "$hits" ]; then echo "$hits" | sed 's/^/FAIL [ADT] /'; rc=1; fi
+  # AppSec M1 (heuristic, per file): a writable shared mapping must be unmapped, and a memfd must be
+  # close-on-exec, sealable and sealed (F_SEAL_WRITE fails while such a mapping exists). Mappings of the
+  # KGSL device fd are GPU memory handed to the caller, not a file the linker maps, and are not checked.
+  while IFS= read -r f; do
+    grep -q 'munmap(' "$f" || { echo "FAIL [ADT] $f: mmap PROT_WRITE + MAP_SHARED with no munmap"; rc=1; }
+  done < <(grep -rnE --include='*.c' --include='*.cc' --include='*.cpp' 'mmap\(.*PROT_WRITE.*MAP_SHARED|mmap\(.*MAP_SHARED.*PROT_WRITE' \
+             "$ADT_DIR/include" "$ADT_DIR/src" "$ADT_DIR/lib" | grep -v 'kgsl' | cut -d: -f1 | sort -u || true)
+  hits=$(grep -rnE --include='*.c' --include='*.cc' --include='*.cpp' 'memfd_create *[(,]' "$ADT_DIR/include" "$ADT_DIR/src" "$ADT_DIR/lib" \
+           | grep -vE 'MFD_CLOEXEC.*MFD_ALLOW_SEALING|MFD_ALLOW_SEALING.*MFD_CLOEXEC' || true)
+  if [ -n "$hits" ]; then echo "$hits" | sed 's/^/FAIL [ADT] memfd without MFD_CLOEXEC|MFD_ALLOW_SEALING: /'; rc=1; fi
+  while IFS= read -r f; do
+    grep -q 'F_ADD_SEALS' "$f" || { echo "FAIL [ADT] $f: memfd_create with no F_ADD_SEALS"; rc=1; }
+  done < <(grep -rlE --include='*.c' --include='*.cc' --include='*.cpp' 'memfd_create *[(,]' "$ADT_DIR/include" "$ADT_DIR/src" "$ADT_DIR/lib" || true)
+  [ "$rc" = 0 ] && echo "ok   [ADT] no W+X, no constructor, shared writable mappings unmapped, memfds sealed (third_party/libadrenotools)"
+  return "$rc"
+}
+gate_adt_revendor() { bash "$ADT_DIR/revendor.sh" --check; }   # unfetchable pins: FAIL, or SKIP (exit 3) with REVENDOR_ALLOW_OFFLINE=1
+gate_release_apk() { # only release-intended APKs: a debug APK is debuggable by design
+  local apk; apk="$(find_apk release)"; [ -n "$apk" ] || skip "no release APK built yet (app/build/outputs/apk/release)"
+  CHECKS=REL python3 "$CI_DIR/apk_audit.py" "$apk"
 }
 gate_apk_c9()  { local apk; apk="$(find_apk debug)"; [ -n "$apk" ] || skip "no debug APK built yet"; "$CI_DIR/check-no-audiotrack.sh" "$apk"; }
 gate_apk_n14() { local apk; apk="$(find_apk debug)"; [ -n "$apk" ] || skip "no debug APK built yet"; "$CI_DIR/check-no-internet-perm.sh" "$apk"; }
@@ -141,7 +179,7 @@ gate_c11() {
 }
 audit_target() { # path
   local t="$1"
-  case "$t" in *.apk) python3 "$CI_DIR/apk_audit.py" --legacy-packaging "$t" && "$CI_DIR/check-no-audiotrack.sh" "$t" && "$CI_DIR/check-no-internet-perm.sh" "$t" ;;
+  case "$t" in *.apk) CHECKS=C4,C5,C6,APK,ADT,LIC python3 "$CI_DIR/apk_audit.py" --legacy-packaging "$t" && "$CI_DIR/check-no-audiotrack.sh" "$t" && "$CI_DIR/check-no-internet-perm.sh" "$t" ;;
                *) python3 "$CI_DIR/apk_audit.py" --legacy-packaging "$t" ;; esac
 }
 
@@ -161,9 +199,15 @@ case "$MODE" in
     cat <<'EOF'
 TOOL    toolchain pins (this script --check-toolchain)
 C1      ./gradlew clean assembleDebug
-C2      cargo fmt --check ; cargo clippy --workspace --all-targets -D warnings
-C3      cargo +$XENIA_MIRI_TOOLCHAIN miri test (audio_pipeline telemetry_ring writewatch_tracker pipeline_cache_store input_mapper exception_bridge)
+C2      cargo fmt --check ; cargo clippy --workspace --all-targets -D warnings ; cargo test --workspace (also --features alloc_guard once it exists)
+C3      cargo +$XENIA_MIRI_TOOLCHAIN miri test (audio_pipeline telemetry_ring writewatch_tracker pipeline_cache_store input_mapper exception_bridge page_size[-Zmiri-tree-borrows] gpu_mem_pool adpf_governor[default and -Zmiri-tree-borrows])
 C4/C5/C6 apk_audit.py on the debug APK (16 KiB ELF, zero SVE/SVE2/SME, zero libvulkan DT_NEEDED) + wrappers check-*.sh
+         and ADT (libadrenotools trio present + deflated, libmain_hook needs libhook_impl, no W+X PT_LOAD in any .so)
+         and LIC (assets/licenses/THIRD_PARTY_NOTICES.md packaged, not empty)
+ADTs    no PROT_WRITE with PROT_EXEC, no constructor, PROT_WRITE+MAP_SHARED mmap needs munmap, memfd needs
+        MFD_CLOEXEC|MFD_ALLOW_SEALING and F_ADD_SEALS (third_party/libadrenotools sources, grep heuristic)
+ADTv    third_party/libadrenotools/revendor.sh --check (pins + patches == vendored tree; unfetchable pins FAIL, SKIP only with REVENDOR_ALLOW_OFFLINE=1)
+REL     apk_audit.py CHECKS=REL on the release APK (not debuggable, no __llvm_profile_*/__llvm_prf_* in any .so)
 C7      check-bridge-loc.sh      C8 check-unsafe-safety.sh      EC-2 check-no-4kb-hardcode.sh
 C9      check-no-audiotrack.sh   NFR-14 check-no-internet-perm.sh
 C11     cargo audit + gitleaks
@@ -181,8 +225,12 @@ gate C1   "Gradle assembleDebug" gate_gradle
 gate C2a  "cargo fmt --check" gate_fmt
 gate C2b  "cargo clippy -D warnings" gate_clippy
 gate C2c  "cargo test --workspace" gate_test
+gate C2d  "cargo test --workspace --features alloc_guard" gate_alloc_guard
 gate C3   "cargo miri test (lock-free crates)" gate_miri
-gate C4-6 "APK audit: 16 KiB ELF / zero SVE / zero libvulkan" gate_audit_apk
+gate C4-6 "APK audit: 16 KiB ELF / zero SVE / zero libvulkan / libadrenotools" gate_audit_apk
+gate ADTs "libadrenotools sources: no W+X mapping, no constructor, memfd sealed" gate_adt_src
+gate ADTv "libadrenotools re-vendor diff" gate_adt_revendor
+gate REL  "release APK: not debuggable, no PGO instrumentation" gate_release_apk
 gate C7   "C++ bridge files < 200 lines" "$CI_DIR/check-bridge-loc.sh"
 gate C8   "unsafe policy + // SAFETY:" "$CI_DIR/check-unsafe-safety.sh"
 gate EC-2 "no hardcoded 4 KiB" "$CI_DIR/check-no-4kb-hardcode.sh"

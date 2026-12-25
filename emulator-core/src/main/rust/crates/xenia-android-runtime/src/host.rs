@@ -21,9 +21,52 @@ pub struct XeHostStats {
     pub _pad: [u8; 7],
 }
 
+/// Length of each string field of `XeVulkanDriverInfo`, NUL included.
+pub const DRIVER_INFO_STRING_BYTES: usize = 256;
+
+/// Mirrors `XeVulkanDriverInfo` in `xenia_host.h`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::pub_underscore_fields)]
+pub struct XeVulkanDriverInfo {
+    pub driver_id: u32,
+    pub driver_version: u32,
+    pub api_version: u32,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub custom_loader: u8,
+    pub _pad: [u8; 3],
+    pub driver_name: [u8; DRIVER_INFO_STRING_BYTES],
+    pub driver_info: [u8; DRIVER_INFO_STRING_BYTES],
+    pub device_name: [u8; DRIVER_INFO_STRING_BYTES],
+}
+
+impl Default for XeVulkanDriverInfo {
+    fn default() -> Self {
+        Self {
+            driver_id: 0,
+            driver_version: 0,
+            api_version: 0,
+            vendor_id: 0,
+            device_id: 0,
+            custom_loader: 0,
+            _pad: [0; 3],
+            driver_name: [0; DRIVER_INFO_STRING_BYTES],
+            driver_info: [0; DRIVER_INFO_STRING_BYTES],
+            device_name: [0; DRIVER_INFO_STRING_BYTES],
+        }
+    }
+}
+
+/// Text of a NUL-terminated `XeVulkanDriverInfo` field; invalid UTF-8 is replaced.
+pub fn driver_info_text(field: &[u8; DRIVER_INFO_STRING_BYTES]) -> String {
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    String::from_utf8_lossy(&field[..end]).into_owned()
+}
+
 #[cfg(target_os = "android")]
 mod ffi {
-    use super::XeHostStats;
+    use super::{XeHostStats, XeVulkanDriverInfo};
     use core::ffi::{c_char, c_void};
 
     extern "C" {
@@ -39,36 +82,114 @@ mod ffi {
         pub fn xe_host_stop() -> i32;
         pub fn xe_host_get_stats(out_stats: *mut XeHostStats) -> i32;
         pub fn xe_host_last_error(out_utf8: *mut c_char, cap: usize) -> usize;
+        pub fn xe_host_probe_vulkan(out_info: *mut XeVulkanDriverInfo) -> i32;
+        pub fn xe_host_save_pipeline_cache(timeout_ms: u32) -> i32;
+        pub fn xe_host_ui_touch(pointer_id: u32, action: u8, x: f32, y: f32) -> i32;
+        pub fn xe_host_ui_key(virtual_key: u16, down: u8) -> i32;
+        pub fn xe_host_ui_char(utf16: u16) -> i32;
+        pub fn xe_host_ui_wants_text(out_wants: *mut u8) -> i32;
+    }
+}
+
+/// Test seam behind the stand-ins: each host call is recorded on the calling thread, and a test
+/// may script the status it returns and the driver a probe reports.
+#[cfg(all(test, not(target_os = "android")))]
+pub mod seam {
+    use super::XeVulkanDriverInfo;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static CALLS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        static STATUS: RefCell<Vec<(&'static str, i32)>> = const { RefCell::new(Vec::new()) };
+        static PROBE: RefCell<Option<XeVulkanDriverInfo>> = const { RefCell::new(None) };
+        static DURING_PROBE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    /// Forgets the calls and scripts of this thread.
+    pub fn reset() {
+        CALLS.with_borrow_mut(Vec::clear);
+        STATUS.with_borrow_mut(Vec::clear);
+        PROBE.with_borrow_mut(|p| *p = None);
+        DURING_PROBE.with_borrow_mut(|d| *d = None);
+    }
+
+    /// The calls since the last `take_calls` or `reset`, as `name` or `name(arg)`.
+    pub fn take_calls() -> Vec<String> {
+        CALLS.with_borrow_mut(std::mem::take)
+    }
+
+    /// From now on host call `name` returns `status`.
+    pub fn script(name: &'static str, status: i32) {
+        STATUS.with_borrow_mut(|s| s.push((name, status)));
+    }
+
+    /// From now on a probe reports `info`.
+    pub fn script_probe(info: &XeVulkanDriverInfo) {
+        PROBE.with_borrow_mut(|p| *p = Some(*info));
+    }
+
+    pub(super) fn call(name: &'static str, arg: Option<u32>, status: i32) -> i32 {
+        CALLS.with_borrow_mut(|c| {
+            c.push(arg.map_or_else(|| name.to_owned(), |a| format!("{name}({a})")));
+        });
+        STATUS.with_borrow(|s| {
+            s.iter()
+                .rev()
+                .find(|(n, _)| *n == name)
+                .map_or(status, |&(_, st)| st)
+        })
+    }
+
+    /// The next probe runs `action` while it is probing.
+    pub fn during_next_probe(action: impl FnOnce() + 'static) {
+        DURING_PROBE.with_borrow_mut(|d| *d = Some(Box::new(action)));
+    }
+
+    pub(super) fn probe_info() -> Option<XeVulkanDriverInfo> {
+        if let Some(action) = DURING_PROBE.with_borrow_mut(Option::take) {
+            action();
+        }
+        PROBE.with_borrow(|p| *p)
     }
 }
 
 #[cfg(not(target_os = "android"))]
 mod ffi {
-    use super::XeHostStats;
+    use super::{XeHostStats, XeVulkanDriverInfo};
     use crate::XeStatus;
     use core::ffi::{c_char, c_void};
+
+    /// The stand-in's result for host call `name`: `CORE_NOT_LINKED` unless a test scripted it.
+    fn called(name: &'static str, arg: Option<u32>) -> i32 {
+        let status = XeStatus::CoreNotLinked as i32;
+        #[cfg(test)]
+        let status = super::seam::call(name, arg, status);
+        #[cfg(not(test))]
+        let _ = (name, arg);
+        status
+    }
 
     pub fn xe_host_is_linked() -> i32 {
         0
     }
     pub fn xe_host_start(_storage_root: *const c_char, _cache_root: *const c_char) -> i32 {
-        XeStatus::CoreNotLinked as i32
+        called("start", None)
     }
     pub fn xe_host_set_surface(
         _native_window: *mut c_void,
         _width_px: u32,
         _height_px: u32,
     ) -> i32 {
-        XeStatus::CoreNotLinked as i32
+        called("set_surface", None)
     }
     pub fn xe_host_launch(_host_path: *const c_char, _config_toml: *const c_char) -> i32 {
-        XeStatus::CoreNotLinked as i32
+        called("launch", None)
     }
-    pub fn xe_host_set_paused(_paused: u8) -> i32 {
-        XeStatus::CoreNotLinked as i32
+    pub fn xe_host_set_paused(paused: u8) -> i32 {
+        called("set_paused", Some(u32::from(paused)))
     }
     pub fn xe_host_stop() -> i32 {
-        XeStatus::CoreNotLinked as i32
+        called("stop", None)
     }
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn xe_host_get_stats(out_stats: *mut XeHostStats) -> i32 {
@@ -90,6 +211,47 @@ mod ffi {
             }
         }
         0
+    }
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    pub fn xe_host_probe_vulkan(out_info: *mut XeVulkanDriverInfo) -> i32 {
+        if out_info.is_null() {
+            return XeStatus::InvalidArg as i32;
+        }
+        #[cfg(test)]
+        let info = super::seam::probe_info().unwrap_or_default();
+        #[cfg(not(test))]
+        let info = XeVulkanDriverInfo::default();
+        // SAFETY: out_info was checked non-null and points to caller-owned storage.
+        unsafe {
+            *out_info = info;
+        }
+        called("probe_vulkan", None)
+    }
+    pub fn xe_host_save_pipeline_cache(timeout_ms: u32) -> i32 {
+        called("save_pipeline_cache", Some(timeout_ms))
+    }
+    pub fn xe_host_ui_touch(_pointer_id: u32, action: u8, _x: f32, _y: f32) -> i32 {
+        called("ui_touch", Some(u32::from(action)))
+    }
+    pub fn xe_host_ui_key(virtual_key: u16, down: u8) -> i32 {
+        called(
+            "ui_key",
+            Some(u32::from(virtual_key) | (u32::from(down) << 16)),
+        )
+    }
+    pub fn xe_host_ui_char(utf16: u16) -> i32 {
+        called("ui_char", Some(u32::from(utf16)))
+    }
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    pub fn xe_host_ui_wants_text(out_wants: *mut u8) -> i32 {
+        if out_wants.is_null() {
+            return XeStatus::InvalidArg as i32;
+        }
+        // SAFETY: out_wants was checked non-null and points to caller-owned storage.
+        unsafe {
+            *out_wants = 0;
+        }
+        called("ui_wants_text", None)
     }
 }
 
@@ -169,6 +331,46 @@ pub fn last_error() -> String {
     String::new()
 }
 
+/// Creates a throw-away Vulkan instance through the injected loader and reports its driver.
+pub fn probe_vulkan() -> (i32, XeVulkanDriverInfo) {
+    let mut out = XeVulkanDriverInfo::default();
+    // SAFETY: out is a valid, writable XeVulkanDriverInfo.
+    let rc = unsafe { ffi::xe_host_probe_vulkan(&raw mut out) };
+    (rc, out)
+}
+
+/// Asks the host cache worker to save the driver pipeline cache; 0 only queues the request.
+pub fn save_pipeline_cache(timeout_ms: u32) -> i32 {
+    // SAFETY: plain value argument; the host function is callable from any non-UI thread.
+    unsafe { ffi::xe_host_save_pipeline_cache(timeout_ms) }
+}
+
+/// Queues a touch for the host window. `action` is 0 down, 1 up, 2 cancel, 3 move.
+pub fn ui_touch(pointer_id: u32, action: u8, x: f32, y: f32) -> i32 {
+    // SAFETY: plain value arguments; the host queues the event onto its UI thread.
+    unsafe { ffi::xe_host_ui_touch(pointer_id, action, x, y) }
+}
+
+/// Queues a virtual-key press or release for the host window.
+pub fn ui_key(virtual_key: u16, down: bool) -> i32 {
+    // SAFETY: plain value arguments; the host queues the event onto its UI thread.
+    unsafe { ffi::xe_host_ui_key(virtual_key, u8::from(down)) }
+}
+
+/// Queues one UTF-16 code unit for the focused ImGui text field.
+pub fn ui_char(utf16: u16) -> i32 {
+    // SAFETY: plain value argument; the host queues the event onto its UI thread.
+    unsafe { ffi::xe_host_ui_char(utf16) }
+}
+
+/// 1 when a guest dialog wants text input, else 0. The status is the host's return code.
+pub fn ui_wants_text() -> (i32, u8) {
+    let mut wants = 0u8;
+    // SAFETY: wants is a valid, writable u8.
+    let rc = unsafe { ffi::xe_host_ui_wants_text(&raw mut wants) };
+    (rc, wants)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,6 +382,30 @@ mod tests {
         assert_eq!(core::mem::offset_of!(XeHostStats, fps_milli), 8);
         assert_eq!(core::mem::offset_of!(XeHostStats, title_id), 12);
         assert_eq!(core::mem::offset_of!(XeHostStats, state), 16);
+    }
+
+    #[test]
+    fn vulkan_driver_info_layout_matches_c_header() {
+        assert_eq!(core::mem::size_of::<XeVulkanDriverInfo>(), 792);
+        assert_eq!(core::mem::align_of::<XeVulkanDriverInfo>(), 4);
+        assert_eq!(core::mem::offset_of!(XeVulkanDriverInfo, driver_version), 4);
+        assert_eq!(core::mem::offset_of!(XeVulkanDriverInfo, api_version), 8);
+        assert_eq!(core::mem::offset_of!(XeVulkanDriverInfo, vendor_id), 12);
+        assert_eq!(core::mem::offset_of!(XeVulkanDriverInfo, device_id), 16);
+        assert_eq!(core::mem::offset_of!(XeVulkanDriverInfo, custom_loader), 20);
+        assert_eq!(core::mem::offset_of!(XeVulkanDriverInfo, driver_name), 24);
+        assert_eq!(core::mem::offset_of!(XeVulkanDriverInfo, driver_info), 280);
+        assert_eq!(core::mem::offset_of!(XeVulkanDriverInfo, device_name), 536);
+    }
+
+    #[test]
+    fn driver_info_text_stops_at_the_first_nul() {
+        let mut field = [0u8; DRIVER_INFO_STRING_BYTES];
+        field[..6].copy_from_slice(b"turnip");
+        field[7] = b'x';
+        assert_eq!(driver_info_text(&field), "turnip");
+        let full = [b'a'; DRIVER_INFO_STRING_BYTES];
+        assert_eq!(driver_info_text(&full).len(), DRIVER_INFO_STRING_BYTES);
     }
 
     #[test]
@@ -195,6 +421,11 @@ mod tests {
         assert_eq!(rc, not_linked);
         assert_eq!(stats, XeHostStats::default());
         assert_eq!(last_error(), "");
+        let (rc, info) = probe_vulkan();
+        assert_eq!(rc, not_linked);
+        assert_eq!(info, XeVulkanDriverInfo::default());
+        assert_eq!(save_pipeline_cache(0), not_linked);
+        assert_eq!(save_pipeline_cache(1500), not_linked);
         assert_eq!(start("a\0b", "/b"), XeStatus::InvalidArg as i32);
     }
 }

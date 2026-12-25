@@ -32,13 +32,14 @@ EXPECTED_GAMES = {
     "4D5307D5.toml",  # Gears of War
     "45410968.toml",  # Crysis
     "4D53085B.toml",  # Halo: Reach
+    "4156084E.toml",  # Prototype
 }
 
 
 def test_shipped_config_pack_is_valid_and_complete() -> None:
     res = validate_config_pack(PROFILES_DIR, strict_gmem_1x=True)
     assert res.valid, res.errors
-    assert EXPECTED_GAMES == set(res.game_results)
+    assert set(res.game_results) == EXPECTED_GAMES
 
 
 @pytest.mark.parametrize("path", ALL_PROFILES, ids=lambda p: p.name)
@@ -52,6 +53,8 @@ def test_every_shipped_key_is_in_the_cvar_table_with_its_section_and_type(path: 
             assert cvar is not None, f"{path.name}: {section}.{key} is not in the cvar table"
             if cvar.kind == "bool":
                 assert isinstance(value, bool), f"{path.name}: {section}.{key} must be bool"
+            elif cvar.kind == "str":
+                assert isinstance(value, str), f"{path.name}: {section}.{key} must be str"
             else:
                 assert isinstance(value, int) and not isinstance(value, bool), (
                     f"{path.name}: {section}.{key} must be int"

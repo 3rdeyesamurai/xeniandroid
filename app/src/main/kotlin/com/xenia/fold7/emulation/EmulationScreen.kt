@@ -3,11 +3,10 @@ package com.xenia.fold7.emulation
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -15,7 +14,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -30,13 +32,15 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.view.Surface
-import android.view.SurfaceHolder
-import android.view.SurfaceView
+import android.view.inputmethod.InputMethodManager
 import com.xenia.fold7.drivers.DriverBadgeKind
 import com.xenia.fold7.fold.GameLayoutPlanner
 import com.xenia.fold7.nativebridge.FoldPosture
 import com.xenia.fold7.telemetry.HudOverlay
 import com.xenia.fold7.telemetry.HudUiState
+import com.xenia.fold7.ui.components.CollapsibleSection
+import com.xenia.fold7.ui.components.SectionCard
+import com.xenia.fold7.ui.theme.GlassTone
 import com.xenia.fold7.ui.theme.LocalDesignTokens
 import kotlinx.coroutines.delay
 
@@ -58,6 +62,7 @@ fun EmulationScreen(
     onViewport: (Int, Int) -> Unit,
     modifier: Modifier = Modifier,
     driverBadge: DriverBadgeKind? = null,
+    guestUi: GuestUiInput = GuestUiInput(null),
     /** Receives the SurfaceView's `Surface` when it is created and null when it is destroyed (native releases the window). */
     onSurface: (Surface?) -> Unit = {},
 ) {
@@ -84,21 +89,32 @@ fun EmulationScreen(
     }
     val t = LocalDesignTokens.current
     Box(modifier.fillMaxSize().background(Color.Black)) {
-        GameViewport(Modifier.fillMaxSize(), onSurface, onViewport)
+        GameViewport(Modifier.fillMaxSize(), onSurface, onViewport, guestUi)
         if (hudEnabled) HudOverlay(hud, Modifier.align(Alignment.TopStart).padding(t.spacing.sm.dp), driverBadge)
-        Column(
-            Modifier.align(Alignment.TopEnd).padding(t.spacing.sm.dp),
-            horizontalAlignment = Alignment.End,
-            verticalArrangement = Arrangement.spacedBy(t.spacing.sm.dp),
-        ) {
-            Text(emulation.status.describe(emulation.error), color = Color.White)
-            emulation.message?.let { Text(it, color = Color.White) }
-            Button(onClick = onStop, enabled = !emulation.stopping) { Text("Stop") }
-        }
+        SessionPanel(emulation, onStop, Modifier.align(Alignment.TopEnd).padding(t.spacing.sm.dp).widthIn(max = SESSION_PANEL_MAX_WIDTH))
     }
 }
 
+/**
+ * In-game session menu over the game surface. Its own composable, so expanding or collapsing it recomposes only this
+ * panel and never [GameViewport]. Open by default so Stop stays one tap away; the status stays in the header when folded.
+ * Only the header and Stop take input; the rest of the panel passes touches through, as the plain overlay did.
+ */
+@Composable
+private fun SessionPanel(emulation: EmulationUiState, onStop: () -> Unit, modifier: Modifier) {
+    val status = emulation.status.describe(emulation.error)
+    CollapsibleSection("Session", modifier, initiallyExpanded = true, summary = status, tone = GlassTone.Overlay, blocksTouches = false) {
+        Text(status, color = MaterialTheme.colorScheme.onSurface)
+        emulation.message?.let { Text(it, color = MaterialTheme.colorScheme.onSurface) }
+        Button(onClick = onStop, enabled = !emulation.stopping) { Text("Stop") }
+    }
+}
+
+private val SESSION_PANEL_MAX_WIDTH = 280.dp
+
 private const val STATUS_POLL_MS = 250L
+
+private const val KEYBOARD_POLL_MS = 100L
 
 private tailrec fun Context.findActivity(): Activity? = when (this) {
     is Activity -> this
@@ -109,9 +125,11 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
 /** Controls pane for the lower band in Flex; on-screen controls arrive with the input milestone (FR-INP-6, P2). */
 @Composable
 fun FlexControlsPane(modifier: Modifier = Modifier) {
-    Column(modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).padding(LocalDesignTokens.current.spacing.md.dp)) {
-        Text("Controls (Flex)", color = MaterialTheme.colorScheme.onBackground)
-        Text("On-screen controls arrive with the input milestone.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+    val t = LocalDesignTokens.current
+    Box(modifier.fillMaxSize().padding(t.spacing.md.dp)) {
+        SectionCard("Controls (Flex)", Modifier.fillMaxSize()) {
+            Text("On-screen controls arrive with the input milestone.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
     }
 }
 
@@ -123,11 +141,42 @@ fun postureLabel(p: FoldPosture): String = when (p) {
 
 /** Exact-16:9 integer box holding the Vulkan `SurfaceView`; its `Surface` goes to native via [onSurface]. */
 @Composable
-private fun GameViewport(modifier: Modifier, onSurface: (Surface?) -> Unit, onViewport: (Int, Int) -> Unit) {
+private fun GameViewport(
+    modifier: Modifier,
+    onSurface: (Surface?) -> Unit,
+    onViewport: (Int, Int) -> Unit,
+    guestUi: GuestUiInput,
+) {
     // The SurfaceView factory runs once, so its callbacks must always reach the latest lambda (a stale capture would
     // hand Surfaces to a previous ViewModel/bridge after recomposition).
     val currentOnSurface by rememberUpdatedState(onSurface)
     val currentOnViewport by rememberUpdatedState(onViewport)
+    var surfaceView by remember { mutableStateOf<GameSurfaceView?>(null) }
+    LaunchedEffect(surfaceView, guestUi) {
+        val view = surfaceView ?: return@LaunchedEffect
+        val imm = view.context.getSystemService(InputMethodManager::class.java)
+        var shown = false
+        try {
+            while (true) {
+                val wants = guestUi.wantsText()
+                if (wants != shown) {
+                    view.wantsText = wants
+                    if (wants) {
+                        view.requestFocus()
+                        imm?.restartInput(view)
+                        imm?.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT)
+                    } else {
+                        imm?.hideSoftInputFromWindow(view.windowToken, 0)
+                    }
+                    shown = wants
+                }
+                delay(KEYBOARD_POLL_MS)
+            }
+        } finally {
+            view.wantsText = false
+            imm?.hideSoftInputFromWindow(view.windowToken, 0)
+        }
+    }
     BoxWithConstraints(modifier, contentAlignment = Alignment.Center) {
         val density = LocalDensity.current
         val rect = GameLayoutPlanner.viewport(with(density) { maxWidth.roundToPx() }, with(density) { maxHeight.roundToPx() })
@@ -141,17 +190,13 @@ private fun GameViewport(modifier: Modifier, onSurface: (Surface?) -> Unit, onVi
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
                 factory = { ctx ->
-                    SurfaceView(ctx).apply {
-                        holder.addCallback(
-                            object : SurfaceHolder.Callback {
-                                override fun surfaceCreated(h: SurfaceHolder) = currentOnSurface(h.surface)
-
-                                override fun surfaceChanged(h: SurfaceHolder, format: Int, width: Int, height: Int) = currentOnSurface(h.surface)
-
-                                override fun surfaceDestroyed(h: SurfaceHolder) = currentOnSurface(null)
-                            },
-                        )
+                    GameSurfaceView(ctx, guestUi).apply {
+                        attachSurfaceCallbacks { currentOnSurface(it) }
+                        surfaceView = this
                     }
+                },
+                update = { view ->
+                    if (surfaceView !== view) surfaceView = view
                 },
             )
         }

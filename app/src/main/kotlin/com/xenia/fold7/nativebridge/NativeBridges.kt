@@ -1,6 +1,11 @@
 package com.xenia.fold7.nativebridge
 
 import android.view.Surface
+import com.xenia.fold7.core.DisplayText
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.Json
 
 /**
  * Kotlin-side view of the Layer 5 JNI bridges (lifecycle_jni / surface_jni / saf_fd_jni / driver_jni / input_ndk_bridge).
@@ -62,6 +67,12 @@ interface RuntimeBridge {
 
     /** `rt_set_thermal_mode`; returns [XeStatus.NOT_INITIALIZED] before the runtime is up. */
     fun setThermalMode(enabled: Boolean): XeStatus
+
+    /**
+     * `xe_rt_set_fps_floor` (Sustained 30): 0 = off, else 60, 40, 30, 24 or 20; anything else is [XeStatus.INVALID_ARG].
+     * [XeStatus.NOT_INITIALIZED] before the runtime is up. Applies from the next frame report and does not survive the process.
+     */
+    fun setFpsFloor(fps: Int): XeStatus
 }
 
 /** `DriverVerifyStatus` (cxx enum, values are ABI): 0 Verified, 1 Unverified, 2 Mismatch. */
@@ -93,9 +104,17 @@ interface DriverBridge {
     /**
      * [zipFd] is a detached fd whose ownership transfers to Rust, same rule as [SafVfsBridge.registerFd].
      * [expectedSha256] empty means "user import, no expected digest" (native reports Unverified); a non-empty value that does
-     * not match the ZIP is rejected natively with [XeStatus.DRIVER_SHA_MISMATCH]; a match is Verified.
+     * not match the ZIP is rejected natively with [XeStatus.DRIVER_SHA_MISMATCH]. This is the unpinned import: it never
+     * makes a driver trusted, and importing a different package under an existing id fails with [XeStatus.INVALID_ARG]
+     * (the reason is in `lastError`). Importing never selects the driver.
      */
     fun importZip(zipFd: Int, expectedSha256: String): DriverImportResult
+
+    /**
+     * `nativeDriverImportZipPinned(…, pinned = true)`: only for the bundled driver, with its manifest SHA-256. Same fd rule as
+     * [importZip]; a blank [pinnedSha256] fails with [XeStatus.DRIVER_SHA_MISMATCH].
+     */
+    fun importPinnedZip(zipFd: Int, pinnedSha256: String): DriverImportResult
 
     fun list(): List<DriverInfo>
 
@@ -104,10 +123,91 @@ interface DriverBridge {
     fun delete(driverId: String): XeStatus
 
     /**
-     * `xe_turnip_open_vulkan`: loads the driver and rolls back natively on failure. The sysmem flag is
-     * recorded with the driver; `TU_DEBUG=sysmem` itself is exported once, by [RuntimeBridge.init].
+     * `xe_turnip_open_vulkan`: loads the driver through libadrenotools, once per process and before any title, and rolls the
+     * active driver back to none natively on failure. [XeStatus.OK] does not mean Turnip is in use: [probeVulkanDriverJson]
+     * decides that. The sysmem flag is recorded with the driver; `TU_DEBUG=sysmem` itself is exported once, by [RuntimeBridge.init].
      */
     fun openVulkan(driverId: String, nativeLibDir: String, enableSysmemFallback: Boolean): XeStatus
+
+    /** `xe_rt_probe_vulkan_driver` JSON (parse with [VulkanDriverProbe.parse]); never while a title runs. */
+    fun probeVulkanDriverJson(): String
+}
+
+/**
+ * `xe_rt_probe_vulkan_driver` result (ADR-0013 contract section 1). The four numbers are the raw `uint32_t` values of
+ * `VkPhysicalDeviceProperties`, held as [Long]. [errorCode] is set when native returned anything but OK.
+ */
+data class VulkanDriverProbe(
+    val driverId: Long = 0,
+    val driverName: String = "",
+    val driverInfo: String = "",
+    val driverVersion: Long = 0,
+    val apiVersion: Long = 0,
+    val vendorId: Long = 0,
+    val deviceId: Long = 0,
+    val deviceName: String = "",
+    val customLoader: Boolean = false,
+    val customRequested: String? = null,
+    val matches: Boolean = false,
+    val errorCode: Int? = null,
+) {
+    val status: XeStatus get() = errorCode?.let(XeStatus::fromCode) ?: XeStatus.OK
+
+    /** Only the driver's own `driverID` proves Turnip; a non-null loader handle does not (the hook falls back silently). */
+    val turnipActive: Boolean get() = errorCode == null && driverId == VK_DRIVER_ID_MESA_TURNIP
+
+    /** False for a bare `{"error_code":N}`: the probe never reached a device. */
+    val reportsDriver: Boolean get() = driverName.isNotEmpty()
+
+    /** `VK_API_VERSION_*` decoding: "1.4.335". */
+    val apiVersionText: String
+        get() = "${(apiVersion shr 22) and 0x7F}.${(apiVersion shr 12) and 0x3FF}.${apiVersion and 0xFFF}"
+
+    /** The session driver name of the contract: `<driver_name> (<driver_info>)`. */
+    val sessionName: String get() = if (driverInfo.isBlank()) driverName else "$driverName ($driverInfo)"
+
+    companion object {
+        const val VK_DRIVER_ID_MESA_TURNIP = 18L
+
+        private val json = Json { ignoreUnknownKeys = true }
+
+        /**
+         * Null for anything that is not a probe object: malformed JSON, or neither a driver nor an error code. The strings
+         * come from the driver itself and are passed through [DisplayText.clean].
+         */
+        fun parse(raw: String): VulkanDriverProbe? {
+            val o = try {
+                json.decodeFromString(Wire.serializer(), raw)
+            } catch (e: SerializationException) {
+                return null
+            } catch (e: IllegalArgumentException) {
+                return null
+            }
+            val name = DisplayText.clean(o.driverName.orEmpty())
+            if (o.errorCode == null && name.isEmpty()) return null
+            return VulkanDriverProbe(
+                o.driverId, name, DisplayText.clean(o.driverInfo.orEmpty()), o.driverVersion, o.apiVersion, o.vendorId, o.deviceId,
+                DisplayText.clean(o.deviceName.orEmpty()), o.customLoader, o.customRequested?.let(DisplayText::clean), o.matches,
+                o.errorCode,
+            )
+        }
+    }
+
+    @Serializable
+    private data class Wire(
+        @SerialName("driver_id") val driverId: Long = 0,
+        @SerialName("driver_name") val driverName: String? = null,
+        @SerialName("driver_info") val driverInfo: String? = null,
+        @SerialName("driver_version") val driverVersion: Long = 0,
+        @SerialName("api_version") val apiVersion: Long = 0,
+        @SerialName("vendor_id") val vendorId: Long = 0,
+        @SerialName("device_id") val deviceId: Long = 0,
+        @SerialName("device_name") val deviceName: String? = null,
+        @SerialName("custom_loader") val customLoader: Boolean = false,
+        @SerialName("custom_requested") val customRequested: String? = null,
+        val matches: Boolean = false,
+        @SerialName("error_code") val errorCode: Int? = null,
+    )
 }
 
 /** `xe_tel_snapshot_hud` (gpu-thermal-and-telemetry.md section 4); the JNI layer owns the output buffer. */

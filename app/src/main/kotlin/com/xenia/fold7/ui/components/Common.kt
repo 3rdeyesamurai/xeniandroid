@@ -11,8 +11,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -20,8 +18,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.semantics.semantics
@@ -30,18 +28,21 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.material3.Icon
 import androidx.compose.foundation.layout.size
 import com.xenia.fold7.drivers.DriverBadgeKind
+import com.xenia.fold7.ui.theme.GlassTone
 import com.xenia.fold7.ui.theme.LocalDesignTokens
 
+/** Always-open glass card. Use [CollapsibleSection] for groups the user can fold away. */
 @Composable
-fun SectionCard(title: String, modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+fun SectionCard(title: String, modifier: Modifier = Modifier, tone: GlassTone = GlassTone.Panel, content: @Composable () -> Unit) {
     val t = LocalDesignTokens.current
-    Card(
-        modifier = modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = Color(t.colors.surface)),
-        shape = RoundedCornerShape(t.radius.md.dp),
-    ) {
+    GlassPanel(modifier.fillMaxWidth(), shape = RoundedCornerShape(t.radius.md.dp), tone = tone) {
         Column(Modifier.padding(t.spacing.md.dp), verticalArrangement = Arrangement.spacedBy(t.spacing.sm.dp)) {
-            Text(title, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface)
+            Text(
+                title,
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.semantics { heading() },
+            )
             content()
         }
     }

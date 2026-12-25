@@ -250,21 +250,24 @@ Calibration: absolute numbers marked Proposed are placeholders. Replace them wit
 ### 7.1 State of the repo (verified by grep + a real host run)
 
 - **Ingestion is ready and was exercised on the host:** `scripts/pgo/ingest-profdata.sh` → `uv run --project tools/data-pipeline xenia-pgo ingest "$@"` (needs `uv`; sources `/workspace/toolchains/env.sh` if present; exit 2 without `uv`). A real instrumented Rust test binary (`rustc -C instrument-coverage`, `LLVM_PROFILE_FILE=…/rust-host-%p.profraw`) was merged by it with LLVM 21.1.8, `--expected-symbols` matched, and the output had non-zero counts.
-- **Collection is not wired up yet (finding F-6):** no `-C profile-generate`/`-fprofile-instr-generate` flags, no `LLVM_PROFILE_FILE` handling, and no `-PxeniaPgoProfdata` Gradle property exist in the repo (ADR-0006 describes them as planned). The current APKs are un-instrumented, so **a Fold 7 cannot produce `.profraw` files from this build**. PGO gains remain **unverified on device** (ADR-0007).
+- **Collection is wired for the Rust runtime only (finding F-6):**
+  - `./gradlew :app:assemblePgo -PxeniaPgo=generate` builds a separate instrumented APK, `app/build/outputs/apk/pgo/app-pgo.apk`. Its app id is `com.xenia.fold7.pgo`, and it is debuggable and signed with the debug key. Gradle refuses `-PxeniaPgo=generate` with `assembleRelease` or release signing.
+  - `-PxeniaPgo=use -PxeniaPgoProfile=<file.profdata>` consumes the merged profile.
+  - The steps are in the "Rust PGO runbook" section of [ADR-0006](../architecture/adr/0006-cross-lto-pgo-and-no-sve-codegen.md).
+  - The C++ core has no `-fprofile-instr-generate` build, so no C++ `.profraw` can be produced.
+  - The normal APKs are not instrumented.
+  - No profile has been collected on a Fold 7 yet. PGO gains remain **unverified on device** (ADR-0007).
 - Rust and C++ sets must stay separate (Rust `llvm-profdata` 21.1.8 from rustup `llvm-tools`; C++ NDK r29 `llvm-profdata` 21.0.0).
 
-### 7.2 When an instrumented build exists
+### 7.2 Collecting from the instrumented build
 
-Collection (device side; the exact output path is decided by the instrumented build — the app has no PGO flag today). Whatever path it uses, it must be writable by the app and must **not** be the CWD: an Android app's CWD is not writable, so the instrumented runtime needs `LLVM_PROFILE_FILE` pointing into app storage, e.g. `/data/data/com.xenia.fold7/files/pgo/rust-%p-%m.profraw` or, for pulling without `run-as`, `/sdcard/Android/data/com.xenia.fold7/files/pgo/…`.
+An instrumented build writes nothing through `LLVM_PROFILE_FILE`. On every `onPause` and `onStop`, the app calls `xe_rt_flush_pgo_profile` with `files/xenia-pgo-%p.profraw` in its internal data directory. The instrumented build is debuggable, so pull with `run-as`:
 
 ```bash
-# external app dir (no run-as needed; adb shell can read Android/data)
-adb pull /sdcard/Android/data/com.xenia.fold7/files/pgo/ ./pgo-raw/
-# internal app dir (debuggable builds only)
-adb shell run-as com.xenia.fold7 ls files/pgo
-adb exec-out run-as com.xenia.fold7 cat files/pgo/<file>.profraw > ./pgo-raw/<file>.profraw
+adb shell run-as com.xenia.fold7.pgo ls files
+adb exec-out run-as com.xenia.fold7.pgo cat files/xenia-pgo-<pid>.profraw > ./pgo-raw/rust/xenia-pgo-<pid>.profraw
 ```
-Profiles are only flushed at normal process exit (or an explicit dump call in the instrumented build): run the scenario, leave the app through its normal shutdown, then pull. A force-stop or crash can leave empty/partial files (the ingester rejects empty files).
+Run the scenario, press Home so that `onStop` flushes, then pull. A force-stop or crash after the last flush loses only the data since that flush. A crash during a flush can leave an empty or partial file, and the ingester rejects empty files.
 
 **File naming rules enforced by the ingester:** the file name must not carry the *other* language's token — for `--lang rust` no `cpp`/`cxx`/`ndk` token, for `--lang cpp` no `rust`/`cargo` token (token = delimited by non-alphanumerics, e.g. `ndk-x.profraw` is refused: "Cross-language PGO mixing refused"). Name files `rust-<tag>-%p.profraw` and `cpp-<tag>-%p.profraw` and keep them in separate directories.
 
@@ -314,7 +317,7 @@ Verified outputs on this box (host detection): rust → `…/rustup/toolchains/1
 | Symbols | `matched_expected_symbols` covers the ratio | "Expected symbol coverage … < required …; missing: […]" |
 | Provenance | result JSON `verification_status`, `output_sha256`, `input_files[].sha256` | — |
 
-Extra manual check: `"$LLVM_PROFDATA" show --counts --all-functions ./pgo-out/rust.profdata | head`. Archive the manifest, the inputs' SHA-256 and the APK SHA-256 that produced the traces; a profile is only valid for the exact source/LLVM it was collected from. The .profdata is consumed by the (planned) `-PxeniaPgoProfdata=<dir>` build property, then a PGO speedup is measured with the same `compare` gate (baseline = same commit without PGO). **Until that happens every PGO benefit stays "unverified on device".**
+Extra manual check: `"$LLVM_PROFDATA" show --counts --all-functions ./pgo-out/rust.profdata | head`. Archive the manifest, the inputs' SHA-256 and the APK SHA-256 that produced the traces; a profile is only valid for the exact source/LLVM it was collected from. The Rust `.profdata` is consumed by `-PxeniaPgo=use -PxeniaPgoProfile=<file.profdata>`, where a relative path is resolved against the repository root. A PGO speedup is measured with the same `compare` gate (baseline = same commit without PGO). **Until that happens every PGO benefit stays "unverified on device".**
 
 ## 8. Findings from grounding (for Engineering Director)
 
@@ -323,5 +326,5 @@ Extra manual check: `"$LLVM_PROFDATA" show --counts --all-functions ./pgo-out/ru
 | F-2 | Exported `telemetry.json` session metadata is default/synthetic (`device_model`, `verification_status`, `driver_status`, `driver_sha256`, `audio_mode`). | Provenance must be annotated by hand (section 3.3); consider populating from `Build.MODEL` and the driver registry. |
 | F-7 | `xe_rt_on_frame_presented` hard-codes `audio_underruns_delta`, `io_read_stalls_delta`, `pipeline_cache_hit_permille` to 0 and fills no GMEM, FBO, shader-stall or JIT counter. | Those alerts are inert. |
 | F-8 | The 4096-slot ring drops *new* records when full and is drained only by export. | A session longer than about 34 minutes (derived at two records per second) is truncated unless exported in between. |
-| F-6 | No PGO instrumented build / `-PxeniaPgoProfdata` property in the repo. | No `.profraw` can be collected from the current APKs. |
+| F-6 | PGO instruments the Rust runtime only (`-PxeniaPgo=generate`); the C++ core has no instrumented build. | The C++ hot paths cannot be profiled. No profile has been collected on a device. |
 | F-1 / F-3 / F-4 | See the sideload procedure, section 8 (bundled Turnip package refused; inert metrics; no logcat tags). | Driver comparisons and GMEM observability are limited. |

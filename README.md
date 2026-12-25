@@ -32,7 +32,7 @@ Decision record for the emulator host and the Vulkan loader: [ADR-0011](docs/arc
 |---|---|
 | Device | Samsung Galaxy Z Fold 7 (cover display, unfolded flat, half-opened Flex posture) |
 | SoC / CPU | Snapdragon 8 Elite (Oryon Gen 2). **No SVE/SVE2/SME**: all shipped code is built with `-sve,-sve2` and audited for zero such instructions (`GATE-C5`) |
-| GPU | Adreno 830, driven through the device's own Vulkan driver. The Android system loader is opened at run time (`dlopen("libvulkan.so")`); the APK never links `libvulkan.so` (`GATE-C6`, `NG-5`). The bundled Mesa Turnip A8xx package cannot be used without a hooked loader (see [Turnip](#turnip-a8xx-driver-manager-and-user-zip-import)) |
+| GPU | Adreno 830, driven through the device's own Vulkan driver. The Android system loader is opened at run time (`dlopen("libvulkan.so")`); the APK never links `libvulkan.so` (`GATE-C6`, `NG-5`). The bundled Mesa Turnip A8xx package can be selected and is loaded through the vendored libadrenotools hooked loader (ADR-0013); whether it loads and renders on the Fold 7 is **unverified on device** (see [Turnip](#turnip-a8xx-driver-manager-and-user-zip-import)) |
 | ABI | `arm64-v8a` only |
 | Android | `minSdk 35`, `compileSdk 36`, `targetSdk 36`. The test phone runs Android 17 (API 37) |
 | Page size | The test phone's kernel uses **4 KiB** pages. The build is 16 KiB aligned so it also loads on 16 KiB kernels: every ELF `PT_LOAD` is aligned to `0x4000`, the APK is `zipalign -P 16`, and no host allocation hardcodes a page size (`page_size::host_page_size()`, `GATE-C4`, `EC-2`) |
@@ -49,7 +49,7 @@ Decision record for the emulator host and the Vulkan loader: [ADR-0011](docs/arc
 ```text
 Layer 7  Android shell        :app            Kotlin / Jetpack Compose (Fold 7 UI)
 Layer 6  JNI / NDK bridges    emulator-core   11 files in bridges/ (10 .cpp, 1 header), each < 200 lines
-Layer 5  Rust runtime         emulator-core   12 crates, zero external dependencies; facade functions xe_rt_*
+Layer 5  Rust runtime         emulator-core   14 crates (12 linked into the APK); external crates per ADR-0012; facade xe_rt_*
 Layer 4  C ABI                xenia_host.h    xe_host_* (extern "C"); xenia_android_ffi.h for the runtime
 Layer 3  C++ emulator host    emulator-core   host/: host.cc, host_ui.cc, host_audio.cc, host_input.cc (host_stub.cc without a core)
 Layer 2  Xenia core           third_party     has207/xenia-edge + patch queue, built from source as static libraries
@@ -58,9 +58,16 @@ Layer 1  Android OS / HAL     SAF, AAudio, ADPF/AThermal, memfd, system Vulkan l
 
 Full diagram: [`docs/architecture/system-design.md`](docs/architecture/system-design.md).
 
-### Layer 5: 12 zero-dependency Rust crates
+### Layer 5: 14 Rust crates
 
-`emulator-core/src/main/rust/` is one Cargo workspace. `Cargo.lock` lists exactly these 12 workspace crates and no external crate. `xenia-android-runtime` is the facade that builds the `staticlib` linked into `libxenia_android_core.so`.
+`emulator-core/src/main/rust/` is one Cargo workspace of 14 crates ([ADR-0005](docs/architecture/adr/0005-twelve-crate-rust-workspace.md)). `xenia-android-runtime` is the facade that builds the `staticlib` linked into `libxenia_android_core.so`. It links the first 12 crates in the table. `gpu_mem_pool` and `xenos_texture` are library-only: they are tested in the workspace but are not linked into the APK.
+
+External crates are allowed only as [ADR-0012](docs/architecture/adr/0012-external-rust-crate-policy.md) lists them, pinned with `=x.y.z` and locked in `Cargo.lock`:
+- `rtrb` in `audio_pipeline`, the only external crate that ships in the APK;
+- `offset-allocator` and `slotmap` in the library-only `gpu_mem_pool`;
+- `assert_no_alloc` as a test-only dependency behind the `alloc_guard` feature.
+
+`log`, `nonmax` and `version_check` come in transitively.
 
 | Crate | Role |
 |---|---|
@@ -72,10 +79,12 @@ Full diagram: [`docs/architecture/system-design.md`](docs/architecture/system-de
 | `saf_vfs` | Detached SAF file descriptors, `pread` access |
 | `xex_iso_reader` | XEX/ISO/GOD title probing and read-ahead reader |
 | `input_mapper` | Gamepad event merging, deadzones, remapping (`#![forbid(unsafe_code)]`) |
-| `adpf_governor` | ADPF hint loop and thermal ladder (`#![forbid(unsafe_code)]`) |
+| `adpf_governor` | Thermal-headroom ladder fed by `AThermal` (no ADPF hint session is created) (`#![forbid(unsafe_code)]`) |
 | `telemetry_ring` | Cache-line-aligned telemetry ring, latest-slot seqlock, JSON/CSV export |
 | `pipeline_cache_store` | Authenticated on-disk Vulkan pipeline-cache store with async flush queue (not connected to the core; upstream keeps its own shader storage under the cache directory) |
-| `turnip_loader` | Driver manager: SHA-256, ZIP/ELF validation, atomic extraction, registry, sealed-`memfd` + `sphal` loading |
+| `turnip_loader` | Driver manager: SHA-256, ZIP/ELF validation, atomic extraction, registry, loading through libadrenotools (ADR-0013) |
+| `gpu_mem_pool` | Library-only, not in the APK: offset sub-allocation (`offset-allocator`), texture-cache handles with LRU and GPU-timeline retirement (`slotmap`), dense-first slab index (`#![forbid(unsafe_code)]`) |
+| `xenos_texture` | Library-only, not in the APK: ports of upstream Xenos tiled addressing, packed mips and endian swaps, used as tested references (`#![forbid(unsafe_code)]`) |
 
 ### Layer 6: 11 thin NDK bridge files
 
@@ -137,11 +146,12 @@ source /workspace/toolchains/env.sh
 ```bash
 source /workspace/toolchains/env.sh
 
-# Rust host tests (12 crates)
+# Rust host tests (14 crates); the second run adds the no-allocation tests (GATE-C2d)
 cargo test --manifest-path emulator-core/src/main/rust/Cargo.toml --workspace --locked
+cargo test --manifest-path emulator-core/src/main/rust/Cargo.toml --workspace --locked --features alloc_guard
 
-# Miri on the 6 lock-free crates (what GATE-C3 runs)
-for c in audio_pipeline telemetry_ring writewatch_tracker pipeline_cache_store input_mapper exception_bridge; do
+# Miri on the crates AGENTS.md section 5 lists (GATE-C3)
+for c in audio_pipeline telemetry_ring writewatch_tracker pipeline_cache_store input_mapper exception_bridge gpu_mem_pool page_size; do
   cargo +"$XENIA_MIRI_TOOLCHAIN" miri test --manifest-path emulator-core/src/main/rust/Cargo.toml -p "$c"
 done
 
@@ -209,14 +219,14 @@ The build host also needs the Slang shader compiler from the Vulkan SDK (`SLANGC
 
 - **Sideload:** `adb install -r <apk>`. Android refuses to update an installed build signed with a different key (`INSTALL_FAILED_UPDATE_INCOMPATIBLE`); uninstall it first with `adb uninstall com.xenia.fold7`. Uninstalling deletes the app's data, including the games folder, so move game files out first. The device checklist is in [`docs/operations/fold7-sideload-verification.md`](docs/operations/fold7-sideload-verification.md).
 - **Game files:** put your own `.iso`, `.xex` or Games on Demand / Arcade package files in `Android/data/com.xenia.fold7/files/games/` on shared storage. You can also pick a folder through the system file picker in the Library; from a picked folder only `.iso` files are offered, because a document reaches the core as an open descriptor and a loose `.xex` or a package needs its sibling files. This project ships no game content.
-- **Controller:** a physical gamepad (USB or Bluetooth) is required. There is no on-screen touch controller, and guest dialogs (message boxes, the storage device selector, sign-in) are answered with the gamepad.
+- **Controller:** a physical gamepad (USB or Bluetooth) is required for gameplay. There is no on-screen touch controller. Guest dialogs (message boxes, the storage device selector, sign-in, create profile) can be answered with the gamepad, or by tapping the dialog. When a profile field is focused, the onboard keyboard types the gamertag; tap **Create** to finish.
 - **Framerate on a device:** use the `release` build and turn on "Telemetry HUD" on the Thermal screen. The first HUD row is a badge that reads `ON-DEVICE` for frames from the native telemetry ring on a physical device and `SIMULATED DATA` otherwise.
 
 ---
 
 ## Turnip A8xx Driver Manager and user ZIP import
 
-Open **Drivers** in the app (screen title "Driver manager"). **At this milestone the device's own Vulkan driver is always the one in use.** The bundled Turnip package is a Mesa HAL module that exports only `HMI`; it needs a hooked system loader (libadrenotools), which is not vendored in this repository, so it cannot be used. The Driver Manager says so in a "Vulkan driver in use" card and marks the chosen entry "Selected", never "Active". On the Android emulator the driver library cannot even be loaded from an app: the linker reports that its dependency `libcutils.so` is not reachable from the app's linker namespace. Turnip stays unusable until a hooked loader is vendored, which is an owner decision (third-party download). Background: [ADR-0011](docs/architecture/adr/0011-emulator-host-and-vulkan-loader-baseline.md).
+Open **Drivers** in the app (screen title "Driver manager"). The bundled Turnip package is a Mesa HAL module that exports only `HMI`; it is not a Vulkan loader and needs the `sphal` libraries (`libcutils.so`, `libhardware.so`, `libsync.so`) that an app's linker namespace cannot reach. [ADR-0013](docs/architecture/adr/0013-turnip-adrenotools-sustained-30-and-pipeline-cache.md) makes it loadable through **libadrenotools**, vendored and patched in `third_party/libadrenotools/` and shipped as `libadrenotools.so`, `libhook_impl.so` and `libmain_hook.so` next to `libxenia_android_core.so`. libadrenotools loads a private copy of the system Vulkan loader whose driver lookup is hooked to load Turnip from `filesDir/drivers/<driver_id>/`. Nothing links these libraries; they are opened only when a custom driver is selected. **Whether Turnip loads, renders correctly or runs faster on the Fold 7's Adreno 830 is unverified on device**; the only recorded load attempt (on the Android emulator, before libadrenotools) failed on `libcutils.so`. Background: [ADR-0011](docs/architecture/adr/0011-emulator-host-and-vulkan-loader-baseline.md) and ADR-0013.
 
 Import, validation and registry rules, enforced by `turnip_loader` (Rust) and mirrored in the Kotlin Driver Manager:
 
@@ -255,10 +265,14 @@ On first run the app hashes the packaged ZIP, imports it into native code **with
 
 ### Loading, fallback and reset
 
-- **Use and test** selects the driver and calls `xe_turnip_open_vulkan`. On Android, native code copies the already validated `.so` into a **sealed anonymous `memfd`** (`F_SEAL_WRITE|SHRINK|GROW|SEAL`) and loads it with `android_dlopen_ext(ANDROID_DLEXT_USE_LIBRARY_FD)` inside a namespace parented to the `sphal` namespace (details and rationale: [`docs/LESSONS-LEARNED-v0.1.md`](docs/LESSONS-LEARNED-v0.1.md)). If the namespaced load is refused, it retries with the sealed `memfd` alone. Host builds use `dlopen(RTLD_LOCAL|RTLD_NOW)`. A library that cannot be loaded, or that does not export `vkGetInstanceProcAddr`, is refused with `XE_STATUS_DRIVER_LOAD_FAILED`; every failed load records its cause (including the linker's own message) in the loader, and the UI shows `Driver not loaded (<reason>); the device's own Vulkan driver stays in use` below the list.
-- **Fallback:** if a load fails, native resets the active driver to the **last known-good** (last Verified driver that loaded) and the UI shows which driver it rolled back to. The system loader stays active and is the stated baseline, never a silent substitute. The **Roll back to last known-good** button does the same on demand.
+The loading rules below are ADR-0013's design. None of them has run on a device.
+
+- **Selecting a driver restarts the app.** A Vulkan loader cannot be swapped once used, so the driver is opened once per process, at start-up and before any title, with `xe_turnip_open_vulkan`. That function checks that the three hook libraries are in `nativeLibraryDir` (they are, only because the APK uses `useLegacyPackaging = true`), re-checks the driver library's SHA-256, and calls `adrenotools_open_libvulkan`. A second driver choice in the same process is refused. The **Device driver** entry clears the selection.
+- **Success is proven, not assumed.** libadrenotools falls back to the device's own driver without an error when the custom driver fails to load, so a returned handle proves nothing. The runtime creates a throw-away Vulkan instance (`xe_rt_probe_vulkan_driver`) and accepts the driver only if it reports `VK_DRIVER_ID_MESA_TURNIP`. Otherwise it drops the custom loader, the title runs on the system loader, and the Driver Manager shows `Driver not loaded (<reason>); the device's own Vulkan driver stays in use`.
+- **Fallback goes to the device driver**, not to another Turnip package. A start that crashed while opening a driver deactivates that driver at the next start and says why. `adb shell setprop debug.xf7.custom_driver 0` turns custom drivers off without clearing app data.
+- Host builds use `dlopen(RTLD_LOCAL|RTLD_NOW)`.
 - **`TU_DEBUG=sysmem`** toggle: for GMEM-related visual glitches. The runtime exports `TU_DEBUG=sysmem` once at `xe_rt_init`, so the switch applies at the next app start. Its effect on a real Turnip driver is unverified.
-- **Delete:** user-imported drivers can be deleted (the bundled driver cannot); if the deleted driver was active, the last known-good becomes active.
+- **Delete:** user-imported drivers can be deleted (the bundled driver cannot), except the one loaded in the running process (restart the app first).
 - **Bundled driver recovery:** the Driver Manager re-hashes the packaged ZIP and re-imports it into native code each time it starts, so the bundled driver is restored if its extracted copy is missing.
 
 ---
@@ -269,7 +283,7 @@ Checks ran on the build host, on an Android emulator and on one Galaxy Z Fold 7.
 
 | Where | What was checked |
 |---|---|
-| Build host | Rust `fmt`, `clippy` and tests; Kotlin unit tests; Python pipeline tests; the source gates (`scripts/ci/check-*.sh`); `scripts/ci/apk_audit.py` on the built APKs; the patch queue applied to the pinned upstream commit |
+| Build host | Rust `fmt`, `clippy` and tests; Kotlin unit tests; Python pipeline tests; the source gates (`scripts/ci/check-*.sh`); `scripts/ci/apk_audit.py` on the built APKs; the patch queue applied to the pinned upstream commit; the libadrenotools re-vendor check (`revendor.sh --check`) and a standalone NDK r29 build of its three libraries, audited with `apk_audit.py` (`CHECKS=C4,C5,C6,ADT`) |
 | Android emulator (x86_64 Android 16 image, API 36, arm64 code through the image's native bridge, 4 KiB pages, host GPU through gfxstream) | Install and library scan; a failing launch with its error text; a synthetic guest that executes translated PowerPC code and reaches the kernel's syscall handler; the same guest launched from a disc image in the app's folder and from a disc image in a folder picked through the SAF; the per-title preset found and applied; pause and resume (activity stop and leaving Play); display rotation while a title runs; the display-rate vote; stop with process restart; a failed launch followed by a good one in one process; the Driver Manager's refusal reason; a controller remap with an injected gamepad key |
 | Galaxy Z Fold 7 (`SM-F966U`, Android 17, API 37, Snapdragon `SM8750`, 4 KiB kernel pages) | The sideload-signed release APK was installed and run with the core linked (the HUD badge reads `ON-DEVICE`). A disc image the device owner supplied (title ID `4156084E`) was picked from the Library, booted, reached gameplay with a gamepad and rendered correctly on the phone's own Adreno 830 Vulkan driver. No custom driver was loaded or needed. |
 
@@ -277,15 +291,17 @@ The phone's overlay showed 30 FPS (the title's own rate) while the phone was coo
 
 The thread bins and upstream patches P17 and P18 were measured in the same title's opening scene: the log writer's kernel time is gone, and the bins and P17 made no measurable difference there (section 8 of the verification record).
 
-Not checked on the phone: any other title, the custom-driver (Turnip) path, save and load, sessions longer than about 40 minutes, the foldable hinge postures, audio quality, and any measurement on battery power (the phone was on USB power throughout). The emulator run proves nothing about the Fold 7. All of that stays open until the checklist in [`docs/operations/fold7-sideload-verification.md`](docs/operations/fold7-sideload-verification.md) is run on a device.
+The M5 memory and pacing work on branch `fable/m5-perf-60fps` ([`docs/architecture/perf-60fps.md`](docs/architecture/perf-60fps.md)) has been on the phone once. A debug APK of that branch, built with the stub host (core not linked, because the upstream build lacked a submodule), installed and launched on the same Fold 7 (4 KiB kernel pages). It survived going to the home screen (`onStop`) without a crash. Nothing else was checked or measured. No title ran, and every performance effect of the M5 changes (allocators, audio ring, FIFO present mode P19, PGO) is unverified on device.
+
+Not checked on the phone: any other title, the custom-driver (Turnip) path through libadrenotools (it is loadable by design and unverified on device), save and load, sessions longer than about 40 minutes, the foldable hinge postures, audio quality, and any measurement on battery power (the phone was on USB power throughout). The emulator run proves nothing about the Fold 7. All of that stays open until the checklist in [`docs/operations/fold7-sideload-verification.md`](docs/operations/fold7-sideload-verification.md) is run on a device.
 
 ---
 
 ## Known gaps
 
 - On-device framerate and behaviour beyond the single observation in [Verified and unverified](#verified-and-unverified): unverified.
-- Turnip: unusable until a hooked loader is vendored; the device's own Vulkan driver is used.
-- No touch controls: a gamepad is required, also to answer guest dialogs.
+- Turnip: loadable through libadrenotools (ADR-0013); loading and rendering on the Fold 7 are unverified on device. Changing the driver restarts the app.
+- No on-screen touch controller: a gamepad is required for gameplay. Guest dialogs, including create-profile, accept taps and the onboard keyboard.
 - No rumble; no Xbox music player (XMP) audio.
 - The pipeline cache store (`xe_pcs_*`) is not connected to the core; upstream keeps its own shader storage under the cache directory.
 - A guest thread that never reaches a safepoint keeps a pause request pending (the state stays RUNNING).
@@ -305,8 +321,8 @@ Not checked on the phone: any other title, the custom-driver (Turnip) path, save
 | Path | Contents |
 |---|---|
 | `app/` | Layer 7, Compose app (`:app`) |
-| `emulator-core/` | Layers 3-6 (`:emulator-core`): `src/main/rust` (12 crates), `src/main/cpp` (`bridges/`, `host/`, the `xenia_host.h` and `xenia_android_ffi.h` headers), Kotlin `NativeRuntime` |
-| `third_party/` | Pins and the Xenia patch queue (`patches/xenia/`, the numbered patch queue). The upstream tree and libadrenotools are not vendored. |
+| `emulator-core/` | Layers 3-6 (`:emulator-core`): `src/main/rust` (14 crates, 12 linked into the APK), `src/main/cpp` (`bridges/`, `host/`, the `xenia_host.h` and `xenia_android_ffi.h` headers), Kotlin `NativeRuntime` |
+| `third_party/` | Pins, the Xenia patch queue (`patches/xenia/`, the numbered patch queue; the upstream tree is not vendored) and the vendored, patched libadrenotools (`libadrenotools/`) |
 | `contracts/` | JSON Schemas (driver manifest, config, telemetry ring) |
 | `tools/data-pipeline/` | Python: telemetry parsing/validation, config validator, PGO ingest |
 | `scripts/ci/` | Local gate runner and audits |
@@ -316,4 +332,4 @@ Not checked on the phone: any other title, the custom-driver (Turnip) path, save
 | `docs/operations/fold7-sideload-verification.md` | Checklist for running a build on a Fold 7 |
 | `CHANGELOG.md` | Release notes |
 
-There is no `LICENSE` or `THIRD_PARTY_NOTICES.md` in the tree yet. The bundled Turnip driver is MIT (Mesa) and Xenia is BSD-3; add the notices before distributing an APK.
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) at the repo root holds the notices for the Rust crates compiled into the APK (today only `rtrb 0.4.1`, used under MIT), for libadrenotools and liblinkernsbypass (BSD-2-Clause) and for the bundled Turnip driver (MIT, Mesa). It does not yet cover Xenia (BSD-3). There is no `LICENSE` file. The APK itself carries no notices: no notices file is packaged and there is no licences screen. Adding the missing notices and packaging them into the APK are open follow-ups that must be done before public distribution.

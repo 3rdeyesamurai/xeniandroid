@@ -1,6 +1,7 @@
 #include "host_ui.h"
 
 #include <memory>
+#include <utility>
 
 #include "xenia/ui/surface_android.h"
 
@@ -137,10 +138,70 @@ void HostWindow::RequestPaintImpl() {
   const bool queued = app_context().CallInUIThreadDeferred([this] {
     paint_pending_.store(false, std::memory_order_release);
     OnPaint();
+    if (after_paint_) {
+      after_paint_();
+    }
   });
   if (!queued) {
     paint_pending_.store(false, std::memory_order_release);
   }
+}
+
+void HostWindow::SetAfterPaint(std::function<void()> after_paint) {
+  after_paint_ = std::move(after_paint);
+}
+
+void HostWindow::DispatchTouch(uint32_t /*pointer_id*/,
+                               xe::ui::TouchEvent::Action action, float x,
+                               float y) {
+  // ImGuiDrawer::OnTouchEvent writes the legacy io.MouseDown[] field.
+  // ImGui 1.93 applies clicks from the event queue, which OnMouseDown/Up fill
+  // through AddMouseButtonEvent, so a tap is delivered as mouse input.
+  const int32_t ix = static_cast<int32_t>(x);
+  const int32_t iy = static_cast<int32_t>(y);
+  WindowDestructionReceiver destruction_receiver(this);
+  xe::ui::MouseEvent move(this, xe::ui::MouseEvent::Button::kNone, ix, iy);
+  OnMouseMove(move, destruction_receiver);
+  if (destruction_receiver.IsWindowDestroyed()) {
+    return;
+  }
+  if (action == xe::ui::TouchEvent::Action::kDown) {
+    xe::ui::MouseEvent down(this, xe::ui::MouseEvent::Button::kLeft, ix, iy);
+    OnMouseDown(down, destruction_receiver);
+  } else if (action == xe::ui::TouchEvent::Action::kUp ||
+             action == xe::ui::TouchEvent::Action::kCancel) {
+    xe::ui::MouseEvent up(this, xe::ui::MouseEvent::Button::kLeft, ix, iy);
+    OnMouseUp(up, destruction_receiver);
+  }
+}
+
+void HostWindow::DispatchKey(xe::ui::VirtualKey key, bool down) {
+  const uint16_t code = static_cast<uint16_t>(key);
+  const bool prev = keys_down_.count(code) != 0;
+  if (down) {
+    keys_down_.insert(code);
+  } else {
+    keys_down_.erase(code);
+  }
+  xe::ui::KeyEvent e(this, key, down && prev ? 1 : 0, prev, false, false, false,
+                     false);
+  WindowDestructionReceiver destruction_receiver(this);
+  if (down) {
+    OnKeyDown(e, destruction_receiver);
+  } else {
+    OnKeyUp(e, destruction_receiver);
+  }
+}
+
+void HostWindow::DispatchChar(uint16_t utf16) {
+  if (!utf16) {
+    return;
+  }
+  // ImGuiDrawer::OnKeyChar reads the UTF-16 code unit from virtual_key().
+  xe::ui::KeyEvent e(this, static_cast<xe::ui::VirtualKey>(utf16), 0, false,
+                     false, false, false, false);
+  WindowDestructionReceiver destruction_receiver(this);
+  OnKeyChar(e, destruction_receiver);
 }
 
 }  // namespace fold7

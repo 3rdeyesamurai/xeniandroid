@@ -21,3 +21,4 @@
 | `4D5307D5` | `4D5307D5.toml` | Gears of War |
 | `45410968` | `45410968.toml` | Crysis |
 | `4D53085B` | `4D53085B.toml` | Halo: Reach |
+| `4156084E` | `4156084E.toml` | Prototype |

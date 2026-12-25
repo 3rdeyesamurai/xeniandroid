@@ -12,7 +12,7 @@
 
 ## 1. Six-Layer Architecture
 
-Xenia Core (`has207/xenia-edge` static libs, excluding desktop `xenia-app`/wxWidgets) remains in C++ with a minimal patch queue (`third_party/patches/xenia/`; its `README.md` lists the patches) to keep rebasing feasible (`NFR-17`). The core is compiled from source into `libxenia_android_core.so`; the source tree is not vendored in this repository. A C++ emulator host (`emulator-core/src/main/cpp/host/`, section 7) sits between the Rust runtime and the core: it plays the role of upstream's desktop app (window, audio system, input driver, title launch). All Android-specific runtime integration, concurrency-critical hot paths, storage/driver verification, and observability live in a 12-crate Rust Cargo workspace at `emulator-core/src/main/rust/`. Every C++ Android glue file under `emulator-core/src/main/cpp/bridges/` is strictly capped at **< 200 LOC** (`GATE-C7`).
+Xenia Core (`has207/xenia-edge` static libs, excluding desktop `xenia-app`/wxWidgets) remains in C++ with a minimal patch queue (`third_party/patches/xenia/`; its `README.md` lists the patches) to keep rebasing feasible (`NFR-17`). The core is compiled from source into `libxenia_android_core.so`; the source tree is not vendored in this repository. A C++ emulator host (`emulator-core/src/main/cpp/host/`, section 7) sits between the Rust runtime and the core: it plays the role of upstream's desktop app (window, audio system, input driver, title launch). All Android-specific runtime integration, concurrency-critical hot paths, storage/driver verification, and observability live in a 14-crate Rust Cargo workspace at `emulator-core/src/main/rust/` (`gpu_mem_pool` and `xenos_texture` are library-only and not linked into the runtime; ADR-0005 amendment 1). Every C++ Android glue file under `emulator-core/src/main/cpp/bridges/` is strictly capped at **< 200 LOC** (`GATE-C7`).
 
 ```mermaid
 flowchart TB
@@ -32,7 +32,7 @@ flowchart TB
     JNI_INP["input_ndk_bridge.cpp (< 200 LOC)"]
   end
 
-  subgraph L4["Layer 4 — Rust Android Runtime Workspace (12 Crates, emulator-core/src/main/rust/)"]
+  subgraph L4["Layer 4 — Rust Android Runtime Workspace (12 linked crates + 2 library-only, emulator-core/src/main/rust/)"]
     RT["xenia-android-runtime (FFI Facade & Lifecycle)"]
     ADPF["adpf_governor (ADPF + Thermal Ladder)"]
     AUD["audio_pipeline (AAudio + SPSC Ring)"]

@@ -1,0 +1,103 @@
+# scripts/profiling/perfetto-gpu.pbtx — Perfetto trace config (text proto) for per-frame GPU work.
+#
+# Used by perfetto-gpu.sh, which rewrites three things before pushing it:
+#   - duration_ms (from --duration)
+#   - "com.xenia.fold7" (from --package)
+#   - the gpu.renderstages / gpu.counters data-source names, when `perfetto --query` on the device lists
+#     a vendor-specific name instead (override with --renderstages-ds / --counters-ds)
+#
+# Data-source names are registered by the GPU driver's Perfetto producer, not by Perfetto itself. Adreno
+# drivers register them under the standard names below on devices that ship the producer; Mali (Arm) drivers
+# use the same standard names, and Arm's own counter producer may appear as a separate name. A source the
+# device does not register is silently absent from the trace: check `perfetto --query` (saved by the script).
+
+buffers {
+  size_kb: 131072
+  fill_policy: RING_BUFFER
+}
+buffers {
+  size_kb: 8192
+  fill_policy: RING_BUFFER
+}
+
+# GPU render stages: per-submission intervals on the GPU timeline (BINNING vs RENDER on tilers when exposed).
+data_sources {
+  config {
+    name: "gpu.renderstages"
+    target_buffer: 0
+  }
+}
+
+# Hardware GPU counters, sampled every 1 ms. counter_ids are device specific: with none listed the producer's
+# default set (possibly empty) is used. Copy ids from the descriptor printed by `perfetto --query-raw` to pin them.
+data_sources {
+  config {
+    name: "gpu.counters"
+    target_buffer: 0
+    gpu_counter_config {
+      counter_period_ns: 1000000
+    }
+  }
+}
+
+# Per-process GPU memory totals (Android 12+).
+data_sources {
+  config {
+    name: "android.gpu.memory"
+    target_buffer: 0
+  }
+}
+
+# SurfaceFlinger expected vs actual frame timeline, per app layer (Android 12+).
+data_sources {
+  config {
+    name: "android.surfaceflinger.frametimeline"
+    target_buffer: 0
+  }
+}
+
+# Scheduling, CPU/GPU frequency, GPU memory totals, and the app's own atrace sections.
+data_sources {
+  config {
+    name: "linux.ftrace"
+    target_buffer: 0
+    ftrace_config {
+      ftrace_events: "sched/sched_switch"
+      ftrace_events: "sched/sched_wakeup"
+      ftrace_events: "sched/sched_waking"
+      ftrace_events: "sched/sched_process_exit"
+      ftrace_events: "sched/sched_process_free"
+      ftrace_events: "task/task_newtask"
+      ftrace_events: "task/task_rename"
+      ftrace_events: "power/cpu_frequency"
+      ftrace_events: "power/cpu_idle"
+      ftrace_events: "power/gpu_frequency"
+      ftrace_events: "gpu_mem/gpu_mem_total"
+      atrace_categories: "gfx"
+      atrace_categories: "view"
+      atrace_categories: "input"
+      atrace_categories: "hal"
+      atrace_categories: "power"
+      atrace_apps: "com.xenia.fold7"
+      compact_sched {
+        enabled: true
+      }
+      buffer_size_kb: 16384
+      drain_period_ms: 250
+    }
+  }
+}
+
+# Process and thread names, so tids resolve to "Guest CPU 0" etc.
+data_sources {
+  config {
+    name: "linux.process_stats"
+    target_buffer: 1
+    process_stats_config {
+      scan_all_processes_on_start: true
+      proc_stats_poll_ms: 1000
+    }
+  }
+}
+
+duration_ms: 20000

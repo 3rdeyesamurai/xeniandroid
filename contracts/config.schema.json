@@ -74,6 +74,23 @@
           "type": "boolean",
           "default": false,
           "description": "src/xenia/gpu/gpu_flags.cc:41"
+        },
+        "framerate_limit": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "src/xenia/gpu/gpu_flags.cc:76"
+        },
+        "occlusion_query": {
+          "type": "string",
+          "enum": [
+            "fake",
+            "fast",
+            "fast-alt",
+            "strict"
+          ],
+          "default": "strict",
+          "description": "src/xenia/gpu/command_processor.cc:61"
         }
       }
     },
