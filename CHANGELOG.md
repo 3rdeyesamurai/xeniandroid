@@ -29,7 +29,6 @@ M4: the patched Xenia core is built from source and linked into `libxenia_androi
 
 ### Changed
 - Thermal thresholds: Warm enters at headroom 0.92 (42.6 C on the Fold 7) and caps at 30 FPS; Throttled enters at 0.97 (44.1 C) and caps at 20 FPS (ADR-0015).
-- `415607DE` allocates guest memory on the GPU at start (`vulkan_sparse_shared_memory = false`), because its recorded device loss followed a failed sparse bind. Unverified on device.
 - The Vulkan loader handle for P1 comes from the Rust runtime and is the Android system loader opened at run time; `libvulkan.so` is never a `DT_NEEDED` entry (`baf3c35`, ADR-0011, amends ADR-0004 decision 4).
 - Thermal governor: base target is 60 fps; the target reaches upstream's `framerate_limit` only while the thermal tier is above Cool, and the profile's own limit is restored at Cool. `TU_DEBUG=sysmem` is exported once at `xe_rt_init`, so the switch applies at the next app start (`5b094e3`, `ce0808e`, `7c3ab3c`).
 - Launch hands the runtime a duplicate of the SAF descriptor and keeps it until the next launch or shutdown (`5b094e3`, `733527a`).
@@ -54,6 +53,8 @@ M4: the patched Xenia core is built from source and linked into `libxenia_androi
 - Patch P8 (an upstream audio driver). Audio output is the host's `RustAudioDriver`, which needs no upstream change; the queue has no P8 (`94dba65`).
 
 ### Known gaps
+- `415607DE` ends at its menu on the device's own driver: the GPU hangs in the main scene pass (`VK_ERROR_DEVICE_LOST`).
+- The bundled Turnip driver shows a black picture in `415607DE` while the title runs with sound. With `TU_DEBUG=sysmem` off the title stops at frame 1 and the phone needed a reset.
 - On-device framerate and behaviour are known for one title in one scene on one phone ([`docs/architecture/m4-verification.md`](docs/architecture/m4-verification.md), section 8).
 - The diagnostics export writes placeholders for the device model, the title ID and the verification status.
 - The bundled Turnip driver is unusable until a hooked loader (libadrenotools, not vendored) is added; the device's own Vulkan driver is used.
