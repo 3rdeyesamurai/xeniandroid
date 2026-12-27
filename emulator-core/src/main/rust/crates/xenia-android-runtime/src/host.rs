@@ -357,7 +357,7 @@ pub fn ui_key(virtual_key: u16, down: bool) -> i32 {
     unsafe { ffi::xe_host_ui_key(virtual_key, u8::from(down)) }
 }
 
-/// Queues one UTF-16 code unit for the focused ImGui text field.
+/// Queues one UTF-16 code unit for the focused `ImGui` text field.
 pub fn ui_char(utf16: u16) -> i32 {
     // SAFETY: plain value argument; the host queues the event onto its UI thread.
     unsafe { ffi::xe_host_ui_char(utf16) }

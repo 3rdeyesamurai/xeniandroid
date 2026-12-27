@@ -699,7 +699,6 @@ pub extern "C" fn xe_rt_on_frame_presented(
     }
     // SAFETY: metrics was checked non-null.
     let m = unsafe { *metrics };
-    thread_bins::note_shader_compile_stalls(m.shader_compile_stalls);
     // The host reports window averages about twice a second, so the clock is the monotonic
     // wall time, not a sum of frame times: the governor's 30 s dwell keeps real time.
     let now_ns = monotonic_ns();

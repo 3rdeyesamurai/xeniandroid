@@ -4,11 +4,18 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
-/// Default hysteresis thresholds (`FR-THM-4`).
-pub const T1_ENTER_HEADROOM: f32 = 0.80;
-pub const T1_EXIT_HEADROOM: f32 = 0.70;
-pub const T2_ENTER_HEADROOM: f32 = 0.95;
-pub const T2_EXIT_HEADROOM: f32 = 0.85;
+/// Default hysteresis thresholds (`FR-THM-4`), as thermal headroom. On the Fold 7 headroom is
+/// `(skin temperature - 15 C) / 30`, so these are 42.6, 42.0, 44.1 and 43.5 C; the system's own
+/// "severe" clamp is at 1.00 (45 C). A frame-rate cap moves the skin temperature by a few tenths
+/// of a degree, so each tier starts only where that much can keep the phone below the clamp
+/// (`docs/architecture/wolfram-derivations.md`, W14).
+pub const T1_ENTER_HEADROOM: f32 = 0.92;
+pub const T1_EXIT_HEADROOM: f32 = 0.90;
+pub const T2_ENTER_HEADROOM: f32 = 0.97;
+pub const T2_EXIT_HEADROOM: f32 = 0.95;
+/// Frame-rate caps of the Warm and Throttled tiers.
+pub const WARM_FPS: u32 = 30;
+pub const THROTTLED_FPS: u32 = 20;
 /// Thermal Mode shifts all thresholds earlier by 0.10 (`US-THM-2`).
 pub const THERMAL_MODE_SHIFT: f32 = 0.10;
 /// Minimum dwell time in a thermal tier before stepping down (30 seconds).
@@ -272,14 +279,14 @@ impl AdpfGovernor {
                 _pad: [0; 2],
             },
             ThermalTier::Warm => XeFramePacingTarget {
-                target_fps: base_fps.min(24),
+                target_fps: base_fps.min(WARM_FPS),
                 max_worker_threads: 4,
                 thermal_tier: 1,
                 hud_downsample: 2,
                 _pad: [0; 2],
             },
             ThermalTier::Throttled => XeFramePacingTarget {
-                target_fps: base_fps.min(20),
+                target_fps: base_fps.min(THROTTLED_FPS),
                 max_worker_threads: 2,
                 thermal_tier: 2,
                 hud_downsample: 4,
@@ -297,20 +304,20 @@ mod tests {
 
     #[test]
     fn thermal_hysteresis_and_min_dwell_sweep() {
-        let gov = AdpfGovernor::new(30, false);
+        let gov = AdpfGovernor::new(60, false);
         gov.update_thermal_headroom(0.50);
         let t0 = gov.step(16_000_000, 1_000_000_000);
         assert_eq!(t0.thermal_tier, 0);
-        assert_eq!(t0.target_fps, 30);
+        assert_eq!(t0.target_fps, 60);
 
-        // Cross T1 enter (0.80) at t=5s
-        gov.update_thermal_headroom(0.82);
+        // Cross T1 enter (0.92) at t=5s
+        gov.update_thermal_headroom(0.93);
         let t1 = gov.step(20_000_000, 5_000_000_000);
         assert_eq!(t1.thermal_tier, 1);
-        assert_eq!(t1.target_fps, 24);
+        assert_eq!(t1.target_fps, 30);
         assert_eq!(t1.hud_downsample, 2);
 
-        // Drop below T1 exit (0.70) before 30 s dwell -> must STAY in T1
+        // Drop below T1 exit (0.90) before 30 s dwell -> must STAY in T1
         gov.update_thermal_headroom(0.60);
         let t1_hold = gov.step(18_000_000, 20_000_000_000);
         assert_eq!(t1_hold.thermal_tier, 1);
@@ -318,10 +325,10 @@ mod tests {
         // After 30 s dwell (t=36s) -> steps down to Cool
         let t0_recover = gov.step(16_000_000, 36_000_000_000);
         assert_eq!(t0_recover.thermal_tier, 0);
-        assert_eq!(t0_recover.target_fps, 30);
+        assert_eq!(t0_recover.target_fps, 60);
 
-        // Cross T2 enter (0.95) once the dwell since the last change has passed
-        gov.update_thermal_headroom(0.96);
+        // Cross T2 enter (0.97) once the dwell since the last change has passed
+        gov.update_thermal_headroom(0.98);
         let held = gov.step(25_000_000, 40_000_000_000);
         assert_eq!(held.thermal_tier, 0);
         let t2 = gov.step(25_000_000, 66_000_000_000);
@@ -332,15 +339,15 @@ mod tests {
 
     #[test]
     fn thermal_mode_shifts_thresholds_mid_session() {
-        let gov = AdpfGovernor::new(30, false);
-        gov.update_thermal_headroom(0.72);
+        let gov = AdpfGovernor::new(60, false);
+        gov.update_thermal_headroom(0.84);
         assert_eq!(gov.step(16_000_000, 1_000_000_000).thermal_tier, 0);
 
-        // Enable Thermal Mode mid-session: T1 enter shifts 0.80 -> 0.70.
+        // Enable Thermal Mode mid-session: T1 enter shifts 0.92 -> 0.82.
         gov.set_thermal_mode(true);
         let t = gov.step(16_000_000, 2_000_000_000);
         assert_eq!(t.thermal_tier, 1);
-        assert_eq!(t.target_fps, 24);
+        assert_eq!(t.target_fps, 30);
     }
 
     #[test]
@@ -365,11 +372,41 @@ mod tests {
     }
 
     #[test]
-    fn thermal_thresholds_match_w5() {
-        assert!((T1_ENTER_HEADROOM - 0.80).abs() < f32::EPSILON);
-        assert!((T1_EXIT_HEADROOM - 0.70).abs() < f32::EPSILON);
+    fn thermal_thresholds_match_w14() {
+        assert!((T1_ENTER_HEADROOM - 0.92).abs() < f32::EPSILON);
+        assert!((T1_EXIT_HEADROOM - 0.90).abs() < f32::EPSILON);
+        assert!((T2_ENTER_HEADROOM - 0.97).abs() < f32::EPSILON);
+        assert!((T2_EXIT_HEADROOM - 0.95).abs() < f32::EPSILON);
         assert_eq!(MIN_DWELL_NS, 30_000_000_000);
-        assert!((T1_ENTER_HEADROOM - THERMAL_MODE_SHIFT - T1_EXIT_HEADROOM).abs() < f32::EPSILON);
+        assert_eq!((WARM_FPS, THROTTLED_FPS), (30, 20));
+    }
+
+    #[test]
+    fn the_measured_sessions_land_in_the_intended_tiers() {
+        // Skin temperatures measured on the Fold 7, as headroom `(C - 15) / 30`.
+        let headroom = |celsius: f32| (celsius - 15.0) / 30.0;
+        let settle = |celsius: f32| {
+            let gov = AdpfGovernor::new(60, false);
+            gov.update_thermal_headroom(headroom(celsius));
+            gov.step(16_000_000, 1_000_000_000)
+        };
+        // The boot peak of a cool start (40.98 C) and the band a single session settles in
+        // (38.4 to 40.9 C) stay at the title's own rate.
+        for celsius in [38.4, 40.9, 40.98] {
+            assert_eq!(settle(celsius).thermal_tier, 0, "{celsius} C");
+        }
+        // A hot phone (42.6 to 43.0 C, system status "moderate") runs at 30.
+        assert_eq!(settle(42.9).target_fps, 30);
+        // Just under the system's 45 C clamp it runs at 20.
+        assert_eq!(settle(44.2).target_fps, 20);
+        // Warm holds between its exit and its entry: 30 FPS at 42.3 C does not flap.
+        let gov = AdpfGovernor::new(60, false);
+        gov.update_thermal_headroom(headroom(42.9));
+        assert_eq!(gov.step(16_000_000, 0).thermal_tier, 1);
+        gov.update_thermal_headroom(headroom(42.3));
+        assert_eq!(gov.step(16_000_000, 60_000_000_000).thermal_tier, 1);
+        gov.update_thermal_headroom(headroom(41.8));
+        assert_eq!(gov.step(16_000_000, 61_000_000_000).thermal_tier, 0);
     }
 
     /// Target of a fresh governor driven straight into the tier `headroom` selects.
@@ -385,9 +422,9 @@ mod tests {
     fn fps_floor_table_for_every_tier_and_base() {
         // (base, floor, cool, warm, throttled)
         let table = [
-            (60, 0, 60, 24, 20),
+            (60, 0, 60, 30, 20),
             (60, 30, 60, 30, 30),
-            (30, 0, 30, 24, 20),
+            (30, 0, 30, 30, 20),
             (30, 30, 30, 30, 30),
             // The floor never lifts the cap above the base target.
             (24, 30, 24, 24, 24),
@@ -395,8 +432,8 @@ mod tests {
         for (base, floor, cool, warm, throttled) in table {
             for (headroom, tier, want, downsample, workers) in [
                 (0.0, 0u8, cool, 1u8, 6u32),
-                (0.82, 1, warm, 2, 4),
-                (0.96, 2, throttled, 4, 2),
+                (0.93, 1, warm, 2, 4),
+                (0.98, 2, throttled, 4, 2),
             ] {
                 let t = target_in_tier(base, floor, headroom);
                 assert_eq!(t.target_fps, want, "base {base} floor {floor} tier {tier}");

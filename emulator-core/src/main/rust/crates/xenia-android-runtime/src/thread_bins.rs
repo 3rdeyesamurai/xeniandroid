@@ -5,29 +5,31 @@
 //! largest capacity, and `fast` is every core at the largest capacity. Production code never
 //! names a core index or a recorded mask.
 //!
-//! While the governor is Cool and not degraded, service threads stay on `slow` (W11, W13),
-//! compiler threads default to `slow` and return to `all` on compile-wait or a filled core, the
-//! single busiest `Guest CPU*` is preferred on `fast`, and every other `Guest CPU*` stays on
-//! `slow`. Warm, Throttled, a degraded governor, a failed affinity call, an empty fast set, and
-//! the kill switch give the preferred guest, the other guests, and the compilers every core.
-//! Service threads keep `slow` and the 720/460 rule in those tiers. The preferred guest does
-//! not treat 720 as a Cool overflow (W18: the recorded busiest guest is 973 permille).
+//! Guest processor threads that need a fast core are pinned to `fast`: the busiest one always, and
+//! further ones that fill a slower core, up to one thread per fast core. Every other guest
+//! thread, the shader and pipeline compilers, and the service threads stay on `slow`. A service
+//! thread that fills its core (the graphics command thread in a draw-heavy scene) is released to
+//! every core until it calms down; a compiler is not, because a compiler is always busy while it
+//! works and would take the pinned threads' cores.
+//!
+//! The bins hold in every thermal tier: at each clock cap recorded on the phone a fast core still
+//! does 7 to 19% more work than a slower one, so moving a pinned thread off it when hot only
+//! slows the title. Heat is governed by the frame-rate cap of `adpf_governor`, for every driver.
 //!
 //! The constants come from samples and models in `docs/architecture/wolfram-derivations.md`
-//! (W10 to W20) and ADR-0014.
+//! (W10 to W21), ADR-0014 and ADR-0015.
 #![cfg_attr(not(any(target_os = "android", target_os = "linux")), allow(dead_code))]
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 #[cfg(any(target_os = "android", target_os = "linux"))]
 use std::sync::PoisonError;
 use std::time::Instant;
 
-use adpf_governor::ThermalTier;
-
-/// A service or compiler thread busier than this share of one core (per mille, over one scan)
-/// is released to every core: it is the thread its cluster's clock is following (W13).
+/// A thread busier than this share of one core (per mille, over one scan) needs more than its
+/// slower core: a service thread is released to every core (W13), a guest thread asks for a fast
+/// core. For a guest that is 551 units of work, inside the 534 to 614 where W21 finds the fast
+/// cores become the cheaper place for a second one.
 const RELEASE_BUSY_PERMILLE: u64 = 720;
 /// A released thread returns to its bin at or below this share. A released thread runs on the
 /// fast cores, where the load that read 720 on a slower core reads as little as 538, so the line
@@ -40,33 +42,6 @@ const CALLS_PER_SCAN: u32 = 4;
 /// `/proc` reports thread CPU time in units of 1/100 s on every Linux ABI.
 const TICKS_PER_SECOND: u64 = 100;
 
-/// Last shader-compile stall delta from `xe_rt_on_frame_presented`. The host already differences
-/// the session total, so this is the per-report delta, not a running count.
-static LAST_STALL_DELTA: AtomicU32 = AtomicU32::new(0);
-
-/// Serializes stall recording in unit tests against frame-report tests in the same crate.
-#[cfg(test)]
-static STALL_LOCK: Mutex<()> = Mutex::new(());
-
-fn record_stall_delta(delta: u32) {
-    LAST_STALL_DELTA.store(delta, Ordering::Release);
-}
-
-/// Records the shader-compile stall delta the host already computed for this frame report.
-/// Additive: telemetry still copies the same field into the ring slot.
-pub(crate) fn note_shader_compile_stalls(delta: u32) {
-    #[cfg(test)]
-    let _guard = STALL_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    record_stall_delta(delta);
-}
-
-/// Whether the last frame report's stall delta is non-zero.
-fn compile_wait_active() -> bool {
-    LAST_STALL_DELTA.load(Ordering::Acquire) != 0
-}
-
 /// Which bin a kernel thread name belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ThreadClass {
@@ -78,7 +53,7 @@ enum ThreadClass {
 
 /// Classifies a thread by the name the kernel reports (at most 15 bytes).
 fn classify(comm: &str) -> ThreadClass {
-    const SERVICE: [&str; 7] = [
+    const SERVICE: [&str; 9] = [
         "GPU Commands",
         "GPU Frame limit",
         "Audio Worker",
@@ -86,6 +61,8 @@ fn classify(comm: &str) -> ThreadClass {
         "Guest Scheduler",
         "Guest I/O",
         "Kernel Dispatch",
+        "AAudio",
+        "Logging Writer",
     ];
     const COMPILER: [&str; 3] = ["Vulkan Pipeline", "Shader Translat", "Precompile"];
     if SERVICE.iter().any(|prefix| comm.starts_with(prefix)) {
@@ -190,9 +167,8 @@ fn busy_permille(ticks: u64, elapsed_ms: u64) -> u64 {
     ticks.saturating_mul(1_000_000) / (TICKS_PER_SECOND * elapsed_ms.max(1))
 }
 
-/// Whether a service or compiler thread is released to every core, from its previous state and
-/// its load. The share counts kernel time, so a thread that spins on a system call is released
-/// too, which is where the kernel would have put it.
+/// Whether a thread needs more than a slower core, from its previous state and its load. The share
+/// counts kernel time, so a thread that spins on a system call needs it too.
 fn released(was_released: bool, busy_permille: u64) -> bool {
     if was_released {
         busy_permille > REBIND_BUSY_PERMILLE
@@ -209,7 +185,7 @@ struct Seen {
 
 /// The release state of a thread after a scan. A thread seen for the first time is bound, and a
 /// scan with no usable window (the first one, or the first after a pause) keeps the state.
-// SHORTCUT: a new service or compiler thread waits one scan (2 s) before it can be released.
+// SHORTCUT: a new thread waits one scan (2 s) before it can be released.
 // ceiling: a graphics-bound title runs its command thread on the slower cores for that long
 // after launch. upgrade: sample new threads on the next host tick if a title shows a slow start.
 fn next_released(before: Option<Seen>, ticks: u64, elapsed_ms: Option<u64>) -> bool {
@@ -235,82 +211,42 @@ fn window_busy(before: Option<Seen>, ticks: u64, elapsed_ms: Option<u64>) -> Opt
     Some(busy_permille(ticks.saturating_sub(seen.ticks), elapsed_ms))
 }
 
-/// The busiest `Guest CPU*` with a usable window. Ties take the lowest tid. A thread seen for
-/// the first time has no window and is not preferred until the next scan.
-fn elect_preferred(candidates: &[(i32, Option<u64>)]) -> Option<i32> {
-    candidates
-        .iter()
-        .filter_map(|&(tid, busy)| busy.map(|share| (tid, share)))
-        .max_by(|left, right| left.1.cmp(&right.1).then(right.0.cmp(&left.0)))
-        .map(|(tid, _)| tid)
-}
-
-/// Why a scan is not binding Cool masks.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ScanGate {
-    Bind,
-    Overflow,
-    Disabled,
-}
-
-/// Load-based release for a service or compiler thread (W13).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LoadGate {
-    Bound,
-    Released,
-}
-
-/// Compile-wait pressure from the last frame report's stall delta.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CompileWait {
-    Idle,
-    Stalled,
-}
-
-/// Inputs that decide a binned thread's mask for one scan.
+/// One `Guest CPU*` thread in the election: its id, its busy share over the last usable window,
+/// and whether its load needs more than a slower core.
 #[derive(Clone, Copy)]
-struct Place {
-    class: ThreadClass,
-    preferred: bool,
-    gate: ScanGate,
-    load: LoadGate,
-    compile_wait: CompileWait,
+struct GuestLoad {
+    tid: i32,
+    busy: Option<u64>,
+    released: bool,
 }
 
-/// Mask for a classified thread. Unrestricted threads are not placed here.
-fn desired_mask(place: Place, all: u64, slow: u64, fast: u64) -> u64 {
-    if place.gate == ScanGate::Disabled || fast == 0 || slow == 0 {
-        return all;
-    }
-    let released = place.load == LoadGate::Released;
-    match place.class {
+/// The guest threads that get the fast cores, at most `seats` of them: the busiest one, then those
+/// whose load needs more than a slower core. Ties take the lowest tid. A thread with no window yet
+/// is chosen only if it was already in need before the pause.
+fn elect_heavy(mut guests: Vec<GuestLoad>, seats: usize) -> Vec<i32> {
+    guests.sort_by_key(|guest| (std::cmp::Reverse(guest.busy), guest.tid));
+    guests
+        .iter()
+        .enumerate()
+        .filter(|(rank, guest)| guest.released || (*rank == 0 && guest.busy.is_some()))
+        .map(|(_, guest)| guest.tid)
+        .take(seats)
+        .collect()
+}
+
+/// Mask for a classified thread. `heavy` is the election's result for a guest thread and
+/// `released` the load rule's for a service thread.
+fn desired_mask(
+    class: ThreadClass,
+    heavy: bool,
+    released: bool,
+    (all, slow, fast): (u64, u64, u64),
+) -> u64 {
+    match class {
         ThreadClass::Unrestricted => all,
-        ThreadClass::Service => {
-            if released {
-                all
-            } else {
-                slow
-            }
-        }
-        ThreadClass::Compiler => {
-            if place.gate == ScanGate::Overflow
-                || place.compile_wait == CompileWait::Stalled
-                || released
-            {
-                all
-            } else {
-                slow
-            }
-        }
-        ThreadClass::Guest => {
-            if place.gate == ScanGate::Overflow {
-                all
-            } else if place.preferred {
-                fast
-            } else {
-                slow
-            }
-        }
+        ThreadClass::Service if released => all,
+        ThreadClass::Guest if heavy => fast,
+        ThreadClass::Service | ThreadClass::Compiler | ThreadClass::Guest => slow,
     }
 }
 
@@ -433,12 +369,6 @@ fn read_online(capacity_count: usize) -> u64 {
     }
 }
 
-/// Governor overflow: Warm, Throttled, or a degraded thermal source. Cool overflow for the
-/// preferred guest does not use the W13 720 line.
-fn governor_overflow() -> bool {
-    crate::GLOBAL_ADPF.is_degraded() || crate::GLOBAL_ADPF.current_tier() != ThermalTier::Cool
-}
-
 /// Gives every thread the bins touched its full core set back.
 #[cfg(any(target_os = "android", target_os = "linux"))]
 fn release_all(state: &mut State, all: u64) {
@@ -475,16 +405,12 @@ struct Sample {
     tid: i32,
     class: ThreadClass,
     ticks: u64,
-    load: LoadGate,
+    released: bool,
 }
-
-/// Guest `(tid, busy share)` pairs gathered for the preferred-thread election.
-#[cfg(any(target_os = "android", target_os = "linux"))]
-type GuestBusy = (i32, Option<u64>);
 
 /// Classified threads from one `/proc` walk, plus the guest election inputs.
 #[cfg(any(target_os = "android", target_os = "linux"))]
-type ScanBatch = (Vec<Sample>, Vec<GuestBusy>);
+type ScanBatch = (Vec<Sample>, Vec<GuestLoad>);
 
 #[cfg(any(target_os = "android", target_os = "linux"))]
 fn refresh_masks(state: &mut State) {
@@ -553,19 +479,19 @@ fn collect_samples(
             continue;
         };
         let before = state.threads.get(&tid).copied();
-        let load = if next_released(before, ticks, elapsed_ms) {
-            LoadGate::Released
-        } else {
-            LoadGate::Bound
-        };
+        let released = next_released(before, ticks, elapsed_ms);
         if class == ThreadClass::Guest {
-            guests.push((tid, window_busy(before, ticks, elapsed_ms)));
+            guests.push(GuestLoad {
+                tid,
+                busy: window_busy(before, ticks, elapsed_ms),
+                released,
+            });
         }
         samples.push(Sample {
             tid,
             class,
             ticks,
-            load,
+            released,
         });
     }
     Some((samples, guests))
@@ -574,35 +500,18 @@ fn collect_samples(
 #[cfg(any(target_os = "android", target_os = "linux"))]
 fn apply_samples(
     samples: Vec<Sample>,
-    guests: &[GuestBusy],
-    all: u64,
-    slow: u64,
-    fast: u64,
+    guests: Vec<GuestLoad>,
+    masks: (u64, u64, u64),
 ) -> HashMap<i32, Seen> {
-    let preferred = elect_preferred(guests);
-    let gate = if governor_overflow() {
-        ScanGate::Overflow
-    } else {
-        ScanGate::Bind
-    };
-    let compile_wait = if compile_wait_active() {
-        CompileWait::Stalled
-    } else {
-        CompileWait::Idle
-    };
+    let (all, _, fast) = masks;
+    let heavy = elect_heavy(guests, fast.count_ones() as usize);
     let mut threads = HashMap::new();
     for sample in samples {
         let mask = desired_mask(
-            Place {
-                class: sample.class,
-                preferred: preferred == Some(sample.tid),
-                gate,
-                load: sample.load,
-                compile_wait,
-            },
-            all,
-            slow,
-            fast,
+            sample.class,
+            heavy.contains(&sample.tid),
+            sample.released,
+            masks,
         );
         // Applied on every scan: the system resets a thread's core set when the app moves
         // between the foreground and background groups.
@@ -619,7 +528,7 @@ fn apply_samples(
             sample.tid,
             Seen {
                 ticks: sample.ticks,
-                released: sample.load == LoadGate::Released,
+                released: sample.released,
             },
         );
     }
@@ -645,7 +554,7 @@ fn scan(state: &mut State) {
     let Some((samples, guests)) = collect_samples(state, elapsed_ms, all, slow, fast) else {
         return;
     };
-    state.threads = apply_samples(samples, &guests, all, slow, fast);
+    state.threads = apply_samples(samples, guests, (all, slow, fast));
 }
 
 /// Sorts the emulator's threads into their bins. The host calls it on its 500 ms tick.
@@ -681,13 +590,11 @@ mod tests {
         core_masks(&FOLD7, ALL_ONLINE).expect("heterogeneous capacities")
     }
 
-    fn place(class: ThreadClass) -> Place {
-        Place {
-            class,
-            preferred: false,
-            gate: ScanGate::Bind,
-            load: LoadGate::Bound,
-            compile_wait: CompileWait::Idle,
+    fn guest(tid: i32, busy: Option<u64>, released: bool) -> GuestLoad {
+        GuestLoad {
+            tid,
+            busy,
+            released,
         }
     }
 
@@ -701,6 +608,8 @@ mod tests {
             "Guest Scheduler",
             "Guest I/O Timer",
             "Kernel Dispatch",
+            "AAudio_7",
+            "Logging Writer",
         ] {
             assert_eq!(classify(name), ThreadClass::Service, "{name}");
         }
@@ -710,13 +619,7 @@ mod tests {
         for name in ["Guest CPU 0", "Guest CPU 2"] {
             assert_eq!(classify(name), ThreadClass::Guest, "{name}");
         }
-        for name in [
-            "Logging Writer",
-            "RenderThread",
-            "AAudio_7",
-            "com.xenia.fold7",
-            "",
-        ] {
+        for name in ["RenderThread", "com.xenia.fold7", ""] {
             assert_eq!(classify(name), ThreadClass::Unrestricted, "{name}");
         }
     }
@@ -736,8 +639,7 @@ mod tests {
     #[test]
     fn same_capacity_is_a_no_op() {
         assert_eq!(core_masks(&[765; 8], ALL_ONLINE), None);
-        let all = all_mask(&[765; 8], ALL_ONLINE);
-        assert_eq!(desired_mask(place(ThreadClass::Guest), all, 0, 0), all);
+        assert_eq!(all_mask(&[765; 8], ALL_ONLINE), ALL_ONLINE);
     }
 
     #[test]
@@ -795,169 +697,69 @@ mod tests {
     }
 
     #[test]
-    fn preferred_election_picks_the_busiest_guest_then_the_lowest_tid() {
-        assert_eq!(
-            elect_preferred(&[(11, None), (12, None)]),
-            None,
-            "first sight has no window"
-        );
-        assert_eq!(
-            elect_preferred(&[(30, Some(400)), (12, Some(973)), (18, Some(200))]),
-            Some(12)
-        );
-        assert_eq!(
-            elect_preferred(&[(40, Some(800)), (7, Some(800)), (9, Some(800))]),
-            Some(7)
-        );
+    fn the_busiest_guest_and_a_second_heavy_one_get_the_fast_cores() {
+        // First sight has no window, so nobody is chosen.
+        let new = vec![guest(11, None, false), guest(12, None, false)];
+        assert!(elect_heavy(new, 2).is_empty());
+        // One heavy guest: only that one, even though a second fast core is free.
+        let one = vec![
+            guest(30, Some(400), false),
+            guest(12, Some(973), true),
+            guest(18, Some(200), false),
+        ];
+        assert_eq!(elect_heavy(one, 2), [12]);
+        // A light title still gets its busiest guest on a fast core.
+        let light = vec![guest(5, Some(300), false), guest(6, Some(310), false)];
+        assert_eq!(elect_heavy(light, 2), [6]);
+        // A game thread and a render thread: both. A third heavy guest has no fast core left.
+        let three = vec![
+            guest(1, Some(760), true),
+            guest(2, Some(900), true),
+            guest(3, Some(990), true),
+        ];
+        assert_eq!(elect_heavy(three.clone(), 2), [3, 2]);
+        assert_eq!(elect_heavy(three, 1), [3]);
+        // Ties take the lowest tid, and a pause keeps the pinned threads pinned.
+        let tied = vec![guest(9, Some(800), true), guest(7, Some(800), true)];
+        assert_eq!(elect_heavy(tied, 1), [7]);
+        let paused = vec![guest(4, None, false), guest(8, None, true)];
+        assert_eq!(elect_heavy(paused, 2), [8]);
     }
 
     #[test]
-    fn cool_preferred_guest_is_fast_and_other_guests_and_services_are_slow() {
-        let (all, slow, fast) = fold7_masks();
-        let mut preferred = place(ThreadClass::Guest);
-        preferred.preferred = true;
-        assert_eq!(desired_mask(preferred, all, slow, fast), fast);
+    fn only_heavy_guests_are_pinned_to_the_fast_cores() {
+        let masks = fold7_masks();
+        let (all, slow, fast) = masks;
+        assert_eq!(desired_mask(ThreadClass::Guest, true, true, masks), fast);
+        assert_eq!(desired_mask(ThreadClass::Guest, false, false, masks), slow);
+        // A third heavy guest and a busy compiler stay off the pinned threads' cores.
+        assert_eq!(desired_mask(ThreadClass::Guest, false, true, masks), slow);
         assert_eq!(
-            desired_mask(place(ThreadClass::Guest), all, slow, fast),
+            desired_mask(ThreadClass::Compiler, false, true, masks),
             slow
         );
         assert_eq!(
-            desired_mask(place(ThreadClass::Service), all, slow, fast),
+            desired_mask(ThreadClass::Service, false, false, masks),
             slow
         );
-        assert_ne!(
-            desired_mask(place(ThreadClass::Service), all, slow, fast),
-            fast
-        );
-        // GPU Commands and audio are service names, so they never receive `fast`.
-        assert_eq!(classify("GPU Commands"), ThreadClass::Service);
-        assert_eq!(classify("Audio Worker"), ThreadClass::Service);
-    }
-
-    #[test]
-    fn gpu_commands_and_audio_stay_slow_unless_720_release() {
-        let (all, slow, fast) = fold7_masks();
-        for name in ["GPU Commands", "Audio Worker", "Audio Media Pla"] {
-            assert_eq!(classify(name), ThreadClass::Service, "{name}");
-            let mut bound = place(classify(name));
-            assert_eq!(desired_mask(bound, all, slow, fast), slow, "{name} bound");
-            assert_ne!(desired_mask(bound, all, slow, fast), fast, "{name}");
-            bound.load = LoadGate::Released;
-            assert_eq!(
-                desired_mask(bound, all, slow, fast),
-                all,
-                "{name} released at 720"
-            );
-        }
-        assert!(released(false, RELEASE_BUSY_PERMILLE));
-        assert!(!released(false, RELEASE_BUSY_PERMILLE - 1));
-    }
-
-    #[test]
-    fn other_guest_overflows_to_all_without_the_preferred_flag() {
-        let (all, slow, fast) = fold7_masks();
-        let mut other = place(ThreadClass::Guest);
-        other.preferred = false;
-        other.gate = ScanGate::Overflow;
-        assert_eq!(desired_mask(other, all, slow, fast), all);
-    }
-
-    #[test]
-    fn recorded_busy_preferred_guest_stays_on_fast_while_cool() {
-        let (all, slow, fast) = fold7_masks();
-        let mut preferred = place(ThreadClass::Guest);
-        preferred.preferred = true;
-        // 973 permille is the recorded busiest guest. 720 is not a Cool overflow for it.
-        const { assert!(973 >= RELEASE_BUSY_PERMILLE) };
-        assert_eq!(desired_mask(preferred, all, slow, fast), fast);
-        preferred.load = LoadGate::Released;
-        assert_eq!(desired_mask(preferred, all, slow, fast), fast);
-    }
-
-    #[test]
-    fn overflow_gives_guests_and_compilers_every_core() {
-        let (all, slow, fast) = fold7_masks();
-        for class in [ThreadClass::Guest, ThreadClass::Compiler] {
-            let mut overflowed = place(class);
-            overflowed.gate = ScanGate::Overflow;
-            overflowed.preferred = class == ThreadClass::Guest;
-            assert_eq!(desired_mask(overflowed, all, slow, fast), all, "{class:?}");
-        }
-        // Service threads keep slow and the 720/460 rule while Warm or Throttled.
-        let mut service = place(ThreadClass::Service);
-        service.gate = ScanGate::Overflow;
-        assert_eq!(desired_mask(service, all, slow, fast), slow);
-        service.load = LoadGate::Released;
-        assert_eq!(desired_mask(service, all, slow, fast), all);
-    }
-
-    #[test]
-    fn compilers_default_to_slow_and_release_on_stall_or_720() {
-        let (all, slow, fast) = fold7_masks();
+        assert_eq!(desired_mask(ThreadClass::Service, false, true, masks), all);
         assert_eq!(
-            desired_mask(place(ThreadClass::Compiler), all, slow, fast),
-            slow
+            desired_mask(ThreadClass::Unrestricted, false, true, masks),
+            all
         );
-        let mut stalled = place(ThreadClass::Compiler);
-        stalled.compile_wait = CompileWait::Stalled;
-        assert_eq!(desired_mask(stalled, all, slow, fast), all);
-        let mut busy = place(ThreadClass::Compiler);
-        busy.load = LoadGate::Released;
-        assert_eq!(desired_mask(busy, all, slow, fast), all);
     }
 
     #[test]
-    fn compile_wait_follows_the_host_reported_delta() {
-        let _guard = STALL_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // A new title's first report of 0 is idle. Two equal non-zero deltas stay in
-        // compile-wait; a later 0 rebinds. Reports are already deltas, not totals.
-        record_stall_delta(0);
-        assert!(!compile_wait_active());
-        record_stall_delta(3);
-        assert!(compile_wait_active());
-        record_stall_delta(3);
-        assert!(compile_wait_active());
-        record_stall_delta(0);
-        assert!(!compile_wait_active());
-    }
-
-    #[test]
-    fn kill_switch_and_empty_fast_restore_every_core() {
+    fn a_failed_affinity_call_falls_back_to_every_core() {
         let (all, slow, fast) = fold7_masks();
-        for class in [
-            ThreadClass::Service,
-            ThreadClass::Compiler,
-            ThreadClass::Guest,
+        for (mask, result, class, placed) in [
+            (fast, AffinityResult::Failed, ThreadClass::Guest, all),
+            (slow, AffinityResult::Failed, ThreadClass::Compiler, all),
+            (slow, AffinityResult::Applied, ThreadClass::Guest, slow),
+            (slow, AffinityResult::Failed, ThreadClass::Service, slow),
         ] {
-            let mut off = place(class);
-            off.gate = ScanGate::Disabled;
-            off.preferred = true;
-            assert_eq!(desired_mask(off, all, slow, fast), all, "{class:?}");
+            assert_eq!(mask_after_affinity(mask, all, result, class), placed);
         }
-        let mut preferred = place(ThreadClass::Guest);
-        preferred.preferred = true;
-        assert_eq!(desired_mask(preferred, all, slow, 0), all);
-        assert_eq!(
-            mask_after_affinity(fast, all, AffinityResult::Failed, ThreadClass::Guest),
-            all,
-            "affinity failure overflows"
-        );
-        assert_eq!(
-            mask_after_affinity(slow, all, AffinityResult::Failed, ThreadClass::Compiler),
-            all,
-            "compiler affinity failure restores all"
-        );
-        assert_eq!(
-            mask_after_affinity(slow, all, AffinityResult::Applied, ThreadClass::Guest),
-            slow
-        );
-        assert_eq!(
-            mask_after_affinity(slow, all, AffinityResult::Failed, ThreadClass::Service),
-            slow,
-            "service affinity failure keeps the slow bin"
-        );
     }
 
     #[test]
@@ -966,6 +768,6 @@ mod tests {
         assert_eq!(inherited_repair(slow, all, slow, fast), Some(all));
         assert_eq!(inherited_repair(fast, all, slow, fast), Some(all));
         assert_eq!(inherited_repair(all, all, slow, fast), None);
-        assert_eq!(classify("Logging Writer"), ThreadClass::Unrestricted);
+        assert_eq!(classify("RenderThread"), ThreadClass::Unrestricted);
     }
 }
