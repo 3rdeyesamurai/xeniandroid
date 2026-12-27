@@ -7,6 +7,5 @@
 # restore menu speed.
 
 [GPU]
-# Same pair as Prototype. Loaded on device; the post-intro stall remained.
-occlusion_query = "fast"
+# Same as Prototype. Loaded on device; the post-intro stall remained.
 framerate_limit = 30

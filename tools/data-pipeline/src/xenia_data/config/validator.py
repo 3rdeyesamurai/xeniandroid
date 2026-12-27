@@ -141,6 +141,7 @@ def _check_fold7_invariants(
 
     if require_base_keys:
         required_base = {
+            ("Config", "defaults_date"): 2026121715,
             ("Memory", "writable_executable_memory"): False,
             ("GPU", "shared_memory_zero_copy"): False,
             ("GPU", "enable_host_buffer"): False,

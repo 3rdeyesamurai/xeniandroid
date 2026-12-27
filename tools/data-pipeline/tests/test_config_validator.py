@@ -72,7 +72,7 @@ def test_cvar_table_has_unique_keys_and_upstream_locations() -> None:
     for cvar in CVARS:
         path, _, line = cvar.source.partition(":")
         assert path.endswith(".cc") and line.isdigit(), cvar
-        assert cvar.section in {"CPU", "Memory", "GPU", "Vulkan"}, cvar
+        assert cvar.section in {"Config", "CPU", "Memory", "GPU", "Vulkan"}, cvar
 
 
 def test_schema_copies_are_identical_and_generated_from_the_table() -> None:

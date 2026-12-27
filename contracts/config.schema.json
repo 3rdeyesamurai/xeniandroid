@@ -6,6 +6,18 @@
   "type": "object",
   "additionalProperties": false,
   "properties": {
+    "Config": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "defaults_date": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "src/xenia/config.cc:40"
+        }
+      }
+    },
     "CPU": {
       "type": "object",
       "additionalProperties": false,
@@ -96,6 +108,17 @@
           "type": "boolean",
           "default": false,
           "description": "src/xenia/gpu/spirv_shader_translator_alu.cc:23"
+        },
+        "alu_round_toward_zero": {
+          "type": "boolean",
+          "default": true,
+          "description": "src/xenia/gpu/gpu_flags.cc:260"
+        },
+        "async_shader_max_wait_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 500,
+          "description": "src/xenia/gpu/gpu_flags.cc:210"
         }
       }
     },

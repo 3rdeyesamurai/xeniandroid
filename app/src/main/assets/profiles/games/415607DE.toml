@@ -3,14 +3,9 @@
 # for this title only, and keys it omits keep the base value.
 
 [GPU]
-# Six of this title's particle vertex shaders index both the reciprocal and the inverse square
-# root table, and the Fold 7's own driver (Adreno 830, 0800.64.8) hangs in them at the menu
-# (VK_ERROR_DEVICE_LOST). The host's own instructions need no tables.
-spirv_native_estimates = true
-# Device default is strict, so the guest waits on query results. fast writes a cached
-# result and corrects it when the GPU answers (gpu/command_processor.cc:61). It does
-# not remove late-bound pipeline waits.
-occlusion_query = "fast"
+# This title needs the base profile's spirv_native_estimates = true: six of its particle vertex
+# shaders index both the reciprocal and the inverse square root table, and the Fold 7's own driver
+# (Adreno 830, 0800.64.8) hangs in them at the menu (VK_ERROR_DEVICE_LOST).
 # Host present cap; guest vblanks stay at 60 Hz, and the thermal governor applies
 # min(30, its target). 30 divides 120 Hz (gpu/gpu_flags.cc:76).
 framerate_limit = 30

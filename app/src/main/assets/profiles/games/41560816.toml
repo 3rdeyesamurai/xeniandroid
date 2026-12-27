@@ -3,13 +3,9 @@
 # for this title only, and keys it omits keep the base value.
 # A Fold 7 run left a shader cache for this title. No FPS series was captured, so the
 # effect of the keys below is unverified on device. Bulletstorm already loaded this
-# same pair and the post-intro stall remained (51 guest frames in 120 s).
+# cap with occlusion_query = "fast" and the post-intro stall remained (51 guest frames in 120 s).
 
 [GPU]
-# Device default is strict, so the guest waits on query results. fast writes a cached
-# result and corrects it when the GPU answers (gpu/command_processor.cc:61). It does
-# not remove late-bound pipeline waits.
-occlusion_query = "fast"
 # Host present cap; guest vblanks stay at 60 Hz, and the thermal governor applies
 # min(30, its target). 30 divides 120 Hz (gpu/gpu_flags.cc:76).
 framerate_limit = 30

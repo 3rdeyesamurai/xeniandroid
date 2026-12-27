@@ -7,6 +7,7 @@
 - **Invariants checked by the validator:**
   - `Memory.writable_executable_memory = false` (strict W^X, EC-3, Patch P3)
   - `GPU.shared_memory_zero_copy = false` and `GPU.enable_host_buffer = false` (Patch P9)
+  - `Config.defaults_date` is in the base profile, so Xenia does not replace its values with newer defaults
   - `Vulkan.vulkan_dynamic_rendering = true`
   - `Vulkan.vulkan_mid_frame_submission_draws` is a multiple of 16 (the check only runs at such draw counts); the base value is 1312
 - **Not profile keys:** `gpu`, `apu` and `hid` select backends in code the Android build does not use; the host always uses Vulkan, the Rust audio path and its own input driver.

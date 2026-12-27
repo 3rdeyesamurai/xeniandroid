@@ -6,7 +6,14 @@
 # and ignores any other key, so a wrong section silently does nothing. Every key here
 # is listed in tools/data-pipeline/src/xenia_data/config/cvars.py with its upstream
 # definition (file:line). Paths below are relative to src/xenia.
-# Nothing here is measured on a device; figures marked est. come from the W-models.
+# Figures marked est. come from the W-models. Of these keys only alu_round_toward_zero is measured on
+# a device (ADR-0016).
+
+[Config]
+# The pinned commit's newest change of a default (kLastCommittedUpdateDate, base/cvar.h:662). A file
+# without a date counts as older than all of them, and Xenia then turns each value here that equals
+# a former default into the new one: occlusion_query from fast to strict (config.cc:245).
+defaults_date = 2026121715
 
 [CPU]
 clock_no_scaling = true        # guest time read straight from the host clock, no scaling code (base/clock.cc:30)
@@ -24,6 +31,18 @@ draw_resolution_scale_x = 1
 draw_resolution_scale_y = 1
 shared_memory_zero_copy = false  # off: dirty guest pages are uploaded to the shared-memory buffer; Turnip lacks VK_EXT_external_memory_host (gpu/gpu_flags.cc:25, Patch P9)
 enable_host_buffer = false       # off: memexport output and resolve readback go through a staging copy (gpu/gpu_flags.cc:41, Patch P9)
+# fast writes a cached query result and corrects it when the GPU answers, so a title does not wait
+# for each one, and draws inside a measurement can be skipped while their pipeline compiles
+# (gpu/command_processor.cc:61, Patches P26 and P27). strict is the upstream default.
+occlusion_query = "fast"
+# Vertex shaders use the GPU's own rounding and its own reciprocal, square root, exponent and
+# logarithm. Imitating the console's rounding costs 15-25 instructions per sum or product on the
+# Adreno 830 (ADR-0016), and its driver 0800.64.8 hangs in shaders that index several of the console's lookup
+# tables (gpu/gpu_flags.cc:260, gpu/spirv_shader_translator_alu.cc:23). Upstream lists several
+# Volition Engine titles whose geometry breaks without the rounding: set alu_round_toward_zero =
+# true in the profile of such a title.
+alu_round_toward_zero = false
+spirv_native_estimates = true
 
 [Vulkan]
 vulkan_dynamic_rendering = true  # VK_KHR_dynamic_rendering instead of render passes (gpu/vulkan/vulkan_command_processor.cc:43)

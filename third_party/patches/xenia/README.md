@@ -2,13 +2,13 @@
 
 Minimal numbered patches applied on top of `has207/xenia-edge @ 8f8d7a3c70a388715e58161fdddbc98f921d0b8a` (`NFR-17`).
 Applied in file-name order to a clean checkout of that commit, the queue gives tree
-`c9cda0cd5383c5d857dda0dce5bcc6cb35c45a59`. Check it without touching a working tree:
+`1482d301477a856143061db203416141b7719bee`. Check it without touching a working tree:
 
 ```bash
 export GIT_INDEX_FILE="$(mktemp -u)"
 git read-tree 8f8d7a3c70a388715e58161fdddbc98f921d0b8a
 for p in /path/to/third_party/patches/xenia/p*.patch; do git apply --cached "$p"; done
-git write-tree   # c9cda0cd5383c5d857dda0dce5bcc6cb35c45a59
+git write-tree   # 1482d301477a856143061db203416141b7719bee
 ```
 
 Patch numbers are stable identifiers that code and docs refer to, so they are never reused.
@@ -42,3 +42,4 @@ There is no P8: audio output is the host's `RustAudioDriver`
 | P24 | `p24-spirv-native-estimates.patch` | `src/xenia/gpu/spirv_shader_translator_alu.cc` | M5 | `spirv_native_estimates` cvar (default false): translate the guest reciprocal, square root, exponent and logarithm to the host's own instructions instead of indexed copies of the Xenos lookup tables. The Adreno 830 driver 0800.64.8 hangs in vertex shaders that index both the reciprocal and the inverse square root table. |
 | P25 | `p25-vulkan-qualcomm-buffer-uploads.patch` | `src/xenia/gpu/vulkan/vulkan_texture_cache.cc` | M5 | Upload textures with `vkCmdCopyBufferToImage` on Qualcomm's driver (`VK_DRIVER_ID_QUALCOMM_PROPRIETARY`) instead of through the staging image. That driver allocates kernel memory in each `vkCmdCopyImage` and frees it in `vkResetCommandPool`; the two calls took 94% of the graphics thread's samples in the `415607DE` menu on the Fold 7. Other drivers, Turnip included, keep the staging image. |
 | P26 | `p26-vulkan-fast-query-skips-draws.patch` | `src/xenia/gpu/vulkan/vulkan_command_processor.cc` | M5 | With `occlusion_query = "fast"`, a draw inside an occlusion measurement is skipped while its pipeline compiles, like any other draw, instead of stalling the graphics thread. The other modes still wait. Such a draw appears, and counts samples, a few frames late the first time a pipeline is used. |
+| P27 | `p27-vulkan-bound-new-scene-waits.patch` | `src/xenia/gpu/pipeline_creation_queue.h`, `gpu_flags.*`, `render_target_cache.*`, `async_pipeline.h`, `vulkan/vulkan_pipeline_cache.*`, `vulkan/vulkan_command_processor.cc` | M5 | `async_shader_max_wait_ms` cvar (default 500): how long one frame waits for new pipelines that draw into render targets not drawn recently, which is every draw of a new scene. Later ones are translated and compiled on the creation threads, their draws are skipped until then, and each appears as soon as it is ready instead of after everything queued before it. Small render targets and memory exports still wait without a limit, as their output is not redrawn. A larger one-off render that takes longer may stay incomplete; 0 waits for everything. A skipped draw is no longer logged. |

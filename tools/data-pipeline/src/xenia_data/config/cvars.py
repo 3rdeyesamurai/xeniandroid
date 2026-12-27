@@ -30,6 +30,8 @@ class CVar:
 
 
 CVARS: tuple[CVar, ...] = (
+    # Only the base profile sets this: without it Xenia replaces values that equal former defaults.
+    CVar("Config", "defaults_date", "int", "config.cc:40", 0, minimum=0),
     CVar("CPU", "clock_no_scaling", "bool", "base/clock.cc:30", True),
     CVar("CPU", "clock_source_raw", "bool", "base/clock.cc:34", True),
     CVar("CPU", "inline_loadclock", "bool", "cpu/backend/a64/a64_seq_memory.cc:29", False),
@@ -65,6 +67,19 @@ CVARS: tuple[CVar, ...] = (
         "bool",
         "gpu/spirv_shader_translator_alu.cc:23",
         False,
+    ),
+    # True imitates the Xenos rounding toward zero in vertex shaders with 15-25 extra instructions
+    # per sum or product, as the Adreno 830 has no such rounding mode.
+    CVar("GPU", "alu_round_toward_zero", "bool", "gpu/gpu_flags.cc:260", True),
+    # Longest wait per frame, in ms, for new pipelines of a scene not drawn recently (patch P27);
+    # draws still without one are skipped. 0 waits for all of them.
+    CVar(
+        "GPU",
+        "async_shader_max_wait_ms",
+        "int",
+        "gpu/gpu_flags.cc:210",
+        500,
+        minimum=0,
     ),
     CVar(
         "Vulkan",
