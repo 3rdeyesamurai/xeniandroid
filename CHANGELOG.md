@@ -49,12 +49,14 @@ M4: the patched Xenia core is built from source and linked into `libxenia_androi
 - In landscape on the cover display the Library's heading and Folders card filled the screen and the game list under them could not be reached; they now scroll with the list (`f951a1c`).
 - A title crashed the process at its first guest stack switch on the Fold 7. Patch P16 registers each JIT function's unwind entry on its own, and the C++ runtime is linked statically (`-DANDROID_STL=c++_static`), so the APK holds one unwinder and does not contain `libc++_shared.so` (`4f460b6`).
 - `415607DE` ended at its menu on the device's own driver with `VK_ERROR_DEVICE_LOST`. The Adreno 830 driver 0800.64.8 hangs in vertex shaders that index both the reciprocal and the inverse square root lookup table; upstream patch P24 adds `spirv_native_estimates`, which uses the host's instructions, and the title's preset sets it.
+- Texture uploads no longer stall the graphics thread on the device's own driver, in every title. Patch P25 uses `vkCmdCopyBufferToImage` there, because Qualcomm's `vkCmdCopyImage` allocates kernel memory on each call. On the Fold 7 (2026-12-27) the `415607DE` menu went from 4.8 to 21.6 FPS (HUD, one run each). In the opening level of `4156084E`, five alternating runs per side with controller input that was not scripted: kernel time of the graphics thread 39-64% of a core before and 5-6% after; median FPS per run 10.8-12.9 before (four runs; the fifth reached the level for only 4 s) and 17.6-21.1 after.
 
 ### Removed
 - Patch P8 (an upstream audio driver). Audio output is the host's `RustAudioDriver`, which needs no upstream change; the queue has no P8 (`94dba65`).
 
 ### Known gaps
-- `415607DE` draws its menu at about 5 FPS on the device's own driver (HUD, Fold 7, 2026-12-27) with the `GPU Commands` thread at 95% of a core in kernel time. Play past the menu is untested.
+- `415607DE` draws its menu at about 20 FPS on the device's own driver with the GPU 99% busy and the phone throttled. Play past the menu is untested.
+- `4156084E` stops for up to a few seconds in its opening level while new pipelines are created.
 - The bundled Turnip driver shows a black picture in `415607DE` while the title runs with sound. With `TU_DEBUG=sysmem` off the title stops at frame 1 and the phone needed a reset.
 - On-device framerate and behaviour are known for one title in one scene on one phone ([`docs/architecture/m4-verification.md`](docs/architecture/m4-verification.md), section 8).
 - The diagnostics export writes placeholders for the device model, the title ID and the verification status.
