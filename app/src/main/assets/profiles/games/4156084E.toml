@@ -3,14 +3,13 @@
 # for this title only, and keys it omits keep the base value.
 # Written from one play capture on the phone (docs/architecture/m4-verification.md, section 9):
 # thermal throttling and pipeline waits during draws measured for occlusion queries.
-# The effect of the keys below is unverified on device.
+# The effect of framerate_limit on heat is unverified on device.
 
 [GPU]
 # fast writes a cached result and corrects it when the GPU answers, so the guest no longer waits on
-# query results; lens flares and occlusion culling still use GPU results, a little late. It does
-# not remove the pipeline-compile waits of section 9: draws inside a measurement still wait for
-# their pipeline in every mode but fake, which would cost effects that depend on occlusion
-# (gpu/command_processor.cc:61)
+# query results; lens flares and occlusion culling still use GPU results, a little late. Draws
+# inside a measurement are skipped while their pipeline compiles, where the other modes stall the
+# title until it is ready (Patch P26; gpu/command_processor.cc:61)
 occlusion_query = "fast"
 # Host present cap; guest vblanks stay at 60 Hz, and the thermal governor applies min(30, its target).
 # The title ran at 30.0 FPS in one scene on a cool phone (section 8.6); its console frame rate is

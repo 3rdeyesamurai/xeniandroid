@@ -1,0 +1,17 @@
+diff --git a/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+index 4648f96..5a81aa0 100644
+--- a/src/xenia/gpu/vulkan/vulkan_command_processor.cc
++++ b/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+@@ -3745,7 +3745,11 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
+             normalized_color_mask, host_depth_polygon_offset);
+ 
+     // Shader modifications.
+-    skip_allowed = !active_segment_.report_measuring() || viz_survey;
++    // The fast mode reports a guess that is biased towards visible, so a few
++    // frames of missing samples cost less than stalling until the pipeline is
++    // compiled.
++    skip_allowed = !active_segment_.report_measuring() || viz_survey ||
++                   zpd_mode_ == ZPDMode::kFast;
+     // Hybrid occlusion query draw, counting coverage into the Total counter.
+     // Only depth or stencil tested draws w/o depth writes, so scene geometry
+     // keeps early depth rejection, and nothing can fail without a test anyway.

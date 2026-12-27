@@ -144,7 +144,7 @@ sequenceDiagram
 
   App->>RT: xe_rt_init(app_dir, ...)
   RT->>RT: page_size query; TU_DEBUG=sysmem exported once when the switch is on
-  RT->>HOST: xe_host_start(<filesDir>/xenia, <cacheDir>/xenia)
+  RT->>HOST: xe_host_start(<filesDir>/xenia, <noBackupFilesDir>/xenia)
   HOST->>HOST: start UI thread (WindowedAppContext), pause worker
   App->>RT: xe_rt_update_surface(ANativeWindow)
   RT->>HOST: xe_host_set_surface(window, w, h)
@@ -370,5 +370,5 @@ The emulator needs a display window, a running UI loop and an `ImGuiDrawer` (gue
 
 - No on-screen touch controller (PRD `FR-INP-6`, priority P2); physical gamepads only (USB or Bluetooth).
 - No rumble; no Xbox music player (XMP) audio.
-- The pipeline cache store (`xe_pcs_*`) is not connected to the core; upstream keeps its own shader storage under the cache directory.
+- The pipeline cache store (`xe_pcs_*`) is not connected to the core; upstream keeps its own shader storage under `<noBackupFilesDir>/xenia`.
 - The release build was run on a Galaxy Z Fold 7 with one disc image (title ID `4156084E`) on the phone's own Vulkan driver. Unverified on a device: other titles, the custom-driver (Turnip) path, save and load, sessions beyond about 40 minutes, hinge postures, audio quality, battery-power behavior, and any benchmark-grade framerate.

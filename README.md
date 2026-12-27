@@ -81,7 +81,7 @@ External crates are allowed only as [ADR-0012](docs/architecture/adr/0012-extern
 | `input_mapper` | Gamepad event merging, deadzones, remapping (`#![forbid(unsafe_code)]`) |
 | `adpf_governor` | Thermal-headroom ladder fed by `AThermal` (no ADPF hint session is created) (`#![forbid(unsafe_code)]`) |
 | `telemetry_ring` | Cache-line-aligned telemetry ring, latest-slot seqlock, JSON/CSV export |
-| `pipeline_cache_store` | Authenticated on-disk Vulkan pipeline-cache store with async flush queue (not connected to the core; upstream keeps its own shader storage under the cache directory) |
+| `pipeline_cache_store` | Authenticated on-disk Vulkan pipeline-cache store with async flush queue (not connected to the core; upstream keeps its own shader storage under `<noBackupFilesDir>/xenia`) |
 | `turnip_loader` | Driver manager: SHA-256, ZIP/ELF validation, atomic extraction, registry, loading through libadrenotools (ADR-0013) |
 | `gpu_mem_pool` | Library-only, not in the APK: offset sub-allocation (`offset-allocator`), texture-cache handles with LRU and GPU-timeline retirement (`slotmap`), dense-first slab index (`#![forbid(unsafe_code)]`) |
 | `xenos_texture` | Library-only, not in the APK: ports of upstream Xenos tiled addressing, packed mips and endian swaps, used as tested references (`#![forbid(unsafe_code)]`) |
@@ -305,7 +305,7 @@ Not checked on the phone: any other title, the custom-driver (Turnip) path throu
 - Turnip: loadable through libadrenotools (ADR-0013); loading and rendering on the Fold 7 are unverified on device. Changing the driver restarts the app.
 - No on-screen touch controller: a gamepad is required for gameplay. Guest dialogs, including create-profile, accept taps and the onboard keyboard.
 - No rumble; no Xbox music player (XMP) audio.
-- The pipeline cache store (`xe_pcs_*`) is not connected to the core; upstream keeps its own shader storage under the cache directory.
+- The pipeline cache store (`xe_pcs_*`) is not connected to the core; upstream keeps its own shader storage under `<noBackupFilesDir>/xenia`.
 - A guest thread that never reaches a safepoint keeps a pause request pending (the state stays RUNNING).
 - The JIT timebase constant derived with Wolfram (W1) is not applied.
 - One title per process: stopping a title that has started restarts the app's process.

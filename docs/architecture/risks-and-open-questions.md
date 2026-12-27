@@ -43,5 +43,5 @@ State of the items the code leaves open.
 | **R-12** | **One title per process.** The host cannot tear a title down in-process: `xe_host_stop` returns `XE_STATUS_RESTART_REQUIRED` once a guest has started and the app restarts its process. | Accepted; revisit a second emulation process if restart latency matters. |
 | **R-13** | **Pause can stay pending.** A guest thread that never reaches a safepoint keeps a pause request pending and the state stays RUNNING. | Open until a real title shows the case. |
 | **R-14** | **No touch controls, no rumble, no XMP audio.** A gamepad is required, also to answer guest dialogs (PRD `FR-INP-6` is not implemented). | Open. |
-| **R-15** | **Pipeline cache store not connected to the core.** `xe_pcs_*` is not called by the core; upstream keeps its own shader storage under the cache directory. | Open. |
+| **R-15** | **Pipeline cache store not connected to the core.** `xe_pcs_*` is not called by the core; upstream keeps its own shader storage under `<noBackupFilesDir>/xenia`. | Open. |
 | **R-16** | **JIT timebase constant derived with Wolfram (W1) is not applied.** See `wolfram-derivations.md`. | Open. |

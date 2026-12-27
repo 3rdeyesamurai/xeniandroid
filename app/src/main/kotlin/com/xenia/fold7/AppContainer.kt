@@ -76,7 +76,8 @@ class AppContainer(
     val runtimeLifecycle = RuntimeLifecycle(
         bridges.runtime,
         context.filesDir.absolutePath,
-        context.cacheDir.absolutePath,
+        // Not cacheDir: Android empties that while storage is low, and a title then recompiles every shader as it plays.
+        context.noBackupFilesDir.absolutePath,
         store,
         bridges.drivers,
         context.applicationInfo.nativeLibraryDir,
