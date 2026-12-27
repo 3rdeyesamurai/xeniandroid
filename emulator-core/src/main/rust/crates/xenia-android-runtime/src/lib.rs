@@ -2,7 +2,7 @@
 #![warn(clippy::all, clippy::pedantic)]
 
 use core::ffi::{c_char, c_void};
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
@@ -80,6 +80,8 @@ pub struct XeFrameMetrics {
     pub gmem_stores: u32,
     pub fbo_switches: u32,
     pub shader_compile_stalls: u32,
+    pub pipeline_cache_hits: u32,
+    pub pipeline_cache_lookups: u32,
     pub jit_cache_used_bytes: u64,
     pub jit_cache_cap_bytes: u64,
 }
@@ -99,7 +101,7 @@ pub struct XeSurfaceUpdate {
 
 #[derive(Debug)]
 struct RuntimeState {
-    _app_private_dir: String,
+    app_private_dir: String,
     _cache_dir: String,
     _active_driver_id: String,
     _tu_debug_sysmem: bool,
@@ -140,6 +142,7 @@ static HANDLE_HANDED_OUT: AtomicBool = AtomicBool::new(false);
 static SYSTEM_VK_HANDLE: AtomicUsize = AtomicUsize::new(0);
 static SYSTEM_VK_OPEN_LOCK: Mutex<()> = Mutex::new(());
 static CACHE_SAVE_SCHEDULE: cache_save::PeriodicSchedule = cache_save::PeriodicSchedule::new();
+static LAST_AUDIO_UNDERRUNS: AtomicU64 = AtomicU64::new(0);
 /// `VK_DRIVER_ID_MESA_TURNIP`.
 const VK_DRIVER_ID_MESA_TURNIP: u32 = 18;
 
@@ -147,6 +150,34 @@ const VK_DRIVER_ID_MESA_TURNIP: u32 = 18;
 #[allow(clippy::cast_possible_truncation)]
 fn monotonic_ns() -> u64 {
     CLOCK_ANCHOR.get_or_init(Instant::now).elapsed().as_nanos() as u64
+}
+
+/// Underruns since the previous HUD sample. Zero when the audio engine is not up yet.
+fn audio_underrun_delta() -> u16 {
+    let mut stats = XeAudioStats::default();
+    let rc = audio_pipeline::xe_audio_get_stats(&raw mut stats);
+    if rc != XeStatus::Ok as i32 {
+        return 0;
+    }
+    telemetry_ring::global_ring().note_audio_live();
+    let prev = LAST_AUDIO_UNDERRUNS.swap(stats.underrun_count, Ordering::Relaxed);
+    u16::try_from(
+        stats
+            .underrun_count
+            .saturating_sub(prev)
+            .min(u64::from(u16::MAX)),
+    )
+    .unwrap_or(u16::MAX)
+}
+
+fn pipeline_hit_permille(hits: u32, lookups: u32) -> u16 {
+    telemetry_ring::global_ring().note_pipeline_window(hits, lookups);
+    if lookups == 0 {
+        0
+    } else {
+        let capped = hits.min(lookups);
+        u16::try_from((u64::from(capped) * 1000) / u64::from(lookups)).unwrap_or(1000)
+    }
 }
 
 fn set_last_error(msg: &str) {
@@ -306,7 +337,7 @@ pub extern "C" fn xe_rt_init(
     let _ = monotonic_ns();
 
     *guard = Some(RuntimeState {
-        _app_private_dir: app_dir.to_owned(),
+        app_private_dir: app_dir.to_owned(),
         _cache_dir: cache_dir.to_owned(),
         _active_driver_id: driver_id.to_owned(),
         _tu_debug_sysmem: sysmem,
@@ -328,6 +359,10 @@ pub extern "C" fn xe_rt_init(
     // The host call runs without the runtime lock.
     let rc = host::start(&storage_root, &cache_root);
     if rc == XeStatus::Ok as i32 || rc == XeStatus::CoreNotLinked as i32 {
+        // The selected driver is opened right after init. The in-memory registry starts empty
+        // each process, so load `<filesDir>/drivers` now; otherwise that open reports an
+        // installed driver as "not installed" and rolls the selection back.
+        load_driver_registry();
         return XeStatus::Ok as i32;
     }
     set_last_error(&describe_host_failure(rc, "start"));
@@ -664,6 +699,7 @@ pub extern "C" fn xe_rt_on_frame_presented(
     }
     // SAFETY: metrics was checked non-null.
     let m = unsafe { *metrics };
+    thread_bins::note_shader_compile_stalls(m.shader_compile_stalls);
     // The host reports window averages about twice a second, so the clock is the monotonic
     // wall time, not a sum of frame times: the governor's 30 s dwell keeps real time.
     let now_ns = monotonic_ns();
@@ -693,10 +729,13 @@ pub extern "C" fn xe_rt_on_frame_presented(
         gmem_stores: m.gmem_stores.min(u32::from(u16::MAX)) as u16,
         fbo_switches: m.fbo_switches.min(u32::from(u16::MAX)) as u16,
         shader_stalls: m.shader_compile_stalls.min(u32::from(u16::MAX)) as u16,
-        audio_underruns_delta: 0,
+        audio_underruns_delta: audio_underrun_delta(),
         io_read_stalls_delta: 0,
         jit_cache_used_kib: (m.jit_cache_used_bytes / 1024).min(u64::from(u32::MAX)) as u32,
-        pipeline_cache_hit_permille: 0,
+        pipeline_cache_hit_permille: pipeline_hit_permille(
+            m.pipeline_cache_hits,
+            m.pipeline_cache_lookups,
+        ),
         adpf_target_fps: target.target_fps.min(u32::from(u8::MAX)) as u8,
         flags,
         _reserved: [0; 12],
@@ -879,6 +918,7 @@ pub extern "C" fn xe_driver_list(
     if out_len.is_null() || (buf_cap > 0 && out_json_buf.is_null()) {
         return XeStatus::InvalidArg as i32;
     }
+    load_driver_registry();
     let Ok(guard) = turnip_loader::global_driver_manager().read() else {
         return XeStatus::InternalError as i32;
     };
@@ -1060,6 +1100,7 @@ pub extern "C" fn xe_driver_select(driver_id_utf8: *const u8, driver_id_len: usi
     let Some(id) = read_utf8_arg(driver_id_utf8, driver_id_len) else {
         return XeStatus::InvalidArg as i32;
     };
+    load_driver_registry();
     let Ok(mut guard) = turnip_loader::global_driver_manager().write() else {
         return XeStatus::InternalError as i32;
     };
@@ -1076,6 +1117,7 @@ pub extern "C" fn xe_driver_delete(driver_id_utf8: *const u8, driver_id_len: usi
         return XeStatus::InvalidArg as i32;
     };
     turnip_loader::clear_load_error();
+    load_driver_registry();
     let Ok(mut guard) = turnip_loader::global_driver_manager().write() else {
         return XeStatus::InternalError as i32;
     };
@@ -1108,6 +1150,7 @@ pub extern "C" fn xe_turnip_open_vulkan(
         .filter(|s| !s.is_empty())
         .map(Path::new);
     turnip_loader::clear_load_error();
+    load_driver_registry();
     let Ok(mut open_custom) = OPEN_CUSTOM.lock() else {
         return XeStatus::InternalError as i32;
     };
@@ -1178,6 +1221,23 @@ pub extern "C" fn xe_turnip_open_vulkan(
 
 const LOADER_IN_USE_REASON: &str =
     "a Vulkan loader is already in use in this process; restart the app to change drivers";
+
+/// Loads `<app private dir>/drivers/.driver-registry.json` into the process-wide manager.
+/// No-op until `xe_rt_init` has stored the app directory. Safe to call more than once.
+fn load_driver_registry() {
+    let root = {
+        let Ok(guard) = rt_slot().read() else {
+            return;
+        };
+        let Some(state) = guard.as_ref() else {
+            return;
+        };
+        Path::new(&state.app_private_dir).join("drivers")
+    };
+    if let Ok(mut guard) = turnip_loader::global_driver_manager().write() {
+        guard.ensure_loaded_from_root(&root);
+    }
+}
 
 /// `debug.xf7.custom_driver`; a test may stand in for it.
 fn custom_driver_property() -> Option<String> {
@@ -2147,6 +2207,8 @@ mod tests {
             gmem_stores: 2,
             fbo_switches: 4,
             shader_compile_stalls: 0,
+            pipeline_cache_hits: 0,
+            pipeline_cache_lookups: 0,
             jit_cache_used_bytes: 16 * 1024 * 1024,
             jit_cache_cap_bytes: 256 * 1024 * 1024,
         };
@@ -2210,6 +2272,73 @@ mod tests {
             "{}",
             last_error_text()
         );
+    }
+
+    #[test]
+    fn init_loads_an_installed_driver_before_it_is_opened() {
+        let _serial = RT_TEST_LOCK.lock().expect("test lock");
+        if rt_slot().read().expect("lock").is_some() {
+            assert_eq!(xe_rt_shutdown(), XeStatus::Ok as i32);
+        }
+        *turnip_loader::global_driver_manager()
+            .write()
+            .expect("manager") = turnip_loader::DriverManager::new();
+
+        let (app, cache) = scratch_dirs("registry_load");
+        let drivers = Path::new(&app).join("drivers");
+        let library = drivers.join("installed").join("vulkan.ad08xx.so");
+        std::fs::create_dir_all(library.parent().expect("dir")).expect("mkdir");
+        std::fs::write(&library, b"\x7fELF").expect("library");
+        std::fs::write(
+            drivers.join(".driver-registry.json"),
+            "{\n  \"active_driver_id\": \"installed\",\n  \"last_known_good_id\": \"\",\n  \"drivers\": [\n    {\"driver_id\":\"installed\",\"display_name\":\"installed\",\"sha256\":\"\",\"mesa_commit\":\"\",\"library\":\"vulkan.ad08xx.so\",\"library_sha256\":\"\",\"status\":\"unverified\",\"bundled\":false}\n  ]\n}\n",
+        )
+        .expect("registry");
+
+        let drv = b"";
+        assert_eq!(
+            xe_rt_init(
+                app.as_ptr(),
+                app.len(),
+                cache.as_ptr(),
+                cache.len(),
+                drv.as_ptr(),
+                drv.len(),
+                0
+            ),
+            XeStatus::Ok as i32
+        );
+
+        let mut buf = [0u8; 2048];
+        let mut len = 0usize;
+        assert_eq!(
+            xe_driver_list(buf.as_mut_ptr(), buf.len(), &raw mut len),
+            XeStatus::Ok as i32
+        );
+        let listed = String::from_utf8(buf[..len].to_vec()).expect("json");
+        assert!(listed.contains("\"driver_id\":\"installed\""), "{listed}");
+
+        let id = "installed";
+        let mut handle: *mut c_void = core::ptr::null_mut();
+        let rc = xe_turnip_open_vulkan(
+            id.as_ptr(),
+            id.len(),
+            core::ptr::null(),
+            0,
+            0,
+            &raw mut handle,
+        );
+        assert_ne!(rc, XeStatus::Ok as i32);
+        assert!(handle.is_null());
+        let reason = last_error_text();
+        assert!(
+            !reason.contains("is not installed"),
+            "installed driver was not loaded from disk: {reason}"
+        );
+        assert!(reason.contains("imported by an older version"), "{reason}");
+
+        assert_eq!(xe_rt_shutdown(), XeStatus::Ok as i32);
+        let _ = std::fs::remove_dir_all(Path::new(&app).parent().expect("base"));
     }
 
     #[test]

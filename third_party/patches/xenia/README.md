@@ -2,13 +2,13 @@
 
 Minimal numbered patches applied on top of `has207/xenia-edge @ 8f8d7a3c70a388715e58161fdddbc98f921d0b8a` (`NFR-17`).
 Applied in file-name order to a clean checkout of that commit, the queue gives tree
-`ea4a000de72911066c5b67bf9bdd1df5addb5cc8`. Check it without touching a working tree:
+`df4a0066c1716a5be62b0a171cabec86383ece79`. Check it without touching a working tree:
 
 ```bash
 export GIT_INDEX_FILE="$(mktemp -u)"
 git read-tree 8f8d7a3c70a388715e58161fdddbc98f921d0b8a
 for p in /path/to/third_party/patches/xenia/p*.patch; do git apply --cached "$p"; done
-git write-tree   # ea4a000de72911066c5b67bf9bdd1df5addb5cc8
+git write-tree   # df4a0066c1716a5be62b0a171cabec86383ece79
 ```
 
 Patch numbers are stable identifiers that code and docs refer to, so they are never reused.
@@ -36,3 +36,5 @@ There is no P8: audio output is the host's `RustAudioDriver`
 | P18 | `p18-android-log-writer-blocks.patch` | `src/xenia/base/logging.cc` | M4 | The log writer waits with the blocking strategy on Android, as the timer queue already does off Windows. The spinning strategy never blocks: an idle writer makes 19 `sched_yield` calls and then sleeps 1 ms, forever, also while the title is paused. On the phone the writer's kernel time went from 4.1% of a core to none recorded. |
 | P19 | `p19-android-present-mode-fifo.patch` | `src/xenia/ui/vulkan/vulkan_presenter.cc` | M5 | `vulkan_allow_present_mode_immediate`, `vulkan_allow_present_mode_mailbox` and `vulkan_allow_present_mode_fifo_relaxed` default to false on Android, so the swapchain uses `VK_PRESENT_MODE_FIFO_KHR`; the cvars still opt back in. FIFO never tears or drops a finished frame, and a 60 Hz title can present on every second refresh of a 120 Hz panel, but each queued image waits for its vertical sync, so input-to-display latency is higher than with immediate or mailbox. `minImageCount` stays `max(3, minImageCount of the surface)`, capped at the surface's `maxImageCount` (unchanged upstream). The 120 Hz cadence effect is unverified on device. |
 | P20 | `p20-vulkan-save-pipeline-cache.patch` | `src/xenia/gpu/command_processor.h`, `src/xenia/gpu/vulkan/vulkan_command_processor.h`, `vulkan_pipeline_cache.{h,cc}` | M5 | `CommandProcessor::SaveDriverPipelineCache()` (any thread; the Vulkan override calls the new `VulkanPipelineCache::SaveVkPipelineCache()`), so the host can write the driver's pipeline cache while a title runs: the app ends a title by killing the process, so `ShutdownShaderStorage`, the only place upstream wrote it, never ran (ADR-0013 decision 6). The write is atomic (`<path>.tmp`, `fflush`, `fsync`, rename, then a best-effort `fsync` of the directory; the temporary file is deleted on failure), is skipped when both the size and the XXH3 of the cache data match the last write in the session, logs paths only through `xe::strip_pii`, and takes a new mutex that also guards every replacement or destruction of the cache and its path. The file is `<TITLEID>.<driverID 2 hex>-<driverVersion 8 hex>.vk.bin`, so two drivers never overwrite each other's cache. The cache stays created without `VK_PIPELINE_CACHE_CREATE_EXTERNALLY_SYNCHRONIZED_BIT`, so it is read while pipeline-creation threads use it. Whether the next launch on the phone loads the saved cache is unverified on device. |
+| P21 | `p21-vulkan-gpu-telemetry-counters.patch` | `src/xenia/gpu/command_processor.h`, `src/xenia/gpu/vulkan/vulkan_command_processor.h`, `vulkan_pipeline_cache.{h,cc}` | M5 | Counts pipeline lookups, cache hits and draw/submission waits on shader translation or pipeline creation, and exposes the session totals through `CommandProcessor::ReadGpuTelemetryCounters` so the Android HUD can show shader stalls and pipeline cache hit rate. |
+| P22 | `p22-vulkan-max-storage-buffer-range.patch` | `src/xenia/gpu/vulkan/vulkan_texture_cache.cc`, `vulkan_render_target_cache.cc` | M5 | Keep texture-load and resolve storage-buffer descriptors legal when `maxStorageBufferRange` is below the 512 MiB shared-memory size: align offsets, clamp ranges, split oversized binds, and make `guest_offset` / `dest_base` relative to the bound window. The persistent 512 MiB set is unchanged when the limit allows it. |

@@ -56,6 +56,20 @@ class NativeHudSnapshotParserTest {
     }
 
     @Test
+    fun reportedHudCountersAreShownFromTheCompactSnapshot() {
+        val doc = realDoc.dropLast(1) +
+            ",\"shader_compile_stalls_total\":4,\"pipeline_cache_hit_rate\":0.9750,\"audio_underruns_total\":1}"
+        val s = ok(doc, physical = true)
+        assertEquals(4L, s.shaderCompileStallsTotal)
+        assertEquals(0.975f, s.pipelineCacheHitRate!!, 0.0001f)
+        assertEquals(1L, s.audioUnderrunsTotal)
+        val details = HudModel.from(s, null, DriverBadgeKind.Verified).details.associate { it.label to it.value }
+        assertEquals("4", details["Shader stalls"])
+        assertEquals("97.5%", details["Pipeline cache hit"])
+        assertEquals("1", details["Audio underruns"])
+    }
+
+    @Test
     fun unreportedStatsShowNotAvailableNeverZero() {
         val model = HudModel.from(ok(realDoc, true), null, DriverBadgeKind.Verified)
         val details = model.details.associate { it.label to it.value }

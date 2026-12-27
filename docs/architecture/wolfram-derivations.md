@@ -2,7 +2,8 @@
 
 The constants below were derived with the Wolfram Language evaluator. W1 to W9 use documented or
 assumed inputs and no device. W10 to W13 use samples taken on one Galaxy Z Fold 7 (`SM-F966U`) while
-it ran one title in one scene. A value marked **est.** depends on an input that was assumed or taken
+it ran one title in one scene. W14 to W20 are models for ADR-0014: they reuse those capacities and
+W10 work units, plus an owner-named 4.47 GHz clock that is not a repo measurement. A value marked **est.** depends on an input that was assumed or taken
 from a vendor table (memory bandwidth, GPU frame time, a thermal time constant, the counter
 frequency, the cost of a system call, the current a core draws) and is not a measurement. Where a
 result is applied, the table names the file that holds it; where it is not, it says why.
@@ -23,6 +24,13 @@ result is applied, the table names the file that holds it; where it is not, it s
 | W11 | Which threads should have the fast cores, when a cluster's clock is the lowest step that serves its busiest core and each step is priced with the phone's power profile (**est.**: the vendor table from `dumpsys batterystats --power-profile`) | The graphics command thread is in no cheapest fast-core set: for 21 to 135 units of work it is 10 to 63 mA cheaper on the slower cores. At 80% target utilisation only the busiest guest thread belongs on the fast cores (539 to 567 mA); at 90% and 100% that placement and everything on the slower cores are within 5%. For the sampled state the model gives 502 mA as sampled (the graphics thread and its kernel time on a fast core) and 316 mA if all of that kernel time were waiting that can be removed and the rest ran on the slower cores. The second figure bounds the saving and does not predict it: in the scene where the wait loop was counted, the kernel time is driver work (`m4-verification.md`) | The service bin in `emulator-core/src/main/rust/crates/xenia-android-runtime/src/thread_bins.rs`; guest processor threads keep every core |
 | W12 | How long an idle thread should spin before it blocks (the ski-rental bound: spin for the cost of one block and wake) | A block and wake costs about 12.5 us (**est.**: three system calls at 2.16 us, the log writer's sampled kernel time divided by its call rate, and two context switches at 3 us). At about 60 ns a loop (**est.**) that is 208 loops; 200 is used | `spin_loops` in patch P17 (`third_party/patches/xenia/README.md`) |
 | W13 | When a bound service thread is released to every core, and when it is bound again | Over 2.3 s windows of a 210 s sample the busiest guest thread is never below 774 per mille of its core (standard deviation 25) and the other guest threads never above 363 (standard deviation 8). Release at 774 less two deviations: 720. A calm load is at most 363 plus three deviations: 387. A load that reads 720 on a slower core reads as little as 538 on a fast core (765/1024 at equal top clocks), so a released thread is bound again at the midpoint of 538 and 387: 460, which is 3.1 deviations from the first and 9 from the second | `RELEASE_BUSY_PERMILLE` and `REBIND_BUSY_PERMILLE` in `thread_bins.rs` |
+| W14 | Masks from the recorded Fold 7 capacities `[765 x6, 1024 x2]` (model: bit arithmetic, not a placement measurement) | `all = 0xFF`, `slow = 0x3F`, `fast = 0xC0`. Two-prime capacity 2048; slow-cluster capacity 4590; all-core capacity 6638. Production code still derives masks from live `cpu_capacity` and must not hardcode `0xC0` or cores 6-7 | ADR-0014; `core_masks` in `thread_bins.rs` (fast mask to be computed) |
+| W15 | Capacity-ratio clocks and guest share of the prime cluster at top clocks (model). 4.47 GHz is an owner-named input, not a repo measurement | Slow-cluster clock at the capacity ratio `4.47 * 765/1024 = 3.339` GHz. W10 guest work 1041 / 2048 = 50.8% of the prime cluster at top clocks | ADR-0014 honest scope; not applied as a clock setpoint |
+| W16 | All-guest exclusive pin onto the two primes if those cores ran at 1017/4470 of the named top (model; 1017 MHz is the recorded Throttled cap in `m4-verification.md` 8.5, the 4.47 GHz top is named) | Prime-mask capacity `2048 * 1017/4470 ≈ 466`. All-guest exclusive utilisation `1041/466 ≈ 2.23`. Overflow is required. Hard exclusive pin of every guest thread is rejected | ADR-0014 alternative "hard exclusive pin" |
+| W17 | Surgical pin: busiest guest on the primes at top clocks (model on W10) | 553 / 1024 = 0.540 of one prime; 553 / 2048 = 0.270 of the prime mask | ADR-0014 preferred-guest Cool mask |
+| W18 | Whether Cool overflow may reuse W13 release 720 (model on the recorded 8.2 busy share) | Recorded busiest guest 973 permille; `973 >= 720`. Reusing 720 as Cool cannot-fit would overflow immediately in that scene. Cool overflow stays: Warm/Throttled, affinity failure, empty online intersection, kill switch, degraded governor. No third busy pair | ADR-0014 decision 4; no new `*_BUSY_PERMILLE` for the preferred guest |
+| W19 | Light other guest threads on the slow cluster at top clocks (model on W10) | Other-guest work 488 / slow capacity 4590 ≈ 0.106. W10 other guest threads were 45 to 163 | ADR-0014 other-`Guest CPU*` Cool mask `slow` |
+| W20 | P17 spin window against W12 block/wake (**est.** inputs of W12) | 200 loops * 60 ns = 12 µs, against 12.5 µs block and wake (0.96 of that cost). Confirms W12; does not change `spin_loops` | `spin_loops` in patch P17; ADR-0014 decision 6 |
 
 ## What these do and do not show
 
@@ -32,6 +40,10 @@ result is applied, the table names the file that holds it; where it is not, it s
   models a Turnip-style tiler.
 - W10 to W13 are fits to one title in one scene on one phone. They justify the defaults in
   `thread_bins.rs` and patch P17 and say nothing about another title. W11's currents come from the
-  vendor's power table, not from a meter.
+  vendor's power table, not from a meter. ADR-0014 amends W11's placement of guest threads: only
+  the busiest `Guest CPU*` is preferred on the fast cores while Cool.
+- W14 to W20 are models for ADR-0014. They are not device measurements. W15 and W16 use the
+  owner-named 4.47 GHz figure, which this repository has not measured. W16's 1017 MHz is the
+  recorded clock cap from one phone session, reused as a model input.
 - None of them is a framerate measurement. `docs/architecture/m4-verification.md` lists what was run,
   including what the thread bins and the wait changes did on the phone.

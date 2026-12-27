@@ -1,0 +1,12 @@
+# Per-title profile: Bulletstorm (title ID 454108EF).
+# Copied to <filesDir>/xenia/config/454108EF.config.toml; its keys override the base profile
+# for this title only, and keys it omits keep the base value.
+# Fold 7 run on 2026-12-25 with these keys loaded: intro movies presented about 20-24 FPS,
+# then after BSStart_lighting the PRESS START screen presented 51 guest frames in 120 s
+# (0.43 FPS). The same stall was already present on the base profile. These keys did not
+# restore menu speed.
+
+[GPU]
+# Same pair as Prototype. Loaded on device; the post-intro stall remained.
+occlusion_query = "fast"
+framerate_limit = 30

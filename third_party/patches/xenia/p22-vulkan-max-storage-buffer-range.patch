@@ -1,0 +1,1516 @@
+diff --git a/src/xenia/gpu/vulkan/vulkan_render_target_cache.cc b/src/xenia/gpu/vulkan/vulkan_render_target_cache.cc
+index 56252bc..765d254 100644
+--- a/src/xenia/gpu/vulkan/vulkan_render_target_cache.cc
++++ b/src/xenia/gpu/vulkan/vulkan_render_target_cache.cc
+@@ -9,6 +9,7 @@
+
+ #include "xenia/gpu/vulkan/vulkan_render_target_cache.h"
+
++#include <algorithm>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstring>
+@@ -38,6 +39,54 @@ namespace xe {
+ namespace gpu {
+ namespace vulkan {
+
++namespace {
++
++void LogMaxStorageBufferRangeExceededOnce(const char* what, VkDeviceSize range,
++                                          uint32_t limit) {
++  static bool logged = false;
++  if (!logged) {
++    logged = true;
++    XELOGW(
++        "VulkanRenderTargetCache: {} storage buffer range {} exceeds "
++        "maxStorageBufferRange {}",
++        what, range, limit);
++  }
++}
++
++bool MakeStorageBufferWindow(VkDeviceSize buffer_size,
++                             VkDeviceSize needed_start, VkDeviceSize needed_end,
++                             VkDeviceSize offset_alignment, uint32_t max_range,
++                             VkDescriptorBufferInfo& info_out) {
++  if (!buffer_size || needed_end <= needed_start ||
++      needed_start >= buffer_size) {
++    return false;
++  }
++  needed_end = std::min(needed_end, buffer_size);
++  if (!offset_alignment) {
++    offset_alignment = 1;
++  }
++  VkDeviceSize aligned_offset =
++      needed_start - (needed_start % offset_alignment);
++  VkDeviceSize range = needed_end - aligned_offset;
++  if (!range) {
++    return false;
++  }
++  if (range > VkDeviceSize(max_range)) {
++    LogMaxStorageBufferRangeExceededOnce("resolve dest", range, max_range);
++    return false;
++  }
++  VkDeviceSize padded_range = xe::align(range, VkDeviceSize(16));
++  if (padded_range <= VkDeviceSize(max_range) &&
++      aligned_offset + padded_range <= buffer_size) {
++    range = padded_range;
++  }
++  info_out.offset = aligned_offset;
++  info_out.range = range;
++  return true;
++}
++
++}  // namespace
++
+ // Generated with `xb buildshaders`.
+ namespace shaders {
+ #include "xenia/gpu/shaders/bytecode/vulkan_spirv/host_depth_store_1xmsaa_cs.h"
+@@ -1216,12 +1265,21 @@ bool VulkanRenderTargetCache::Resolve(
+             texture_cache.shared_memory_persistent_descriptor_set() !=
+                 VK_NULL_HANDLE &&
+             !copy_dest_scaled;
++        const VkDeviceSize storage_offset_alignment =
++            vulkan_device->properties().minStorageBufferOffsetAlignment;
++        const uint32_t max_storage_buffer_range =
++            vulkan_device->properties().maxStorageBufferRange;
+         VkDescriptorSet descriptor_set_dest =
+             use_persistent_dest
+                 ? texture_cache.shared_memory_persistent_descriptor_set()
+                 : command_processor_.AllocateSingleTransientDescriptor(
+                       VulkanCommandProcessor::SingleTransientDescriptorLayout ::
+                           kStorageBuffer);
++        if (descriptor_set_dest == VK_NULL_HANDLE) {
++          XELOGE(
++              "VulkanRenderTargetCache: Failed to allocate a resolve "
++              "destination descriptor set");
++        }
+         if (descriptor_set_dest != VK_NULL_HANDLE) {
+           // Write the destination descriptor.
+           VkDescriptorBufferInfo write_descriptor_set_dest_buffer_info;
+@@ -1279,12 +1337,33 @@ bool VulkanRenderTargetCache::Resolve(
+               uint64_t buffer_relative_offset =
+                   scaled_offset -
+                   texture_cache.GetCurrentScaledResolveBufferBaseOffset();
+-
++              VkDeviceSize scaled_range =
++                  VkDeviceSize(dest_length) * draw_resolution_scale_area;
++              VkDeviceSize scaled_buffer_size =
++                  buffer_relative_offset + scaled_range;
++              const VulkanTextureCache::ScaledResolveBuffer* scaled_info =
++                  texture_cache.GetScaledResolveBufferInfo(
++                      texture_cache.GetScaledResolveCurrentBufferIndex());
++              if (scaled_info && scaled_info->size) {
++                scaled_buffer_size = scaled_info->size;
++              }
+               write_descriptor_set_dest_buffer_info.buffer = scaled_buffer;
+-              write_descriptor_set_dest_buffer_info.offset =
+-                  buffer_relative_offset;
+-              write_descriptor_set_dest_buffer_info.range =
+-                  dest_length * draw_resolution_scale_area;
++              // Scaled copy shaders have no dest_base, so the window must
++              // start at the destination. If that offset is unaligned or the
++              // scaled span exceeds maxStorageBufferRange, drop to unscaled.
++              if ((buffer_relative_offset % storage_offset_alignment) != 0 ||
++                  scaled_range > VkDeviceSize(max_storage_buffer_range) ||
++                  !MakeStorageBufferWindow(
++                      scaled_buffer_size, buffer_relative_offset,
++                      buffer_relative_offset + scaled_range,
++                      storage_offset_alignment, max_storage_buffer_range,
++                      write_descriptor_set_dest_buffer_info) ||
++                  write_descriptor_set_dest_buffer_info.offset !=
++                      buffer_relative_offset) {
++                scaled_buffer_ready = false;
++              } else {
++                write_descriptor_set_dest_buffer_info.buffer = scaled_buffer;
++              }
+             }
+           }
+
+@@ -1298,14 +1377,40 @@ bool VulkanRenderTargetCache::Resolve(
+             }
+             write_descriptor_set_dest_buffer_info.buffer =
+                 shared_memory.buffer();
+-            write_descriptor_set_dest_buffer_info.offset =
+-                resolve_info.copy_dest_base;
+-            write_descriptor_set_dest_buffer_info.range =
+-                resolve_info.copy_dest_extent_start -
+-                resolve_info.copy_dest_base +
++            VkDeviceSize dest_needed_start = resolve_info.copy_dest_base;
++            VkDeviceSize dest_needed_end =
++                VkDeviceSize(resolve_info.copy_dest_extent_start) +
+                 resolve_info.copy_dest_extent_length;
++            if (!MakeStorageBufferWindow(
++                    SharedMemory::kBufferSize, dest_needed_start,
++                    dest_needed_end, storage_offset_alignment,
++                    max_storage_buffer_range,
++                    write_descriptor_set_dest_buffer_info)) {
++              // The full tiled span does not fit in one descriptor. Bind a
++              // window covering as much as the limit allows; the dispatch
++              // below splits the resolve into bands that do fit.
++              VkDeviceSize dest_aligned_start = dest_needed_start;
++              if (storage_offset_alignment) {
++                dest_aligned_start -=
++                    dest_needed_start % storage_offset_alignment;
++              }
++              VkDeviceSize split_end = std::min(
++                  dest_needed_end,
++                  dest_aligned_start + VkDeviceSize(max_storage_buffer_range));
++              if (!MakeStorageBufferWindow(
++                      SharedMemory::kBufferSize, dest_needed_start, split_end,
++                      storage_offset_alignment, max_storage_buffer_range,
++                      write_descriptor_set_dest_buffer_info)) {
++                XELOGE(
++                    "VulkanRenderTargetCache: Failed to bind a legal resolve "
++                    "destination range");
++                descriptor_set_dest = VK_NULL_HANDLE;
++              }
++            }
++            write_descriptor_set_dest_buffer_info.buffer =
++                shared_memory.buffer();
+           }
+-          if (!use_persistent_dest) {
++          if (descriptor_set_dest != VK_NULL_HANDLE && !use_persistent_dest) {
+             VkWriteDescriptorSet write_descriptor_set_dest;
+             write_descriptor_set_dest.sType =
+                 VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+@@ -1324,101 +1429,356 @@ bool VulkanRenderTargetCache::Resolve(
+                                        nullptr);
+           }
+
+-          // Submit the resolve.
+-          if (!scaled_buffer_ready) {
+-            // Regular unscaled - transition shared memory for write
+-            shared_memory.Use(VulkanSharedMemory::Usage::kComputeWrite,
+-                              std::pair<uint32_t, uint32_t>(
+-                                  resolve_info.copy_dest_extent_start,
+-                                  resolve_info.copy_dest_extent_length));
+-          } else {
+-            // Scaled - the buffer goes from compute shader read (texture
+-            // loading) to compute shader write. Pushed rather than recorded
+-            // directly so SubmitBarriers ends the render pass around it.
+-            VkBuffer scaled_buffer =
+-                texture_cache.GetCurrentScaledResolveBuffer();
+-            if (scaled_buffer != VK_NULL_HANDLE) {
+-              command_processor_.PushBufferMemoryBarrier(
+-                  scaled_buffer, 0, VK_WHOLE_SIZE,
+-                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+-                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+-                  VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
++          if (descriptor_set_dest != VK_NULL_HANDLE) {
++            // Submit the resolve.
++            if (!scaled_buffer_ready) {
++              // Regular unscaled - transition shared memory for write
++              shared_memory.Use(VulkanSharedMemory::Usage::kComputeWrite,
++                                std::pair<uint32_t, uint32_t>(
++                                    resolve_info.copy_dest_extent_start,
++                                    resolve_info.copy_dest_extent_length));
++            } else {
++              // Scaled - the buffer goes from compute shader read (texture
++              // loading) to compute shader write. Pushed rather than recorded
++              // directly so SubmitBarriers ends the render pass around it.
++              VkBuffer scaled_buffer =
++                  texture_cache.GetCurrentScaledResolveBuffer();
++              if (scaled_buffer != VK_NULL_HANDLE) {
++                command_processor_.PushBufferMemoryBarrier(
++                    scaled_buffer, 0, VK_WHOLE_SIZE,
++                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++                    VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
++              }
+             }
+-          }
+-          UseEdramBuffer(EdramBufferUsage::kComputeRead);
+-          // Fully native resolves use the unscaled shader variant with the
+-          // full push constant layout.
+-          VkPipelineLayout copy_pipeline_layout =
+-              copy_native ? resolve_copy_native_pipeline_layout_
+-                          : resolve_copy_pipeline_layout_;
+-          command_processor_.BindExternalComputePipeline(
+-              copy_native ? resolve_copy_native_pipelines_[size_t(copy_shader)]
+-                          : resolve_copy_pipelines_[size_t(copy_shader)]);
+-          VkDescriptorSet descriptor_sets[kResolveCopyDescriptorSetCount] = {};
+-          descriptor_sets[kResolveCopyDescriptorSetEdram] =
+-              edram_storage_buffer_descriptor_set_;
+-          descriptor_sets[kResolveCopyDescriptorSetDest] = descriptor_set_dest;
+-          command_buffer.CmdVkBindDescriptorSets(
+-              VK_PIPELINE_BIND_POINT_COMPUTE, copy_pipeline_layout, 0,
+-              uint32_t(xe::countof(descriptor_sets)), descriptor_sets, 0,
+-              nullptr);
+-          if (copy_dest_scaled) {
+-            command_buffer.CmdVkPushConstants(
+-                copy_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+-                sizeof(copy_shader_constants.dest_relative),
+-                &copy_shader_constants.dest_relative);
+-          } else {
+-            // TODO(Triang3l): Multiple shared memory bindings in case of
+-            // splitting due to maxStorageBufferRange overflow.
+-            if (!use_persistent_dest) {
+-              // The descriptor is offset to the destination, so make dest_base
+-              // relative to it. With the whole buffer bound persistently,
+-              // dest_base stays the absolute byte offset.
+-              copy_shader_constants.dest_base -=
+-                  uint32_t(write_descriptor_set_dest_buffer_info.offset);
++            UseEdramBuffer(EdramBufferUsage::kComputeRead);
++            // Fully native resolves use the unscaled shader variant with the
++            // full push constant layout.
++            VkPipelineLayout copy_pipeline_layout =
++                copy_native ? resolve_copy_native_pipeline_layout_
++                            : resolve_copy_pipeline_layout_;
++            command_processor_.BindExternalComputePipeline(
++                copy_native
++                    ? resolve_copy_native_pipelines_[size_t(copy_shader)]
++                    : resolve_copy_pipelines_[size_t(copy_shader)]);
++            VkDescriptorSet descriptor_sets[kResolveCopyDescriptorSetCount] =
++                {};
++            descriptor_sets[kResolveCopyDescriptorSetEdram] =
++                edram_storage_buffer_descriptor_set_;
++            descriptor_sets[kResolveCopyDescriptorSetDest] =
++                descriptor_set_dest;
++            command_buffer.CmdVkBindDescriptorSets(
++                VK_PIPELINE_BIND_POINT_COMPUTE, copy_pipeline_layout, 0,
++                uint32_t(xe::countof(descriptor_sets)), descriptor_sets, 0,
++                nullptr);
++
++            VkDeviceSize dest_needed_end =
++                VkDeviceSize(resolve_info.copy_dest_extent_start) +
++                resolve_info.copy_dest_extent_length;
++            VkDeviceSize dest_aligned_start = resolve_info.copy_dest_base;
++            if (storage_offset_alignment) {
++              dest_aligned_start -=
++                  dest_aligned_start % storage_offset_alignment;
+             }
+-            command_buffer.CmdVkPushConstants(
+-                copy_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+-                sizeof(copy_shader_constants), &copy_shader_constants);
+-          }
+-          command_processor_.SubmitBarriers(true);
+-          command_buffer.CmdVkDispatch(copy_group_count_x, copy_group_count_y,
+-                                       1);
+-
+-          // Make the scaled resolve buffer write visible to later reads.
+-          if (scaled_buffer_ready) {
+-            VkBuffer scaled_buffer =
+-                texture_cache.GetCurrentScaledResolveBuffer();
+-            if (scaled_buffer != VK_NULL_HANDLE) {
+-              command_processor_.PushBufferMemoryBarrier(
+-                  scaled_buffer, 0, VK_WHOLE_SIZE,
+-                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+-                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+-                  VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
++            VkDeviceSize dest_span = dest_needed_end - dest_aligned_start;
++            const bool dest_needs_split =
++                !use_persistent_dest && !scaled_buffer_ready &&
++                dest_span > VkDeviceSize(max_storage_buffer_range);
++            if (dest_needs_split) {
++              LogMaxStorageBufferRangeExceededOnce("resolve dest", dest_span,
++                                                   max_storage_buffer_range);
+             }
+-          }
+
+-          // Mark the range as scaled only if that's where the data actually
+-          // went.
+-          texture_cache.MarkRangeAsResolved(
+-              resolve_info.copy_dest_extent_start,
+-              resolve_info.copy_dest_extent_length, scaled_buffer_ready,
+-              draw_util::GetResolveDownscalePixelSizeLog2(
+-                  resolve_info.copy_dest_info));
+-          written_address_out = resolve_info.copy_dest_extent_start;
+-          written_length_out = resolve_info.copy_dest_extent_length;
+-          if (copy_dest_info_out) {
+-            // Normalized copy format (depth format for depth resolves) - the
+-            // texel size the readback downscale expects for the extent.
+-            *copy_dest_info_out = resolve_info.copy_dest_info;
+-          }
+-          if (written_scaled_out) {
+-            *written_scaled_out = scaled_buffer_ready;
++            auto dispatch_resolve_band =
++                [&](draw_util::ResolveInfo& band_info,
++                    draw_util::ResolveCopyShaderConstants& band_constants,
++                    uint32_t band_groups_x, uint32_t band_groups_y,
++                    bool bind_new_dest) -> bool {
++              if (bind_new_dest) {
++                VkDescriptorSet band_dest =
++                    command_processor_.AllocateSingleTransientDescriptor(
++                        VulkanCommandProcessor::
++                            SingleTransientDescriptorLayout ::kStorageBuffer);
++                if (band_dest == VK_NULL_HANDLE) {
++                  XELOGE(
++                      "VulkanRenderTargetCache: Failed to allocate a resolve "
++                      "destination descriptor set");
++                  return false;
++                }
++                VkDeviceSize band_needed_start = band_info.copy_dest_base;
++                VkDeviceSize band_needed_end =
++                    VkDeviceSize(band_info.copy_dest_extent_start) +
++                    band_info.copy_dest_extent_length;
++                if (!MakeStorageBufferWindow(
++                        SharedMemory::kBufferSize, band_needed_start,
++                        band_needed_end, storage_offset_alignment,
++                        max_storage_buffer_range,
++                        write_descriptor_set_dest_buffer_info)) {
++                  XELOGE(
++                      "VulkanRenderTargetCache: Failed to bind a legal resolve "
++                      "destination band");
++                  return false;
++                }
++                write_descriptor_set_dest_buffer_info.buffer =
++                    shared_memory.buffer();
++                VkWriteDescriptorSet band_write;
++                band_write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
++                band_write.pNext = nullptr;
++                band_write.dstSet = band_dest;
++                band_write.dstBinding = 0;
++                band_write.dstArrayElement = 0;
++                band_write.descriptorCount = 1;
++                band_write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
++                band_write.pImageInfo = nullptr;
++                band_write.pBufferInfo = &write_descriptor_set_dest_buffer_info;
++                band_write.pTexelBufferView = nullptr;
++                dfn.vkUpdateDescriptorSets(device, 1, &band_write, 0, nullptr);
++                descriptor_sets[kResolveCopyDescriptorSetDest] = band_dest;
++                command_buffer.CmdVkBindDescriptorSets(
++                    VK_PIPELINE_BIND_POINT_COMPUTE, copy_pipeline_layout, 0,
++                    uint32_t(xe::countof(descriptor_sets)), descriptor_sets, 0,
++                    nullptr);
++                band_constants.dest_base -=
++                    uint32_t(write_descriptor_set_dest_buffer_info.offset);
++              }
++              command_buffer.CmdVkPushConstants(
++                  copy_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
++                  sizeof(band_constants), &band_constants);
++              command_processor_.SubmitBarriers(true);
++              command_buffer.CmdVkDispatch(band_groups_x, band_groups_y, 1);
++              return true;
++            };
++
++            if (scaled_buffer_ready) {
++              command_buffer.CmdVkPushConstants(
++                  copy_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
++                  sizeof(copy_shader_constants.dest_relative),
++                  &copy_shader_constants.dest_relative);
++              command_processor_.SubmitBarriers(true);
++              command_buffer.CmdVkDispatch(copy_group_count_x,
++                                           copy_group_count_y, 1);
++            } else if (!dest_needs_split) {
++              if (!use_persistent_dest) {
++                // The descriptor is offset to the destination, so make
++                // dest_base relative to it. With the whole buffer bound
++                // persistently, dest_base stays the absolute byte offset.
++                copy_shader_constants.dest_base -=
++                    uint32_t(write_descriptor_set_dest_buffer_info.offset);
++              }
++              command_buffer.CmdVkPushConstants(
++                  copy_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
++                  sizeof(copy_shader_constants), &copy_shader_constants);
++              command_processor_.SubmitBarriers(true);
++              command_buffer.CmdVkDispatch(copy_group_count_x,
++                                           copy_group_count_y, 1);
++            } else {
++              const FormatInfo* dest_format_info =
++                  FormatInfo::Get(xenos::TextureFormat(
++                      resolve_info.copy_dest_info.copy_dest_format));
++              uint32_t bpp_log2 =
++                  xe::log2_floor(dest_format_info->bytes_per_block());
++              uint32_t dest_pitch =
++                  resolve_info.copy_dest_coordinate_info.pitch_aligned_div_32
++                  << 5;
++              uint32_t dest_height =
++                  resolve_info.copy_dest_coordinate_info.height_aligned_div_32
++                  << 5;
++              uint32_t dest_offset_x =
++                  resolve_info.copy_dest_coordinate_info.offset_x_div_8
++                  << xenos::kResolveAlignmentPixelsLog2;
++              uint32_t dest_offset_y =
++                  resolve_info.copy_dest_coordinate_info.offset_y_div_8
++                  << xenos::kResolveAlignmentPixelsLog2;
++              // Recover the texture origin and the aligned dest origin so band
++              // extents use the same absolute coordinates as GetResolveInfo.
++              uint32_t dest_addr_base =
++                  register_file()[XE_GPU_REG_RB_COPY_DEST_BASE];
++              if (!resolve_info.copy_dest_info.copy_dest_array) {
++                uint32_t dest_macro_tile_bytes_log2 =
++                    2 * xenos::kTextureTileWidthHeightLog2 + bpp_log2;
++                uint32_t dest_macro_phase =
++                    (dest_addr_base &
++                     (xenos::kTextureSubresourceAlignmentBytes - 1)) >>
++                    dest_macro_tile_bytes_log2;
++                dest_addr_base -= dest_macro_phase
++                                  << dest_macro_tile_bytes_log2;
++              }
++              uint32_t x_gran_log2 = xenos::GetTextureTiledXBaseGranularityLog2(
++                  bool(resolve_info.copy_dest_info.copy_dest_array), bpp_log2);
++              uint32_t y_gran_log2 = xenos::GetTextureTiledYBaseGranularityLog2(
++                  bool(resolve_info.copy_dest_info.copy_dest_array), bpp_log2);
++              uint32_t dest_base_x = 0;
++              uint32_t dest_base_y = 0;
++              bool dest_origin_found = false;
++              for (uint32_t y = 0; y < dest_height && !dest_origin_found;
++                   y += 1u << y_gran_log2) {
++                for (uint32_t x = 0; x < dest_pitch; x += 1u << x_gran_log2) {
++                  uint32_t tiled =
++                      resolve_info.copy_dest_info.copy_dest_array
++                          ? uint32_t(texture_address::Tiled3D(
++                                int32_t(x), int32_t(y), 0, dest_pitch,
++                                dest_height, bpp_log2))
++                          : texture_address::Tiled2D(int32_t(x), int32_t(y),
++                                                     dest_pitch, bpp_log2);
++                  if (dest_addr_base + tiled == resolve_info.copy_dest_base) {
++                    dest_base_x = x;
++                    dest_base_y = y;
++                    dest_origin_found = true;
++                    break;
++                  }
++                }
++              }
++              uint32_t dest_addr_x0 = dest_origin_found
++                                          ? dest_base_x + dest_offset_x
++                                          : dest_offset_x;
++              uint32_t dest_addr_y0 = dest_origin_found
++                                          ? dest_base_y + dest_offset_y
++                                          : dest_offset_y;
++              uint32_t dest_extent_origin = dest_origin_found
++                                                ? dest_addr_base
++                                                : resolve_info.copy_dest_base;
++              uint32_t resolve_height = resolve_info.height_div_8
++                                        << xenos::kResolveAlignmentPixelsLog2;
++              uint32_t scale_y = copy_native ? 1 : draw_resolution_scale_y();
++              uint32_t band_pixels = 128;
++              bool is_depth = resolve_info.IsCopyingDepth();
++              draw_util::ResolveEdramInfo& edram_info =
++                  is_depth ? resolve_info.depth_edram_info
++                           : resolve_info.color_edram_info;
++              uint32_t msaa_y_log2 =
++                  uint32_t(edram_info.msaa_samples >= xenos::MsaaSamples::k2X);
++              uint32_t tile_count =
++                  1u << resolve_info.coordinate_info.edram_tile_count_log2;
++              bool split_ok = true;
++              for (uint32_t band_y = 0; band_y < resolve_height && split_ok;
++                   band_y += band_pixels) {
++                uint32_t this_band =
++                    std::min(band_pixels, resolve_height - band_y);
++                draw_util::ResolveInfo band_info = resolve_info;
++                band_info.height_div_8 =
++                    this_band >> xenos::kResolveAlignmentPixelsLog2;
++                int32_t dest_delta;
++                if (resolve_info.copy_dest_info.copy_dest_array) {
++                  dest_delta =
++                      int32_t(texture_address::Tiled3D(
++                          int32_t(dest_addr_x0), int32_t(dest_addr_y0 + band_y),
++                          int32_t(resolve_info.copy_dest_info.copy_dest_slice),
++                          dest_pitch, dest_height, bpp_log2)) -
++                      int32_t(texture_address::Tiled3D(
++                          int32_t(dest_addr_x0), int32_t(dest_addr_y0),
++                          int32_t(resolve_info.copy_dest_info.copy_dest_slice),
++                          dest_pitch, dest_height, bpp_log2));
++                } else {
++                  dest_delta =
++                      texture_address::Tiled2D(int32_t(dest_addr_x0),
++                                               int32_t(dest_addr_y0 + band_y),
++                                               dest_pitch, bpp_log2) -
++                      texture_address::Tiled2D(int32_t(dest_addr_x0),
++                                               int32_t(dest_addr_y0),
++                                               dest_pitch, bpp_log2);
++                }
++                band_info.copy_dest_base =
++                    resolve_info.copy_dest_base + uint32_t(dest_delta);
++                uint32_t dest_width = resolve_info.coordinate_info.width_div_8
++                                      << xenos::kResolveAlignmentPixelsLog2;
++                if (resolve_info.copy_dest_info.copy_dest_array) {
++                  band_info.copy_dest_extent_start =
++                      dest_extent_origin +
++                      uint32_t(texture_util::GetTiledAddressLowerBound3D(
++                          dest_addr_x0, dest_addr_y0 + band_y,
++                          resolve_info.copy_dest_info.copy_dest_slice,
++                          dest_pitch, dest_height, bpp_log2));
++                  uint32_t extent_end =
++                      dest_extent_origin +
++                      uint32_t(texture_util::GetTiledAddressUpperBound3D(
++                          dest_addr_x0 + dest_width,
++                          dest_addr_y0 + band_y + this_band,
++                          resolve_info.copy_dest_info.copy_dest_slice + 1,
++                          dest_pitch, dest_height, bpp_log2));
++                  band_info.copy_dest_extent_length =
++                      extent_end - band_info.copy_dest_extent_start;
++                } else {
++                  band_info.copy_dest_extent_start =
++                      dest_extent_origin +
++                      texture_util::GetTiledAddressLowerBound2D(
++                          dest_addr_x0, dest_addr_y0 + band_y, dest_pitch,
++                          bpp_log2);
++                  uint32_t extent_end =
++                      dest_extent_origin +
++                      texture_util::GetTiledAddressUpperBound2D(
++                          dest_addr_x0 + dest_width,
++                          dest_addr_y0 + band_y + this_band, dest_pitch,
++                          bpp_log2);
++                  band_info.copy_dest_extent_length =
++                      extent_end - band_info.copy_dest_extent_start;
++                }
++                // Advance from the original base, not the previous band.
++                uint32_t original_base =
++                    is_depth ? resolve_info.depth_edram_info.base_tiles
++                             : resolve_info.color_edram_info.base_tiles;
++                uint32_t bands_done = band_y / band_pixels;
++                uint32_t rows_per_full_band =
++                    ((band_pixels << msaa_y_log2) +
++                     (xenos::kEdramTileHeightSamples - 1)) /
++                    xenos::kEdramTileHeightSamples;
++                uint32_t band_tile_delta =
++                    bands_done * rows_per_full_band * edram_info.pitch_tiles;
++                if (is_depth) {
++                  band_info.depth_edram_info.base_tiles =
++                      (original_base + band_tile_delta) & (tile_count - 1);
++                } else {
++                  band_info.color_edram_info.base_tiles =
++                      (original_base + band_tile_delta) & (tile_count - 1);
++                }
++                draw_util::ResolveCopyShaderConstants band_constants;
++                uint32_t band_groups_x, band_groups_y;
++                band_info.GetCopyShader(
++                    copy_native ? 1 : draw_resolution_scale_x(), scale_y,
++                    band_constants, band_groups_x, band_groups_y);
++                split_ok =
++                    dispatch_resolve_band(band_info, band_constants,
++                                          band_groups_x, band_groups_y, true);
++              }
++              copied = split_ok;
++            }
++
++            if (copied || !dest_needs_split) {
++              // Make the scaled resolve buffer write visible to later reads.
++              if (scaled_buffer_ready) {
++                VkBuffer scaled_buffer =
++                    texture_cache.GetCurrentScaledResolveBuffer();
++                if (scaled_buffer != VK_NULL_HANDLE) {
++                  command_processor_.PushBufferMemoryBarrier(
++                      scaled_buffer, 0, VK_WHOLE_SIZE,
++                      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++                      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++                      VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
++                }
++              }
++
++              // Mark the range as scaled only if that's where the data actually
++              // went.
++              texture_cache.MarkRangeAsResolved(
++                  resolve_info.copy_dest_extent_start,
++                  resolve_info.copy_dest_extent_length, scaled_buffer_ready,
++                  draw_util::GetResolveDownscalePixelSizeLog2(
++                      resolve_info.copy_dest_info));
++              written_address_out = resolve_info.copy_dest_extent_start;
++              written_length_out = resolve_info.copy_dest_extent_length;
++              if (copy_dest_info_out) {
++                // Normalized copy format (depth format for depth resolves) -
++                // the texel size the readback downscale expects for the extent.
++                *copy_dest_info_out = resolve_info.copy_dest_info;
++              }
++              if (written_scaled_out) {
++                *written_scaled_out = scaled_buffer_ready;
++              }
++              copied = true;
++            }
+           }
+-          copied = true;
+-        }
+       }
+     }
++    }
+     // A table built in slices of a 3D or stacked texture only has the
+     // console's values if rendered at 1x, so its pitch class renders natively
+     // from now on.
+@@ -4611,23 +4971,37 @@ bool VulkanRenderTargetCache::DirectResolveRenderTargets(
+     VulkanSharedMemory& shared_memory, VulkanTextureCache& texture_cache) {
+   SCOPE_profile_cpu_f("gpu");
+
+-  // Unscaled, the whole buffer bound persistently is what lets copy_dest_base
+-  // stay an absolute byte offset, which is what the shader adds to the tiled
+-  // address.
++  // Unscaled, a persistent 512 MiB binding lets copy_dest_base stay an
++  // absolute byte offset. When that binding is unavailable, a range-safe
++  // subrange of shared memory is bound instead and dest_base is made relative
++  // to that window. If the tiled dest span cannot fit in maxStorageBufferRange,
++  // fall back to the EDRAM copy path, which splits the destination.
++  const ui::vulkan::VulkanDevice* const vulkan_device =
++      command_processor_.GetVulkanDevice();
++  const VkDeviceSize storage_offset_alignment =
++      vulkan_device->properties().minStorageBufferOffsetAlignment;
++  const uint32_t max_storage_buffer_range =
++      vulkan_device->properties().maxStorageBufferRange;
+   VkDescriptorSet descriptor_set_dest = VK_NULL_HANDLE;
++  uint32_t direct_resolve_dest_base = copy_shader_constants.dest_base;
++  VkDescriptorBufferInfo direct_resolve_dest_buffer_info = {};
+   if (!copy_dest_scaled) {
+     descriptor_set_dest =
+         texture_cache.shared_memory_persistent_descriptor_set();
+     if (descriptor_set_dest == VK_NULL_HANDLE) {
+-      static bool no_persistent_dest_logged = false;
+-      if (!no_persistent_dest_logged) {
+-        no_persistent_dest_logged = true;
+-        XELOGW(
+-            "VulkanRenderTargetCache: No persistent shared memory descriptor "
+-            "set (maxStorageBufferRange below the shared memory size) - every "
+-            "resolve will take the EDRAM round trip");
++      VkDeviceSize dest_needed_end =
++          VkDeviceSize(resolve_info.copy_dest_extent_start) +
++          resolve_info.copy_dest_extent_length;
++      VkDeviceSize dest_aligned_start = resolve_info.copy_dest_base;
++      if (storage_offset_alignment) {
++        dest_aligned_start -= dest_aligned_start % storage_offset_alignment;
++      }
++      VkDeviceSize dest_span = dest_needed_end - dest_aligned_start;
++      if (dest_span > VkDeviceSize(max_storage_buffer_range)) {
++        LogMaxStorageBufferRangeExceededOnce("direct resolve dest", dest_span,
++                                             max_storage_buffer_range);
++        return false;
+       }
+-      return false;
+     }
+   }
+
+@@ -4686,11 +5060,21 @@ bool VulkanRenderTargetCache::DirectResolveRenderTargets(
+         draw_resolution_scale_x() * draw_resolution_scale_y();
+     VkDescriptorBufferInfo write_descriptor_set_dest_buffer_info;
+     write_descriptor_set_dest_buffer_info.buffer = scaled_dest_buffer;
+-    write_descriptor_set_dest_buffer_info.offset =
++    VkDeviceSize scaled_offset =
+         uint64_t(resolve_info.copy_dest_base) * draw_resolution_scale_area -
+         texture_cache.GetCurrentScaledResolveBufferBaseOffset();
+-    write_descriptor_set_dest_buffer_info.range =
++    VkDeviceSize scaled_range =
+         uint64_t(scaled_dest_length) * draw_resolution_scale_area;
++    if ((scaled_offset % storage_offset_alignment) != 0 ||
++        scaled_range > VkDeviceSize(max_storage_buffer_range) ||
++        !MakeStorageBufferWindow(
++            scaled_offset + scaled_range, scaled_offset,
++            scaled_offset + scaled_range, storage_offset_alignment,
++            max_storage_buffer_range, write_descriptor_set_dest_buffer_info) ||
++        write_descriptor_set_dest_buffer_info.offset != scaled_offset) {
++      return false;
++    }
++    write_descriptor_set_dest_buffer_info.buffer = scaled_dest_buffer;
+     VkWriteDescriptorSet write_descriptor_set_dest;
+     write_descriptor_set_dest.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+     write_descriptor_set_dest.pNext = nullptr;
+@@ -4704,8 +5088,6 @@ bool VulkanRenderTargetCache::DirectResolveRenderTargets(
+     write_descriptor_set_dest.pBufferInfo =
+         &write_descriptor_set_dest_buffer_info;
+     write_descriptor_set_dest.pTexelBufferView = nullptr;
+-    const ui::vulkan::VulkanDevice* const vulkan_device =
+-        command_processor_.GetVulkanDevice();
+     vulkan_device->functions().vkUpdateDescriptorSets(
+         vulkan_device->device(), 1, &write_descriptor_set_dest, 0, nullptr);
+   } else if (!shared_memory.RequestRange(
+@@ -4715,6 +5097,46 @@ bool VulkanRenderTargetCache::DirectResolveRenderTargets(
+         "VulkanRenderTargetCache: Failed to obtain the direct resolve "
+         "destination memory region");
+     return false;
++  } else if (descriptor_set_dest == VK_NULL_HANDLE) {
++    descriptor_set_dest = command_processor_.AllocateSingleTransientDescriptor(
++        VulkanCommandProcessor::SingleTransientDescriptorLayout::
++            kStorageBuffer);
++    if (descriptor_set_dest == VK_NULL_HANDLE) {
++      XELOGE(
++          "VulkanRenderTargetCache: Failed to allocate a direct resolve "
++          "destination descriptor set");
++      return false;
++    }
++    VkDeviceSize dest_needed_start = resolve_info.copy_dest_base;
++    VkDeviceSize dest_needed_end =
++        VkDeviceSize(resolve_info.copy_dest_extent_start) +
++        resolve_info.copy_dest_extent_length;
++    if (!MakeStorageBufferWindow(SharedMemory::kBufferSize, dest_needed_start,
++                                 dest_needed_end, storage_offset_alignment,
++                                 max_storage_buffer_range,
++                                 direct_resolve_dest_buffer_info)) {
++      XELOGE(
++          "VulkanRenderTargetCache: Failed to bind a legal direct resolve "
++          "destination range");
++      return false;
++    }
++    direct_resolve_dest_buffer_info.buffer = shared_memory.buffer();
++    VkWriteDescriptorSet write_descriptor_set_dest;
++    write_descriptor_set_dest.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
++    write_descriptor_set_dest.pNext = nullptr;
++    write_descriptor_set_dest.dstSet = descriptor_set_dest;
++    write_descriptor_set_dest.dstBinding = 0;
++    write_descriptor_set_dest.dstArrayElement = 0;
++    write_descriptor_set_dest.descriptorCount = 1;
++    write_descriptor_set_dest.descriptorType =
++        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
++    write_descriptor_set_dest.pImageInfo = nullptr;
++    write_descriptor_set_dest.pBufferInfo = &direct_resolve_dest_buffer_info;
++    write_descriptor_set_dest.pTexelBufferView = nullptr;
++    vulkan_device->functions().vkUpdateDescriptorSets(
++        vulkan_device->device(), 1, &write_descriptor_set_dest, 0, nullptr);
++    direct_resolve_dest_base -=
++        uint32_t(direct_resolve_dest_buffer_info.offset);
+   }
+
+   command_processor_.PushDebugMarker("DirectResolveRenderTargets: base tile %u",
+@@ -4772,7 +5194,7 @@ bool VulkanRenderTargetCache::DirectResolveRenderTargets(
+           copy_shader_constants.dest_relative.dest_coordinate_info.packed;
+   // The scaled destination's binding already starts at the base.
+   resolve_push_constants[kEdramDumpShaderPushConstantResolveDestBase] =
+-      copy_dest_scaled ? 0 : copy_shader_constants.dest_base;
++      copy_dest_scaled ? 0 : direct_resolve_dest_base;
+   resolve_push_constants[kEdramDumpShaderPushConstantResolveHeightDiv8] =
+       resolve_info.height_div_8;
+
+diff --git a/src/xenia/gpu/vulkan/vulkan_texture_cache.cc b/src/xenia/gpu/vulkan/vulkan_texture_cache.cc
+index c62c7d5..efd59de 100644
+--- a/src/xenia/gpu/vulkan/vulkan_texture_cache.cc
++++ b/src/xenia/gpu/vulkan/vulkan_texture_cache.cc
+@@ -34,6 +34,81 @@ namespace xe {
+ namespace gpu {
+ namespace vulkan {
+
++namespace {
++
++void LogMaxStorageBufferRangeExceededOnce(const char* what, VkDeviceSize range,
++                                          uint32_t limit) {
++  static bool logged = false;
++  if (!logged) {
++    logged = true;
++    XELOGW(
++        "VulkanTextureCache: {} storage buffer range {} exceeds "
++        "maxStorageBufferRange {}",
++        what, range, limit);
++  }
++}
++
++void LogTextureLoadBindFailedOnce(const char* reason) {
++  static bool logged = false;
++  if (!logged) {
++    logged = true;
++    XELOGE("VulkanTextureCache: Texture load storage buffer bind failed ({})",
++           reason);
++  }
++}
++
++// Builds a legal storage-buffer window covering [needed_start, needed_end).
++// Offsets are aligned down to minStorageBufferOffsetAlignment. Returns false
++// if the span cannot be expressed without exceeding maxStorageBufferRange.
++bool MakeStorageBufferWindow(VkDeviceSize buffer_size,
++                             VkDeviceSize needed_start, VkDeviceSize needed_end,
++                             VkDeviceSize offset_alignment, uint32_t max_range,
++                             VkDescriptorBufferInfo& info_out) {
++  if (!buffer_size || needed_end <= needed_start ||
++      needed_start >= buffer_size) {
++    return false;
++  }
++  needed_end = std::min(needed_end, buffer_size);
++  if (!offset_alignment) {
++    offset_alignment = 1;
++  }
++  VkDeviceSize aligned_offset =
++      needed_start - (needed_start % offset_alignment);
++  VkDeviceSize range = needed_end - aligned_offset;
++  if (!range) {
++    return false;
++  }
++  if (range > VkDeviceSize(max_range)) {
++    LogMaxStorageBufferRangeExceededOnce("texture load", range, max_range);
++    return false;
++  }
++  VkDeviceSize padded_range = xe::align(range, VkDeviceSize(16));
++  if (padded_range <= VkDeviceSize(max_range) &&
++      aligned_offset + padded_range <= buffer_size) {
++    range = padded_range;
++  }
++  info_out.offset = aligned_offset;
++  info_out.range = range;
++  return true;
++}
++
++void WriteStorageBufferDescriptor(VkWriteDescriptorSet& write_out,
++                                  VkDescriptorSet descriptor_set,
++                                  const VkDescriptorBufferInfo& buffer_info) {
++  write_out.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
++  write_out.pNext = nullptr;
++  write_out.dstSet = descriptor_set;
++  write_out.dstBinding = 0;
++  write_out.dstArrayElement = 0;
++  write_out.descriptorCount = 1;
++  write_out.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
++  write_out.pImageInfo = nullptr;
++  write_out.pBufferInfo = &buffer_info;
++  write_out.pTexelBufferView = nullptr;
++}
++
++}  // namespace
++
+ // Generated with `xb buildshaders`.
+ namespace shaders {
+ #include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_blit_scratch_128bpb_cs.h"
+@@ -1423,12 +1498,16 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
+   }
+
+   // Begin loading.
+-  // TODO(Triang3l): Going from one descriptor to another on per-array-layer
+-  // or even per-8-depth-slices level to stay within maxStorageBufferRange.
++  // When a source or scratch span exceeds maxStorageBufferRange, dispatches
++  // are split by array layer or 32-block / 8-slice bands and rebound.
+   const ui::vulkan::VulkanDevice* const vulkan_device =
+       command_processor_.GetVulkanDevice();
+   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+   const VkDevice device = vulkan_device->device();
++  const VkDeviceSize storage_offset_alignment =
++      vulkan_device->properties().minStorageBufferOffsetAlignment;
++  const uint32_t max_storage_buffer_range =
++      vulkan_device->properties().maxStorageBufferRange;
+   VulkanSharedMemory& vulkan_shared_memory =
+       static_cast<VulkanSharedMemory&>(shared_memory());
+   // Bind the whole shared memory buffer persistently when possible (passing the
+@@ -1438,6 +1517,12 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
+   const bool use_persistent_source =
+       shared_memory_persistent_descriptor_set_ != VK_NULL_HANDLE &&
+       !texture_key.scaled_resolve && !native_from_scaled;
++  const bool dest_needs_split =
++      host_buffer_size > VkDeviceSize(max_storage_buffer_range);
++  if (dest_needs_split) {
++    LogMaxStorageBufferRangeExceededOnce("texture load dest", host_buffer_size,
++                                         max_storage_buffer_range);
++  }
+   std::array<VkWriteDescriptorSet, 3> write_descriptor_sets;
+   uint32_t write_descriptor_set_count = 0;
+   VkDescriptorSet descriptor_set_dest =
+@@ -1445,33 +1530,64 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
+           VulkanCommandProcessor::SingleTransientDescriptorLayout ::
+               kStorageBuffer);
+   if (!descriptor_set_dest) {
++    LogTextureLoadBindFailedOnce("scratch dest descriptor allocation");
+     return false;
+   }
+   VkDescriptorBufferInfo write_descriptor_set_dest_buffer_info;
+   {
+     write_descriptor_set_dest_buffer_info.buffer = scratch_buffer;
+-    write_descriptor_set_dest_buffer_info.offset = 0;
+-    write_descriptor_set_dest_buffer_info.range = host_buffer_size;
++    VkDeviceSize dest_needed_end =
++        dest_needs_split
++            ? std::min(host_buffer_size, VkDeviceSize(max_storage_buffer_range))
++            : host_buffer_size;
++    if (!MakeStorageBufferWindow(std::max(scratch_buffer_size, dest_needed_end),
++                                 0, dest_needed_end, storage_offset_alignment,
++                                 max_storage_buffer_range,
++                                 write_descriptor_set_dest_buffer_info)) {
++      LogTextureLoadBindFailedOnce("scratch dest range");
++      return false;
++    }
++    write_descriptor_set_dest_buffer_info.buffer = scratch_buffer;
+     VkWriteDescriptorSet& write_descriptor_set_dest =
+         write_descriptor_sets[write_descriptor_set_count++];
+-    write_descriptor_set_dest.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+-    write_descriptor_set_dest.pNext = nullptr;
+-    write_descriptor_set_dest.dstSet = descriptor_set_dest;
+-    write_descriptor_set_dest.dstBinding = 0;
+-    write_descriptor_set_dest.dstArrayElement = 0;
+-    write_descriptor_set_dest.descriptorCount = 1;
+-    write_descriptor_set_dest.descriptorType =
+-        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+-    write_descriptor_set_dest.pImageInfo = nullptr;
+-    write_descriptor_set_dest.pBufferInfo =
+-        &write_descriptor_set_dest_buffer_info;
+-    write_descriptor_set_dest.pTexelBufferView = nullptr;
+-  }
+-  // TODO(Triang3l): Use a single 512 MB shared memory binding if possible.
++    WriteStorageBufferDescriptor(write_descriptor_set_dest, descriptor_set_dest,
++                                 write_descriptor_set_dest_buffer_info);
++  }
+   VkDescriptorSet descriptor_set_source_base = VK_NULL_HANDLE;
+   VkDescriptorSet descriptor_set_source_mips = VK_NULL_HANDLE;
+-  VkDescriptorBufferInfo write_descriptor_set_source_base_buffer_info;
+-  VkDescriptorBufferInfo write_descriptor_set_source_mips_buffer_info;
++  VkDescriptorBufferInfo write_descriptor_set_source_base_buffer_info = {};
++  VkDescriptorBufferInfo write_descriptor_set_source_mips_buffer_info = {};
++  uint32_t source_base_guest_bias = 0;
++  uint32_t source_mips_guest_bias = 0;
++  bool source_base_needs_split = false;
++  bool source_mips_needs_split = false;
++  auto bind_source_window =
++      [&](VkDescriptorBufferInfo& info, VkDeviceSize buffer_size,
++          VkDeviceSize needed_start, VkDeviceSize needed_length,
++          uint32_t& guest_bias_out, bool& needs_split_out) -> bool {
++    info.offset = needed_start;
++    info.range = needed_length;
++    VkDeviceSize needed_end = needed_start + needed_length;
++    if (!MakeStorageBufferWindow(buffer_size, needed_start, needed_end,
++                                 storage_offset_alignment,
++                                 max_storage_buffer_range, info)) {
++      needs_split_out = true;
++      VkDeviceSize aligned_start = needed_start;
++      if (storage_offset_alignment) {
++        aligned_start -= needed_start % storage_offset_alignment;
++      }
++      VkDeviceSize split_end = std::min(
++          needed_end, aligned_start + VkDeviceSize(max_storage_buffer_range));
++      if (!MakeStorageBufferWindow(buffer_size, needed_start, split_end,
++                                   storage_offset_alignment,
++                                   max_storage_buffer_range, info)) {
++        LogTextureLoadBindFailedOnce("source range");
++        return false;
++      }
++    }
++    guest_bias_out = uint32_t(needed_start - info.offset);
++    return true;
++  };
+   if (level_first == 0) {
+     if (use_persistent_source) {
+       descriptor_set_source_base = shared_memory_persistent_descriptor_set_;
+@@ -1481,15 +1597,20 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
+               VulkanCommandProcessor::SingleTransientDescriptorLayout ::
+                   kStorageBuffer);
+       if (!descriptor_set_source_base) {
++        LogTextureLoadBindFailedOnce("base source descriptor allocation");
+         return false;
+       }
+     }
+     if (native_from_scaled) {
+       write_descriptor_set_source_base_buffer_info.buffer = scratch_buffer;
+-      write_descriptor_set_source_base_buffer_info.offset =
+-          native_sources[0].offset;
+-      write_descriptor_set_source_base_buffer_info.range =
+-          xe::align(native_sources[0].guest_size, uint32_t(16));
++      if (!bind_source_window(
++              write_descriptor_set_source_base_buffer_info, scratch_buffer_size,
++              native_sources[0].offset,
++              xe::align(native_sources[0].guest_size, uint32_t(16)),
++              source_base_guest_bias, source_base_needs_split)) {
++        return false;
++      }
++      write_descriptor_set_source_base_buffer_info.buffer = scratch_buffer;
+     } else if (texture_key.scaled_resolve) {
+       // For scaled textures, read from scaled resolve buffers
+       uint32_t guest_address = texture_key.base_page << 12;
+@@ -1510,12 +1631,26 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
+                 scaled_offset - GetCurrentScaledResolveBufferBaseOffset();
+
+             write_descriptor_set_source_base_buffer_info.buffer = scaled_buffer;
+-            write_descriptor_set_source_base_buffer_info.offset =
+-                buffer_relative_offset;
+-            // Align because shaders use up to 16-byte loads for multiple
+-            // blocks at once.
+-            write_descriptor_set_source_base_buffer_info.range = xe::align(
+-                guest_size * draw_resolution_scale_area, uint32_t(16));
++            VkDeviceSize scaled_buffer_size =
++                buffer_relative_offset +
++                xe::align(guest_size * draw_resolution_scale_area,
++                          uint32_t(16));
++            const ScaledResolveBuffer* scaled_info = GetScaledResolveBufferInfo(
++                scaled_resolve_current_buffer_index_);
++            if (scaled_info && scaled_info->size) {
++              scaled_buffer_size = scaled_info->size;
++            } else if (sparse_scaled_resolve_supported_) {
++              scaled_buffer_size = kScaledResolveSparseBufferSize;
++            }
++            if (!bind_source_window(
++                    write_descriptor_set_source_base_buffer_info,
++                    scaled_buffer_size, buffer_relative_offset,
++                    xe::align(guest_size * draw_resolution_scale_area,
++                              uint32_t(16)),
++                    source_base_guest_bias, source_base_needs_split)) {
++              return false;
++            }
++            write_descriptor_set_source_base_buffer_info.buffer = scaled_buffer;
+           } else {
+             XELOGE(
+                 "Scaled resolve texture load: Failed to get current scaled "
+@@ -1541,29 +1676,25 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
+       // Regular unscaled texture - use shared memory
+       write_descriptor_set_source_base_buffer_info.buffer =
+           vulkan_shared_memory.buffer();
+-      write_descriptor_set_source_base_buffer_info.offset =
+-          texture_key.base_page << 12;
++      VkDeviceSize source_offset = texture_key.base_page << 12;
+       // Align (primarily the last row of linear textures) because shaders use
+       // up to 16-byte loads for multiple blocks at once.
+-      write_descriptor_set_source_base_buffer_info.range =
+-          xe::align(vulkan_texture.GetGuestBaseSize(), uint32_t(16));
++      if (!bind_source_window(
++              write_descriptor_set_source_base_buffer_info,
++              SharedMemory::kBufferSize, source_offset,
++              xe::align(vulkan_texture.GetGuestBaseSize(), uint32_t(16)),
++              source_base_guest_bias, source_base_needs_split)) {
++        return false;
++      }
++      write_descriptor_set_source_base_buffer_info.buffer =
++          vulkan_shared_memory.buffer();
+     }
+     if (!use_persistent_source) {
+       VkWriteDescriptorSet& write_descriptor_set_source_base =
+           write_descriptor_sets[write_descriptor_set_count++];
+-      write_descriptor_set_source_base.sType =
+-          VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+-      write_descriptor_set_source_base.pNext = nullptr;
+-      write_descriptor_set_source_base.dstSet = descriptor_set_source_base;
+-      write_descriptor_set_source_base.dstBinding = 0;
+-      write_descriptor_set_source_base.dstArrayElement = 0;
+-      write_descriptor_set_source_base.descriptorCount = 1;
+-      write_descriptor_set_source_base.descriptorType =
+-          VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+-      write_descriptor_set_source_base.pImageInfo = nullptr;
+-      write_descriptor_set_source_base.pBufferInfo =
+-          &write_descriptor_set_source_base_buffer_info;
+-      write_descriptor_set_source_base.pTexelBufferView = nullptr;
++      WriteStorageBufferDescriptor(
++          write_descriptor_set_source_base, descriptor_set_source_base,
++          write_descriptor_set_source_base_buffer_info);
+     }
+   }
+   // Set up the mips source: scaled resolve buffer or shared memory.
+@@ -1576,14 +1707,19 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
+               VulkanCommandProcessor::SingleTransientDescriptorLayout ::
+                   kStorageBuffer);
+       if (!descriptor_set_source_mips) {
++        LogTextureLoadBindFailedOnce("mip source descriptor allocation");
+         return false;
+       }
+       if (native_from_scaled) {
+         write_descriptor_set_source_mips_buffer_info.buffer = scratch_buffer;
+-        write_descriptor_set_source_mips_buffer_info.offset =
+-            native_sources[1].offset;
+-        write_descriptor_set_source_mips_buffer_info.range =
+-            xe::align(native_sources[1].guest_size, uint32_t(16));
++        if (!bind_source_window(
++                write_descriptor_set_source_mips_buffer_info,
++                scratch_buffer_size, native_sources[1].offset,
++                xe::align(native_sources[1].guest_size, uint32_t(16)),
++                source_mips_guest_bias, source_mips_needs_split)) {
++          return false;
++        }
++        write_descriptor_set_source_mips_buffer_info.buffer = scratch_buffer;
+       } else if (texture_key.scaled_resolve) {
+         // Scaled resolved mips live in the scaled buffer, like the base.
+         uint32_t guest_address = texture_key.mip_page << 12;
+@@ -1599,10 +1735,26 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
+             uint64_t buffer_relative_offset =
+                 scaled_offset - GetCurrentScaledResolveBufferBaseOffset();
+             write_descriptor_set_source_mips_buffer_info.buffer = scaled_buffer;
+-            write_descriptor_set_source_mips_buffer_info.offset =
+-                buffer_relative_offset;
+-            write_descriptor_set_source_mips_buffer_info.range = xe::align(
+-                guest_size * draw_resolution_scale_area, uint32_t(16));
++            VkDeviceSize scaled_buffer_size =
++                buffer_relative_offset +
++                xe::align(guest_size * draw_resolution_scale_area,
++                          uint32_t(16));
++            const ScaledResolveBuffer* scaled_info = GetScaledResolveBufferInfo(
++                scaled_resolve_current_buffer_index_);
++            if (scaled_info && scaled_info->size) {
++              scaled_buffer_size = scaled_info->size;
++            } else if (sparse_scaled_resolve_supported_) {
++              scaled_buffer_size = kScaledResolveSparseBufferSize;
++            }
++            if (!bind_source_window(
++                    write_descriptor_set_source_mips_buffer_info,
++                    scaled_buffer_size, buffer_relative_offset,
++                    xe::align(guest_size * draw_resolution_scale_area,
++                              uint32_t(16)),
++                    source_mips_guest_bias, source_mips_needs_split)) {
++              return false;
++            }
++            write_descriptor_set_source_mips_buffer_info.buffer = scaled_buffer;
+           } else {
+             XELOGE(
+                 "Scaled resolve texture load: Failed to get current scaled "
+@@ -1621,28 +1773,24 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
+         // Regular unscaled texture - use shared memory
+         write_descriptor_set_source_mips_buffer_info.buffer =
+             vulkan_shared_memory.buffer();
+-        write_descriptor_set_source_mips_buffer_info.offset =
+-            texture_key.mip_page << 12;
++        VkDeviceSize source_offset = texture_key.mip_page << 12;
+         // Align (primarily the last row of a linear packed mip tail) because
+         // shaders use up to 16-byte loads for multiple blocks at once.
+-        write_descriptor_set_source_mips_buffer_info.range =
+-            xe::align(vulkan_texture.GetGuestMipsSize(), uint32_t(16));
++        if (!bind_source_window(
++                write_descriptor_set_source_mips_buffer_info,
++                SharedMemory::kBufferSize, source_offset,
++                xe::align(vulkan_texture.GetGuestMipsSize(), uint32_t(16)),
++                source_mips_guest_bias, source_mips_needs_split)) {
++          return false;
++        }
++        write_descriptor_set_source_mips_buffer_info.buffer =
++            vulkan_shared_memory.buffer();
+       }
+       VkWriteDescriptorSet& write_descriptor_set_source_mips =
+           write_descriptor_sets[write_descriptor_set_count++];
+-      write_descriptor_set_source_mips.sType =
+-          VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+-      write_descriptor_set_source_mips.pNext = nullptr;
+-      write_descriptor_set_source_mips.dstSet = descriptor_set_source_mips;
+-      write_descriptor_set_source_mips.dstBinding = 0;
+-      write_descriptor_set_source_mips.dstArrayElement = 0;
+-      write_descriptor_set_source_mips.descriptorCount = 1;
+-      write_descriptor_set_source_mips.descriptorType =
+-          VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+-      write_descriptor_set_source_mips.pImageInfo = nullptr;
+-      write_descriptor_set_source_mips.pBufferInfo =
+-          &write_descriptor_set_source_mips_buffer_info;
+-      write_descriptor_set_source_mips.pTexelBufferView = nullptr;
++      WriteStorageBufferDescriptor(
++          write_descriptor_set_source_mips, descriptor_set_source_mips,
++          write_descriptor_set_source_mips_buffer_info);
+     }
+   }
+   if (write_descriptor_set_count) {
+@@ -1754,12 +1902,13 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
+     }
+
+     // With the whole buffer bound persistently, guest_offset is relative to the
+-    // buffer origin; with a per-load source descriptor, it's already offset to
+-    // the texture's base or mip page, so it stays relative to that.
++    // buffer origin; with a per-load source descriptor, it's relative to the
++    // bound window, which may start before the texture page when the offset
++    // was aligned down to minStorageBufferOffsetAlignment.
+     load_constants.guest_offset =
+         use_persistent_source
+             ? ((is_base ? texture_key.base_page : texture_key.mip_page) << 12)
+-            : 0;
++            : (is_base ? source_base_guest_bias : source_mips_guest_bias);
+     if (!is_base) {
+       load_constants.guest_offset +=
+           guest_layout.mip_offsets_bytes[level] *
+@@ -1804,42 +1953,279 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
+          ((UINT32_C(1) << kLoadGuestYBlocksPerGroupLog2) - 1)) >>
+         kLoadGuestYBlocksPerGroupLog2;
+
+-    // TODO(Triang3l): host_offset relative to the storage buffer origin.
+     const HostLayout& level_host_layout =
+         is_base ? host_layout_base : host_layout_mips[level];
+     load_constants.host_offset = uint32_t(level_host_layout.offset_bytes);
+     load_constants.host_pitch = load_shader_info.bytes_per_host_block *
+                                 level_host_layout.x_pitch_blocks;
+
+-    command_buffer.CmdVkPushConstants(load_pipeline_layout_,
+-                                      VK_SHADER_STAGE_COMPUTE_BIT, 0,
+-                                      sizeof(load_constants), &load_constants);
+-
++    const bool source_needs_split =
++        is_base ? source_base_needs_split : source_mips_needs_split;
++    const bool needs_split = dest_needs_split || source_needs_split;
++    const uint32_t scale_area =
++        texture_resolution_scale_x * texture_resolution_scale_y;
++    const uint32_t bytes_per_block_log2 = xe::log2_floor(bytes_per_block);
++    const uint32_t full_size_blocks_y = load_constants.size_blocks[1];
++    const uint32_t full_size_blocks_z = load_constants.size_blocks[2];
++    const uint32_t full_height_texels = load_constants.height_texels;
++    const uint32_t guest_offset_level_base = load_constants.guest_offset;
++    const uint32_t host_offset_level_base = load_constants.host_offset;
+     uint32_t level_array_slice_stride_bytes_scaled =
+-        level_guest_layout.array_slice_stride_bytes *
+-        (texture_resolution_scale_x * texture_resolution_scale_y);
+-    for (uint32_t slice = 0; slice < array_size; ++slice) {
+-      if (slice != 0) {
+-        command_buffer.CmdVkPushConstants(
+-            load_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT,
+-            offsetof(LoadConstants, guest_offset),
+-            sizeof(load_constants.guest_offset), &load_constants.guest_offset);
+-        command_buffer.CmdVkPushConstants(
+-            load_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT,
+-            offsetof(LoadConstants, host_offset),
+-            sizeof(load_constants.host_offset), &load_constants.host_offset);
++        level_guest_layout.array_slice_stride_bytes * scale_area;
++
++    auto bind_split_windows =
++        [&](uint32_t guest_rel_from_page, uint32_t guest_length,
++            VkDeviceSize host_abs_start, VkDeviceSize host_length,
++            uint32_t& guest_offset_out, uint32_t& host_bias_out) -> bool {
++      VkDescriptorSet new_dest =
++          command_processor_.AllocateSingleTransientDescriptor(
++              VulkanCommandProcessor::SingleTransientDescriptorLayout ::
++                  kStorageBuffer);
++      if (!new_dest) {
++        LogTextureLoadBindFailedOnce("split dest descriptor allocation");
++        return false;
+       }
+-      command_processor_.SubmitBarriers(true);
+-      // Debug: show dispatch info with source offset
+-      command_processor_.InsertDebugMarker(
+-          "Dispatch: guest_off=0x%X host_off=0x%X groups=%ux%ux%u",
+-          load_constants.guest_offset, load_constants.host_offset,
+-          group_count_x, group_count_y, load_constants.size_blocks[2]);
+-      command_buffer.CmdVkDispatch(group_count_x, group_count_y,
+-                                   load_constants.size_blocks[2]);
+-      load_constants.guest_offset += level_array_slice_stride_bytes_scaled;
+-      load_constants.host_offset +=
+-          uint32_t(level_host_layout.slice_size_bytes);
++      VkDescriptorBufferInfo dest_info = {};
++      dest_info.buffer = scratch_buffer;
++      if (!MakeStorageBufferWindow(
++              std::max(scratch_buffer_size, host_abs_start + host_length),
++              host_abs_start, host_abs_start + host_length,
++              storage_offset_alignment, max_storage_buffer_range, dest_info)) {
++        LogTextureLoadBindFailedOnce("split dest range");
++        return false;
++      }
++      dest_info.buffer = scratch_buffer;
++      VkWriteDescriptorSet dest_write;
++      WriteStorageBufferDescriptor(dest_write, new_dest, dest_info);
++      dfn.vkUpdateDescriptorSets(device, 1, &dest_write, 0, nullptr);
++      descriptor_set_dest = new_dest;
++      command_buffer.CmdVkBindDescriptorSets(
++          VK_PIPELINE_BIND_POINT_COMPUTE, load_pipeline_layout_,
++          kLoadDescriptorSetIndexDestination, 1, &descriptor_set_dest, 0,
++          nullptr);
++      host_bias_out = uint32_t(host_abs_start - dest_info.offset);
++
++      uint32_t page_address =
++          (is_base ? texture_key.base_page : texture_key.mip_page) << 12;
++      if (use_persistent_source) {
++        guest_offset_out = page_address + guest_rel_from_page;
++        return true;
++      }
++      VkDescriptorSet new_source =
++          command_processor_.AllocateSingleTransientDescriptor(
++              VulkanCommandProcessor::SingleTransientDescriptorLayout ::
++                  kStorageBuffer);
++      if (!new_source) {
++        LogTextureLoadBindFailedOnce("split source descriptor allocation");
++        return false;
++      }
++      VkDescriptorBufferInfo source_info =
++          is_base ? write_descriptor_set_source_base_buffer_info
++                  : write_descriptor_set_source_mips_buffer_info;
++      VkDeviceSize source_buffer_size = SharedMemory::kBufferSize;
++      VkDeviceSize source_origin = page_address;
++      if (native_from_scaled) {
++        source_buffer_size = scratch_buffer_size;
++        source_origin =
++            is_base ? native_sources[0].offset : native_sources[1].offset;
++      } else if (texture_key.scaled_resolve) {
++        const ScaledResolveBuffer* scaled_info =
++            GetScaledResolveBufferInfo(scaled_resolve_current_buffer_index_);
++        source_buffer_size =
++            (scaled_info && scaled_info->size)
++                ? scaled_info->size
++                : (sparse_scaled_resolve_supported_
++                       ? kScaledResolveSparseBufferSize
++                       : source_info.offset + source_info.range);
++        source_origin = uint64_t(page_address) * scale_area -
++                        GetCurrentScaledResolveBufferBaseOffset();
++      }
++      VkDeviceSize source_needed_start = source_origin + guest_rel_from_page;
++      if (!MakeStorageBufferWindow(source_buffer_size, source_needed_start,
++                                   source_needed_start + guest_length,
++                                   storage_offset_alignment,
++                                   max_storage_buffer_range, source_info)) {
++        LogTextureLoadBindFailedOnce("split source range");
++        return false;
++      }
++      VkWriteDescriptorSet source_write;
++      WriteStorageBufferDescriptor(source_write, new_source, source_info);
++      dfn.vkUpdateDescriptorSets(device, 1, &source_write, 0, nullptr);
++      descriptor_set_source = new_source;
++      descriptor_set_source_current = new_source;
++      command_buffer.CmdVkBindDescriptorSets(
++          VK_PIPELINE_BIND_POINT_COMPUTE, load_pipeline_layout_,
++          kLoadDescriptorSetIndexSource, 1, &descriptor_set_source, 0, nullptr);
++      // Shader addresses are relative to the texture page / scaled origin, so
++      // guest_offset is the band start minus the bound window start, both
++      // measured from that origin.
++      guest_offset_out = uint32_t(source_needed_start - source_info.offset);
++      return true;
++    };
++
++    if (!needs_split) {
++      command_buffer.CmdVkPushConstants(
++          load_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
++          sizeof(load_constants), &load_constants);
++    }
++
++    for (uint32_t slice = 0; slice < array_size; ++slice) {
++      uint32_t slice_guest_base = guest_offset_level_base +
++                                  slice * level_array_slice_stride_bytes_scaled;
++      uint32_t slice_host_base =
++          host_offset_level_base +
++          slice * uint32_t(level_host_layout.slice_size_bytes);
++      uint32_t band_y = 0;
++      uint32_t band_z = 0;
++      const uint32_t y_band_align = UINT32_C(32);
++      const uint32_t z_band_align = is_3d ? UINT32_C(8) : UINT32_C(1);
++      do {
++        uint32_t band_height =
++            needs_split ? std::min(y_band_align, full_size_blocks_y - band_y)
++                        : full_size_blocks_y;
++        uint32_t band_depth =
++            needs_split && is_3d
++                ? std::min(z_band_align, full_size_blocks_z - band_z)
++                : full_size_blocks_z;
++        if (!needs_split) {
++          band_height = full_size_blocks_y;
++          band_depth = full_size_blocks_z;
++        }
++
++        uint32_t guest_band_delta = 0;
++        if (needs_split) {
++          if (texture_key.tiled) {
++            if (is_3d) {
++              guest_band_delta = uint32_t(texture_address::Tiled3D(
++                  0, int32_t(band_y), int32_t(band_z),
++                  load_constants.guest_pitch_aligned,
++                  load_constants.guest_z_stride_block_rows_aligned,
++                  bytes_per_block_log2));
++            } else {
++              guest_band_delta = uint32_t(texture_address::Tiled2D(
++                  0, int32_t(band_y), load_constants.guest_pitch_aligned,
++                  bytes_per_block_log2));
++            }
++          } else {
++            guest_band_delta =
++                (band_y +
++                 band_z * load_constants.guest_z_stride_block_rows_aligned) *
++                level_guest_layout.row_pitch_bytes;
++          }
++          guest_band_delta *= scale_area;
++        }
++
++        uint32_t host_band_delta = 0;
++        if (needs_split) {
++          host_band_delta = band_y * load_constants.host_pitch +
++                            band_z * load_constants.host_pitch *
++                                level_host_layout.y_pitch_blocks;
++        }
++
++        if (needs_split) {
++          uint32_t guest_lower = guest_band_delta;
++          uint32_t guest_upper =
++              guest_band_delta + level_guest_layout.row_pitch_bytes *
++                                     std::max(band_height, 1u) * scale_area;
++          if (texture_key.tiled) {
++            uint32_t x_extent_blocks = level_guest_layout.x_extent_blocks;
++            if (is_3d) {
++              guest_lower =
++                  uint32_t(texture_util::GetTiledAddressLowerBound3D(
++                      0, band_y, band_z, load_constants.guest_pitch_aligned,
++                      load_constants.guest_z_stride_block_rows_aligned,
++                      bytes_per_block_log2)) *
++                  scale_area;
++              guest_upper =
++                  uint32_t(texture_util::GetTiledAddressUpperBound3D(
++                      x_extent_blocks, band_y + band_height,
++                      band_z + band_depth, load_constants.guest_pitch_aligned,
++                      load_constants.guest_z_stride_block_rows_aligned,
++                      bytes_per_block_log2)) *
++                  scale_area;
++            } else {
++              guest_lower = texture_util::GetTiledAddressLowerBound2D(
++                                0, band_y, load_constants.guest_pitch_aligned,
++                                bytes_per_block_log2) *
++                            scale_area;
++              guest_upper = texture_util::GetTiledAddressUpperBound2D(
++                                x_extent_blocks, band_y + band_height,
++                                load_constants.guest_pitch_aligned,
++                                bytes_per_block_log2) *
++                            scale_area;
++            }
++          }
++          uint32_t mip_rel =
++              is_base ? 0 : guest_layout.mip_offsets_bytes[level] * scale_area;
++          uint32_t slice_rel = slice * level_array_slice_stride_bytes_scaled;
++          uint32_t guest_rel_needed = mip_rel + slice_rel + guest_lower;
++          uint32_t guest_length =
++              xe::align(std::max(guest_upper, guest_lower + 16u) - guest_lower,
++                        uint32_t(16));
++          VkDeviceSize host_length =
++              VkDeviceSize(band_height) * load_constants.host_pitch;
++          if (is_3d) {
++            host_length *= band_depth;
++          }
++          uint32_t guest_bias = 0;
++          uint32_t host_bias = 0;
++          if (!bind_split_windows(guest_rel_needed, guest_length,
++                                  slice_host_base + host_band_delta,
++                                  host_length, guest_bias, host_bias)) {
++            return false;
++          }
++          // Shader addresses are relative to the band origin, which may sit
++          // after the tiled lower bound of the window.
++          guest_bias += guest_band_delta - guest_lower;
++          load_constants.guest_offset = guest_bias;
++          load_constants.host_offset = host_bias;
++          load_constants.size_blocks[1] = band_height;
++          load_constants.size_blocks[2] = band_depth;
++          load_constants.height_texels =
++              std::min(full_height_texels, band_height * block_height);
++          group_count_y =
++              (load_constants.size_blocks[1] +
++               ((UINT32_C(1) << kLoadGuestYBlocksPerGroupLog2) - 1)) >>
++              kLoadGuestYBlocksPerGroupLog2;
++          command_buffer.CmdVkPushConstants(
++              load_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
++              sizeof(load_constants), &load_constants);
++        } else if (slice != 0) {
++          load_constants.guest_offset = slice_guest_base;
++          load_constants.host_offset = slice_host_base;
++          command_buffer.CmdVkPushConstants(
++              load_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT,
++              offsetof(LoadConstants, guest_offset),
++              sizeof(load_constants.guest_offset),
++              &load_constants.guest_offset);
++          command_buffer.CmdVkPushConstants(
++              load_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT,
++              offsetof(LoadConstants, host_offset),
++              sizeof(load_constants.host_offset), &load_constants.host_offset);
++        } else {
++          load_constants.guest_offset = slice_guest_base;
++          load_constants.host_offset = slice_host_base;
++        }
++        command_processor_.SubmitBarriers(true);
++        command_processor_.InsertDebugMarker(
++            "Dispatch: guest_off=0x%X host_off=0x%X groups=%ux%ux%u",
++            load_constants.guest_offset, load_constants.host_offset,
++            group_count_x, group_count_y, load_constants.size_blocks[2]);
++        command_buffer.CmdVkDispatch(group_count_x, group_count_y,
++                                     load_constants.size_blocks[2]);
++        if (!needs_split) {
++          break;
++        }
++        if (is_3d) {
++          band_z += band_depth;
++          if (band_z >= full_size_blocks_z) {
++            band_z = 0;
++            band_y += band_height;
++          }
++        } else {
++          band_y += band_height;
++        }
++      } while (needs_split && band_y < full_size_blocks_y);
+     }
+   }
+
+@@ -1869,6 +2255,10 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
+   uint32_t blit_staging_columns = 0;
+   uint32_t blit_staging_rows = 0;
+   VkFormat blit_staging_format = GetScratchBlitStagingFormat(texture_key);
++  if (host_buffer_size > VkDeviceSize(max_storage_buffer_range)) {
++    // The blit source is one storage descriptor over the scratch buffer.
++    blit_staging_format = VK_FORMAT_UNDEFINED;
++  }
+   if (blit_staging_format != VK_FORMAT_UNDEFINED) {
+     for (uint32_t level = level_first; level <= level_last; ++level) {
+       const HostLayout& level_host_layout =
+@@ -1945,11 +2335,19 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
+               VulkanCommandProcessor::SingleTransientDescriptorLayout::
+                   kStorageBufferAndStorageImage);
+     }
++    VkDescriptorBufferInfo blit_source_buffer_info = {};
+     if (blit_descriptor_set != VK_NULL_HANDLE) {
+-      VkDescriptorBufferInfo blit_source_buffer_info;
+       blit_source_buffer_info.buffer = scratch_buffer;
+-      blit_source_buffer_info.offset = 0;
+-      blit_source_buffer_info.range = host_buffer_size;
++      if (!MakeStorageBufferWindow(
++              std::max(scratch_buffer_size, host_buffer_size), 0,
++              host_buffer_size, storage_offset_alignment,
++              max_storage_buffer_range, blit_source_buffer_info)) {
++        blit_descriptor_set = VK_NULL_HANDLE;
++      } else {
++        blit_source_buffer_info.buffer = scratch_buffer;
++      }
++    }
++    if (blit_descriptor_set != VK_NULL_HANDLE) {
+       VkDescriptorImageInfo blit_dest_image_info;
+       blit_dest_image_info.sampler = VK_NULL_HANDLE;
+       blit_dest_image_info.imageView = staging_view;

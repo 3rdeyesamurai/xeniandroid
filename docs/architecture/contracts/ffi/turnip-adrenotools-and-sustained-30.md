@@ -2,7 +2,7 @@
 
 Decision record: [ADR-0013](../../adr/0013-turnip-adrenotools-sustained-30-and-pipeline-cache.md). This file is the contract the backend and frontend owners implement against; the header changes below are written here first and then copied into `emulator-core/src/main/cpp/include/xenia_android_ffi.h` and `xenia_host.h` (contract first, `AGENTS.md` section 3). It supersedes the `xe_turnip_open_vulkan` row of [gpu-thermal-and-telemetry.md](gpu-thermal-and-telemetry.md) section 1 once implemented.
 
-**Status: implemented; not verified on device.** Section 6 adds the review outcomes of ADR-0013 Amendment 1, including the pinned import; one known gap remains (a crash after the probe is not guarded).
+**Status: implemented; not verified on device.** Section 6 adds the review outcomes of ADR-0013 Amendment 1, including the pinned import; one known gap remains (a crash after the probe is not guarded). Thermal policy stays driver-agnostic: Turnip and the stock driver share the same `adpf_governor` and the same thread bins ([ADR-0014](../../adr/0014-turnip-thermal-governance-and-surgical-thread-bins.md)); this contract adds no Turnip-specific thermal, clock, or affinity rule.
 
 No `XeStatus` or `XeHostState` value is added, removed or renumbered. Every new function returns an `XeStatus` and, on failure, leaves a reason in `xe_rt_last_error` (runtime functions) or `xe_host_last_error` (host functions, except `xe_host_save_pipeline_cache`, which never changes it).
 

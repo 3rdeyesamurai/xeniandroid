@@ -161,6 +161,9 @@ struct Host {
   // last handed to upstream.
   uint32_t profile_fps_limit = 0;
   uint32_t applied_fps_limit = 0;
+  uint32_t last_shader_stalls = 0;
+  uint32_t last_pipeline_hits = 0;
+  uint32_t last_pipeline_lookups = 0;
 };
 
 Host& H() {
@@ -522,6 +525,9 @@ void RunLaunch(Host& h, const std::string& path, bool reload_config) {
     h.frame_total = 0;
     h.profile_fps_limit = cvars::framerate_limit;
     h.applied_fps_limit = h.profile_fps_limit;
+    h.last_shader_stalls = 0;
+    h.last_pipeline_hits = 0;
+    h.last_pipeline_lookups = 0;
     h.window->SetContentFrameRate(
         h.applied_fps_limit ? h.applied_fps_limit : kGuestRefreshHz);
   });
@@ -617,15 +623,40 @@ void Tick(Host& h) {
   h.fps_milli.store(fps > 0.0f ? static_cast<uint32_t>(fps * 1000.0f) : 0);
   h.title_id.store(h.emulator->title_id());
 
-  // A window with no swaps (loading) has no average to report.
-  if (fps <= 0.0f) {
-    return;
+  uint32_t shader_stalls = 0;
+  uint32_t pipeline_hits = 0;
+  uint32_t pipeline_lookups = 0;
+  if (xe::gpu::CommandProcessor* command_processor =
+          graphics->command_processor()) {
+    command_processor->ReadGpuTelemetryCounters(&shader_stalls, &pipeline_hits,
+                                                &pipeline_lookups);
   }
+  const uint32_t shader_stall_delta =
+      shader_stalls >= h.last_shader_stalls ? shader_stalls - h.last_shader_stalls
+                                            : shader_stalls;
+  const uint32_t pipeline_hit_delta =
+      pipeline_hits >= h.last_pipeline_hits ? pipeline_hits - h.last_pipeline_hits
+                                            : pipeline_hits;
+  const uint32_t pipeline_lookup_delta =
+      pipeline_lookups >= h.last_pipeline_lookups
+          ? pipeline_lookups - h.last_pipeline_lookups
+          : pipeline_lookups;
+  h.last_shader_stalls = shader_stalls;
+  h.last_pipeline_hits = pipeline_hits;
+  h.last_pipeline_lookups = pipeline_lookups;
+
   XeFrameMetrics metrics{};
   metrics.frame_index = h.frame_total;
-  metrics.frame_time_ns = static_cast<uint64_t>(1.0e9 / fps);
-  // The CPU/GPU split is not measured; the average stands in for both.
-  metrics.cpu_work_ns = metrics.frame_time_ns;
+  // A stall longer than a second reports 0 FPS. Publish that, plus the GPU
+  // counters, so the HUD does not keep the last live sample. The governor
+  // still sees a full second of work so a stall is not treated as idle.
+  metrics.frame_time_ns =
+      fps > 0.0f ? static_cast<uint64_t>(1.0e9 / fps) : 0;
+  metrics.cpu_work_ns =
+      fps > 0.0f ? metrics.frame_time_ns : 1'000'000'000ull;
+  metrics.shader_compile_stalls = shader_stall_delta;
+  metrics.pipeline_cache_hits = pipeline_hit_delta;
+  metrics.pipeline_cache_lookups = pipeline_lookup_delta;
   XeFramePacingTarget target{};
   if (xe_rt_on_frame_presented(&metrics, &target) != XE_STATUS_OK) {
     return;

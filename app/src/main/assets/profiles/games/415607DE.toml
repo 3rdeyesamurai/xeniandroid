@@ -1,0 +1,17 @@
+# Per-title profile: Wolfenstein (title ID 415607DE).
+# Copied to <filesDir>/xenia/config/415607DE.config.toml; its keys override the base profile
+# for this title only, and keys it omits keep the base value.
+# Fold 7 run on 2026-12-25 with the base profile (occlusion_query = "strict",
+# framerate_limit = 0): a 3494 ms late-bound pipeline wait at frame 449, then
+# "Failed to submit Vulkan sparse binds" at frame 455 and VK_ERROR_DEVICE_LOST at
+# frame 456. These keys do not change sparse binding. The effect of the keys below
+# is unverified on device.
+
+[GPU]
+# Device default is strict, so the guest waits on query results. fast writes a cached
+# result and corrects it when the GPU answers (gpu/command_processor.cc:61). It does
+# not remove late-bound pipeline waits, and it does not recover a lost Vulkan device.
+occlusion_query = "fast"
+# Host present cap; guest vblanks stay at 60 Hz, and the thermal governor applies
+# min(30, its target). 30 divides 120 Hz (gpu/gpu_flags.cc:76).
+framerate_limit = 30

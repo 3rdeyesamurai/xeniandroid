@@ -76,6 +76,7 @@ Behaviour the app relies on:
 typedef struct XeFrameMetrics {
     uint64_t frame_index, frame_time_ns, cpu_work_ns, gpu_work_ns;
     uint32_t draw_calls, gmem_loads, gmem_stores, fbo_switches, shader_compile_stalls;
+    uint32_t pipeline_cache_hits, pipeline_cache_lookups;
     uint64_t jit_cache_used_bytes, jit_cache_cap_bytes;
 } XeFrameMetrics;
 

@@ -22,3 +22,7 @@
 | `45410968` | `45410968.toml` | Crysis |
 | `4D53085B` | `4D53085B.toml` | Halo: Reach |
 | `4156084E` | `4156084E.toml` | Prototype |
+| `454108EF` | `454108EF.toml` | Bulletstorm |
+| `415607DE` | `415607DE.toml` | Wolfenstein |
+| `41560816` | `41560816.toml` | X-Men Origins: Wolverine |
+| `454108E6` | `454108E6.toml` | Skate 3 |

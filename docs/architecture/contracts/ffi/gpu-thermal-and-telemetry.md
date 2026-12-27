@@ -127,9 +127,15 @@ int32_t xe_adpf_ndk_report_work(int64_t actual_work_ns);
 void    xe_adpf_ndk_stop(void);
 ```
 
-`xe_rt_on_frame_presented` calls the same `step` with `cpu_work_ns + gpu_work_ns` and returns the target. The host applies `target_fps` to upstream's `framerate_limit` only while the tier is above Cool, as `min(profile limit, target)`; at Cool it restores the profile's own limit (0 = unlimited).
+`xe_rt_on_frame_presented` calls the same `step` with `cpu_work_ns + gpu_work_ns` and returns the target. The host applies `target_fps` to upstream's `framerate_limit` only while the tier is above Cool, as `min(profile limit, target)`; at Cool it restores the profile's own limit (0 = unlimited). The governor does not read the session `driver_name`, does not branch on Turnip versus the stock driver, and does not call `sched_setaffinity` ([ADR-0014](../../adr/0014-turnip-thermal-governance-and-surgical-thread-bins.md)). Thermal policy stays driver-agnostic.
 
-**Thread bins.** `void xe_rt_apply_thread_bins(void)` (`xenia_android_ffi.h`) is called by the host on the same 500 ms tick while a title boots or runs. On every fourth call the runtime reads the names and CPU time of the process's threads from `/proc/self/task` and restricts the service bin (threads named `GPU Commands`, `GPU Frame limit`, `Audio Worker`, `Audio Media Pla`, `Guest Scheduler`, `Guest I/O`, `Kernel Dispatch`) to the cores whose `cpu_capacity` is below the largest, with `sched_setaffinity`. A service thread at or above 720 per mille of one core over a scan is released to every core and bound again at or below 460. A thread outside the bin that carries the bin's core set inherited it from the thread that started it and gets the full set back. Guest processor threads and every other thread are not touched. When every core has the same capacity the call does nothing. The debug property `debug.xf7.thread_bins=0` releases every bound thread within one scan. The constants are W10 to W13 in `docs/architecture/wolfram-derivations.md`; Android and Linux only.
+**Thread bins.** `void xe_rt_apply_thread_bins(void)` (`xenia_android_ffi.h`) is called by the host on the same 500 ms tick while a title boots or runs. The signature does not change. On every fourth call the runtime reads the names and CPU time of the process's threads from `/proc/self/task` and applies `sched_setaffinity`. Masks come from each online core's `cpu_capacity`: `all` is every such core, `slow` is every core below the largest capacity, `fast` is every core at the largest capacity. Production code must not hardcode core indices, the recorded Fold 7 masks, or a clock in GHz. When every core has the same capacity, or `fast` or `slow` is empty, the call does nothing. The runtime reads the governor tier from `GLOBAL_ADPF` (`current_tier`, and degraded); the host does not pass a new argument. Bins do not branch on `driver_name`.
+
+While the governor is Cool and not degraded: the service bin (threads named `GPU Commands`, `GPU Frame limit`, `Audio Worker`, `Audio Media Pla`, `Guest Scheduler`, `Guest I/O`, `Kernel Dispatch`) is restricted to `slow`; compiler threads named `Vulkan Pipeline`, `Shader Translat` or `Precompile` default to `slow`; the single busiest thread whose name starts with `Guest CPU` is preferred on `fast`; every other `Guest CPU*` thread is restricted to `slow`. `GPU Commands` stays on `slow` (W11). A service or compiler thread at or above 720 per mille of one core over a scan is released to `all` and bound again at or below 460. Compiler threads are also released to `all` while the last frame report's shader-compile stall delta is non-zero, and rebound when a later report has delta 0; compiler thread count is not reduced. The preferred guest does not use 720 as a Cool overflow line.
+
+The preferred guest, the other `Guest CPU*` threads, and the compilers are released to `all` when the tier is Warm or Throttled, when the governor is degraded, when `sched_setaffinity` fails for that thread, or when `fast` intersected with the online set is empty. Service threads keep the `slow` bin and the 720/460 rule in those tiers.
+
+A thread that is not in a bin and that carries a bin mask inherited from the thread that started it gets `all` back. The log writer and every other unmatched thread are not placed by class. The debug property `debug.xf7.thread_bins=0` releases every bound thread within one scan. Observe placement with `Cpus_allowed_list`. The constants are W10 to W20 in `docs/architecture/wolfram-derivations.md`; Android and Linux only. No per-frame FFI is added.
 
 ---
 
@@ -146,9 +152,11 @@ int32_t xe_tel_push_record(const uint8_t* record_64b);
 
 /// [LOCK-FREE] Writes the compact latest-slot summary
 /// {"frame_index":N,"fps":F,"frame_time_us":N,"thermal_tier":0..2,"adpf_target_fps":N,"dropped_records":N,
-///  "thermal_headroom":F,"driver_name":"..."}
+///  "thermal_headroom":F,"shader_compile_stalls_total":N,"pipeline_cache_hit_rate":F,
+///  "audio_underruns_total":N,"driver_name":"..."}
 /// and truncates to buf_cap. An empty ring yields zeros. "thermal_headroom" is left out until the
-/// system has reported one. "driver_name" is the session's driver: "System Vulkan driver" unless a
+/// system has reported one. Stall, cache and audio fields are left out until their producer has
+/// reported a sample. "driver_name" is the session's driver: "System Vulkan driver" unless a
 /// custom driver's library is open.
 int32_t xe_tel_snapshot_hud(uint8_t* out_json_buf, size_t buf_cap, size_t* out_len);
 

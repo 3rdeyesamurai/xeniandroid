@@ -63,7 +63,7 @@ pub struct TelemetrySlot {
 const _: () = assert!(core::mem::size_of::<TelemetrySlot>() == 64);
 ```
 
-The ring header is 192 bytes (three cache lines) and the default capacity is `1 << 12` = 4096 slots (256 KiB). `xe_rt_on_frame_presented` fills `audio_underruns_delta`, `io_read_stalls_delta` and `pipeline_cache_hit_permille` with 0, so those fields carry no measurement; `adpf_target_fps` is the governor's target (60 at tier 0). `flags` bit 2 (`hud_on`) is part of the layout but the runtime does not set it.
+The ring header is 192 bytes (three cache lines) and the default capacity is `1 << 12` = 4096 slots (256 KiB). `xe_rt_on_frame_presented` fills `shader_stalls` from the Vulkan pipeline cache wait count, `audio_underruns_delta` from `xe_audio_get_stats`, and `pipeline_cache_hit_permille` from pipeline lookups in that window. `io_read_stalls_delta` stays 0. `adpf_target_fps` is the governor's target (60 at tier 0). `flags` bit 2 (`hud_on`) is part of the layout but the runtime does not set it.
 
 ---
 
@@ -82,3 +82,4 @@ The ring header is 192 bytes (three cache lines) and the default capacity is `1 
 4. **CSV / JSON Export Mapping:**
    - JSON exports wrap header metadata (`schema_version`, `host_page_size_bytes`, `driver_sha256`, `verification_status`) + summary percentiles (`fps_median`, `frame_time_p95_ms`, `frame_time_p99_ms`) + `records[]` validated against [telemetry_ring.schema.json](telemetry_ring.schema.json).
    - CSV exports emit one row per `TelemetrySlot` with matching column names and a leading comment line `# schema_version=1.0.0`.
+5. **Compact HUD snapshot (`xe_tel_snapshot_hud`):** the latest slot plus session totals. `shader_compile_stalls_total` is omitted until at least one frame record has been pushed. `pipeline_cache_hit_rate` is omitted until a pipeline lookup has been counted. `audio_underruns_total` is omitted until the audio engine has returned a stats snapshot. A missing field stays absent; the HUD shows `n/a` rather than a fabricated zero.

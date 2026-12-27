@@ -44,6 +44,8 @@ typedef struct XeFrameMetrics {
   uint32_t gmem_stores;
   uint32_t fbo_switches;
   uint32_t shader_compile_stalls;
+  uint32_t pipeline_cache_hits;
+  uint32_t pipeline_cache_lookups;
   uint64_t jit_cache_used_bytes;
   uint64_t jit_cache_cap_bytes;
 } XeFrameMetrics;

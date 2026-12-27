@@ -21,7 +21,7 @@ int32_t step_adpf(uint64_t actual_work_ns, uint64_t now_monotonic_ns,
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_xenia_fold7_nativebridge_NativeRuntime_nativeTelSnapshotHud(
     JNIEnv* env, jclass /*clazz*/) {
-  char buf[512];
+  char buf[768];
   size_t out_len = 0;
   const int32_t rc = xe_tel_snapshot_hud(
       reinterpret_cast<uint8_t*>(buf), sizeof(buf) - 1, &out_len);
