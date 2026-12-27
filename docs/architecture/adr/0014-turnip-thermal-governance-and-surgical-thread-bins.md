@@ -2,6 +2,7 @@
 
 - **Status:** Accepted (Principal Systems Architect, 2026-12-26). Binding for Phase 2 on `fable/m5-perf-60fps`. Nothing in this ADR is verified on a Galaxy Z Fold 7.
 - **Date:** 2026-12-26
+- **Amended by:** [ADR-0015](0015-measured-thermal-thresholds-and-two-prime-cores.md): up to one heavy guest per fast core, compilers always on the slower cores, bins that hold in every tier, and new thermal thresholds. Where the two differ, ADR-0015 applies.
 - **Inputs:** PRD v0.1 (2026-12-26) decisions D-1 to D-7; [ADR-0013](0013-turnip-adrenotools-sustained-30-and-pipeline-cache.md) (Turnip load, Sustained 30, driver-agnostic thermal honesty); [`thread_bins.rs`](../../../emulator-core/src/main/rust/crates/xenia-android-runtime/src/thread_bins.rs); [`adpf_governor`](../../../emulator-core/src/main/rust/crates/adpf_governor/src/lib.rs); [`m4-verification.md`](../m4-verification.md) sections 8.2 to 8.6; [`wolfram-derivations.md`](../wolfram-derivations.md) W10 to W13 and the new W14 to W20 models.
 - **Amends:** the thread-bin paragraph of [`contracts/ffi/gpu-thermal-and-telemetry.md`](../contracts/ffi/gpu-thermal-and-telemetry.md). W11's sentence "guest processor threads keep every core" is superseded by decision 3 below.
 - **Contract:** [`contracts/ffi/gpu-thermal-and-telemetry.md`](../contracts/ffi/gpu-thermal-and-telemetry.md) section 3.

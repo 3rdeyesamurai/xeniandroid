@@ -187,6 +187,23 @@ In both runs of 8.2 the busiest guest thread is busy about 97% of the time at 24
 
 The same title was sampled on commit `4f460b6` in a later scene (a guest dialog over a 3D view): 30.0 FPS for a 30 s sample on a cool phone, then 24 and 20 FPS as the tiers rose. There the graphics command thread spent 68% to 82% of a core in the kernel and ran on cores 6 and 7. That scene was not reached again on commit `070c895`, so what the thread bins and P17 do in it is unmeasured.
 
+### 8.7 What a frame-rate cap changes
+
+Two sessions of a measurement build (commit `0fd8974` plus a debug property that switches the cap; not one of the APKs in section 3), the same scene, no input. Each session starts with 100 s under the governor's own cap and then alternates eight 80 s segments between a cap and no cap, switched with the property. Samples every 2 s; the frame rate is from the app's diagnostics export in 20 s windows; the temperature is the mean of the last 30 s of a segment. In both sessions Warm entered at 39.0 C and capped at 24 FPS.
+
+| | 24 FPS cap | No cap | 30 FPS cap | No cap |
+|---|---|---|---|---|
+| Session | first | first | second | second |
+| Frame rate in whole windows | 24.0 FPS | 59.4 to 60.1 FPS | 30.0 FPS | 59.6 to 60.0 FPS |
+| Process CPU time per segment (share of one core) | 153.7, 154.7, 152.3, 153.3% | 191.7, 184.8, 188.6, 192.7% | 160.2, 162.1, 162.1, 162.6% | 191.1, 191.3, 192.2, 192.7% |
+| Skin temperature per segment, in order | 38.50, 38.50, 40.25, 40.26 C | 38.80, 39.75, 40.50, 40.60 C | 42.55, 42.69, 42.96, 42.75 C | 42.91, 42.98, 42.89, 42.97 C |
+| Change at a switch, counted as cap off minus cap on (7 switches) | median 0.30 C, -0.50 to +1.25 | | median 0.22 C, -0.07 to +0.36 | |
+| System thermal status | 0, then 1 from the fourth segment | | 2 throughout | |
+
+What this shows: without a cap the opening scene runs at 60 FPS; a cap removes 29 (30 FPS) to 37 (24 FPS) points of process CPU on average and a few tenths of a degree, inside 20 to 30 s of the switch. What it does not show: a cap's effect in a scene whose load follows the frame rate, or the effect of a 20 FPS cap, which was not run. The first session also drifted from 38.5 to 40.6 C over 13 minutes and rose 1.3 C in 30 s inside one uncapped segment for a reason the samples do not show, so single switches scatter widely and the median is the figure used. The second session began on a phone still warm from the first (37.9 C at launch, 42.2 C at the boot peak).
+
+The thresholds in `adpf_governor` are derived from these runs (W22, [ADR-0015](adr/0015-measured-thermal-thresholds-and-two-prime-cores.md)).
+
 ## 9. Prototype play capture, 2026-12
 
 A diagnosis of one play session, not a test of a fix. On 2026-12-24 the phone of section 8 ran a debug build with the core linked, from the working tree of branch `fable/m5-perf-60fps`; the capture does not record which APK (no hash). The owner played title 4156084E with input, so this is not the opening scene of section 8, and what was on screen was not recorded. The raw files are on the owner's build machine, not in the repository: `logcat.txt` (23:26:32 to 23:42:39), `samples.txt` (written by `sampler.sh`, 60 samples about 2.4 s apart, 23:27:40 to 23:30:04), and the emulator's `config.toml`. Output of the per-thread script (`threads.sh`) was not saved, so no per-thread CPU figure for the play itself exists.

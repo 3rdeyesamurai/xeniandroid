@@ -16,17 +16,20 @@ M4: the patched Xenia core is built from source and linked into `libxenia_androi
 - Rust runtime facade over the host (`xe_rt_launch_title`, `xe_rt_core_status`, pause, stop, last error) and the frozen pause, status, error and input-connection contract (`ffde55f`, `4244a51`).
 - App launch flow: `TitleLauncher`, `TitlePauser`, status polling, stop with process restart, exact 16:9 viewports for the inner display, cover display and tabletop posture, and a screen that says when the core is not linked (`b1e14d9`, `6a4c27e`, `bb22b1e`).
 - Library: titles from the app's own games folder (`.iso`, `.xex`, Games on Demand and Arcade packages) and `.iso` files from folders picked through the Storage Access Framework (`1f673a1`).
-- Per-title presets are installed to `<filesDir>/xenia/config/<TITLEID>.config.toml` only when absent, so user edits survive (`6a4c27e`).
+- Per-title presets are installed to `<filesDir>/xenia/config/<TITLEID>.config.toml`. An app update replaces a preset nobody edited, keeps an edited one, and saves a preset of unknown origin as `.bak` before replacing it.
 - The host votes for the display rate a title presents at with `ANativeWindow_setFrameRate` (`9c408fe`).
 - Upstream patches P11 (FFmpeg for XMA), P12 (`XENIA_ANDROID_MARCH`), P13 (`vulkan_debug_utils` cvar, off on Android), P14 (an ELF module is not treated as a XEX) and P15 (descriptor-backed `/proc/self/fd/N` paths) (`cd925f7`, `302e0dc`, `8268eb4`, `733527a`).
 - Synthetic launch fixtures (`scripts/smoke/make_synthetic_guest.py`): a PowerPC ELF, disc images, a title-ID-only XEX header and an invalid file (`cd925f7`, `3a6ee9f`).
 - ADR-0011, `docs/architecture/m4-verification.md` and `docs/architecture/wolfram-derivations.md` (`9f84b43`).
 - Thread bins (`xe_rt_apply_thread_bins`, called from the host's tick): the graphics command, frame limiter, audio, guest scheduler, guest I/O and kernel dispatch threads are bound to the cores below the highest `cpu_capacity`; a thread that is busy for 72% of a core is released and is bound again below 46%. The guest processor threads keep every core. `setprop debug.xf7.thread_bins 0` turns it off. The constants are W10 to W13 in `docs/architecture/wolfram-derivations.md`. On the one phone and scene measured the bins made no measurable difference, because the kernel already placed these threads that way (`070c895`).
-- ADR-0014 surgical thread bins: the highest-`cpu_capacity` cores prefer the busiest `Guest CPU*` while Cool; other guest, compiler, audio and graphics-service threads keep their lower-capacity or unrestricted placement; Warm, Throttled, degraded thermal state, affinity failure and the kill switch overflow guests and compilers to every core. Mesa Turnip and the stock Vulkan driver share the same `adpf_governor` policy. P17's 200-loop spin window is unchanged. Device affinity, FPS and temperature effects remain unverified.
+- Thread placement (ADR-0014, ADR-0015): the busiest `Guest CPU*` thread is pinned to the highest-`cpu_capacity` cores, and a second one joins it when it fills its core. Shader compilers, audio, graphics-service, log and light guest threads stay on the slower cores in every thermal tier. Mesa Turnip and the stock driver share the same governor. Effects on a title are unverified on device.
+- Upstream patch P23: a failed `vkQueueBindSparse` logs its `VkResult`, the bind count and the recent submissions.
 - Upstream patches P17 (the idle graphics command thread spins 200 times and then blocks on its event, instead of 500 `sched_yield` calls) and P18 (the log writer blocks while idle). P18 removed the log writer's 4.1% of a core on the phone; P17 made no measurable difference in the scene measured (`5939eb9`).
 - The HUD snapshot carries `thermal_headroom` and `driver_name`, and the overlay shows both (`7baf80c`).
 
 ### Changed
+- Thermal thresholds: Warm enters at headroom 0.92 (42.6 C on the Fold 7) and caps at 30 FPS; Throttled enters at 0.97 (44.1 C) and caps at 20 FPS (ADR-0015).
+- `415607DE` allocates guest memory on the GPU at start (`vulkan_sparse_shared_memory = false`), because its recorded device loss followed a failed sparse bind. Unverified on device.
 - The Vulkan loader handle for P1 comes from the Rust runtime and is the Android system loader opened at run time; `libvulkan.so` is never a `DT_NEEDED` entry (`baf3c35`, ADR-0011, amends ADR-0004 decision 4).
 - Thermal governor: base target is 60 fps; the target reaches upstream's `framerate_limit` only while the thermal tier is above Cool, and the profile's own limit is restored at Cool. `TU_DEBUG=sysmem` is exported once at `xe_rt_init`, so the switch applies at the next app start (`5b094e3`, `ce0808e`, `7c3ab3c`).
 - Launch hands the runtime a duplicate of the SAF descriptor and keeps it until the next launch or shutdown (`5b094e3`, `733527a`).
@@ -51,7 +54,7 @@ M4: the patched Xenia core is built from source and linked into `libxenia_androi
 - Patch P8 (an upstream audio driver). Audio output is the host's `RustAudioDriver`, which needs no upstream change; the queue has no P8 (`94dba65`).
 
 ### Known gaps
-- On-device framerate and behaviour are known for one title in one scene on one phone ([`docs/architecture/m4-verification.md`](docs/architecture/m4-verification.md), section 8). In that scene the Warm thermal tier is entered 7.5 s after the first frame and holds the title at 24 FPS.
+- On-device framerate and behaviour are known for one title in one scene on one phone ([`docs/architecture/m4-verification.md`](docs/architecture/m4-verification.md), section 8).
 - The diagnostics export writes placeholders for the device model, the title ID and the verification status.
 - The bundled Turnip driver is unusable until a hooked loader (libadrenotools, not vendored) is added; the device's own Vulkan driver is used.
 - No touch controls (a gamepad is required), no rumble, no Xbox music player audio.

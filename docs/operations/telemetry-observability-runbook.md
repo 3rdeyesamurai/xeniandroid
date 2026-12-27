@@ -203,7 +203,7 @@ jq -r '.records|length,(.[0].timestamp_ns),(.[-1].timestamp_ns)' telemetry.json
 
 ### 6.1 Threshold table
 
-Reference target for the absolute columns = NFR-1 "30 FPS sustained while cool" (33.3 ms). The governor's base target is 60 FPS (`BASE_TARGET_FPS`); tier 1 caps it at `min(base, 24)` FPS and tier 2 at `min(base, 20)` FPS, and the host applies the cap to the frame limit only while the tier is above Cool (`adpf_governor`). The hitch counter's budget follows each record's own `adpf_target_fps` (25 ms at 60, 62.5 ms at 24). "Regression" column = `compare` default (From code). Absolute columns are **Proposed (SRE)** unless marked.
+Reference target for the absolute columns = NFR-1 "30 FPS sustained while cool" (33.3 ms). The governor's base target is 60 FPS (`BASE_TARGET_FPS`); tier 1 caps it at `min(base, 30)` FPS and tier 2 at `min(base, 20)` FPS, and the host applies the cap to the frame limit only while the tier is above Cool (`adpf_governor`). The hitch counter's budget follows each record's own `adpf_target_fps` (25 ms at 60, 62.5 ms at 24). "Regression" column = `compare` default (From code). Absolute columns are **Proposed (SRE)** unless marked.
 
 | Signal | Source / computation | Healthy | Warn | Alert | Regression (`compare` default) |
 |---|---|---|---|---|---|
@@ -213,14 +213,14 @@ Reference target for the absolute columns = NFR-1 "30 FPS sustained while cool" 
 | **Frame-time p99** | `frame_pacing.p99_ms` | ≤ 50 ms | > 50 – 66.7 ms | > 66.7 ms (two missed frames) | +15 % |
 | **Frame-time spikes** | `severe_hitch_count` (> 50 ms, From code), `hitch_count`, `stutter_ratio` | severe 0, stutter ≤ 1 % | stutter 1 – 5 % or any severe | stutter > 5 % or severe ≥ 10 per minute | hitches +3 |
 | **Thermal throttling** | `thermal.peak_tier`, `time_in_tier_pct`, `transitions` | peak T0 (cool run) | peak T1, or T1 > 25 % of time | peak T2, or T2 > 10 % of time, or > 4 transitions in 5 min (every tier change after the first waits a 30 s dwell, so flapping should not occur) | peak tier +0 |
-| **Thermal headroom** | `thermal_headroom` per record (0 – 2.0) | < 0.80 (T1 entry, From code; 0.70 with Thermal Mode) | ≥ 0.80 | ≥ 0.95 (T2 entry; 0.85 with Thermal Mode) | — |
+| **Thermal headroom** | `thermal_headroom` per record (0 – 2.0) | < 0.92 (T1 entry, From code; 0.82 with Thermal Mode) | ≥ 0.92 | ≥ 0.97 (T2 entry; 0.87 with Thermal Mode) | — |
 | **GMEM thrashing** (inert today, F-7) | `gmem_ops_per_frame_mean` = (loads + stores)/frame; `fbo_switches_per_frame_mean` | within +20 % of the title's own baseline | +20 – 100 % | > +100 % *and* p99 alert | +20 % |
 | **Audio underruns** | `audio_underruns_total` | 0 | 1 – 2 per session | ≥ 3 per minute or any burst coinciding with severe hitches | any increase (+0) |
 | **Shader compile stalls** | `gpu.shader_stalls_total` | 0 | 1 – 2 | ≥ 3 per minute after warm-up | +2 |
 | **JIT cache pressure** (inert today, F-7) | `jit_peak_occupancy_pct`, `jit_eviction_events` | < 75 % | 75 – 90 % | > 90 % or evictions rising | evictions +2 |
 | **Data quality** | `dropped_records`, `frame_count` (records, about two per second) | 0, ≥ 120 | 1 – 100 | > 100 (export more often) | — |
 
-Calibration: absolute numbers marked Proposed are placeholders. Replace them with title-specific values after the first accepted on-device baseline (NFR-1 leaves the p99 bound "agreed at Gate 2"; it is not defined in the repo). The 38–43 °C skin-temperature calibration of the 0.80/0.95 headroom thresholds (FR-THM-4) can only come from the device.
+Calibration: absolute numbers marked Proposed are placeholders. Replace them with title-specific values after the first accepted on-device baseline (NFR-1 leaves the p99 bound "agreed at Gate 2"; it is not defined in the repo). The 38–43 °C skin-temperature calibration of the 0.92/0.97 headroom thresholds (FR-THM-4) can only come from the device.
 
 ### 6.2 Playbooks
 
