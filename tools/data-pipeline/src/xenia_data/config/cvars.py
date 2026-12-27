@@ -57,6 +57,15 @@ CVARS: tuple[CVar, ...] = (
         "strict",
         enum=("fake", "fast", "fast-alt", "strict"),
     ),
+    # True uses the host's reciprocal, square root, exponent and logarithm instead of the Xenos
+    # lookup tables (patch P24).
+    CVar(
+        "GPU",
+        "spirv_native_estimates",
+        "bool",
+        "gpu/spirv_shader_translator_alu.cc:23",
+        False,
+    ),
     CVar(
         "Vulkan",
         "vulkan_dynamic_rendering",

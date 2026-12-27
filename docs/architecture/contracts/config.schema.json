@@ -91,6 +91,11 @@
           ],
           "default": "strict",
           "description": "src/xenia/gpu/command_processor.cc:61"
+        },
+        "spirv_native_estimates": {
+          "type": "boolean",
+          "default": false,
+          "description": "src/xenia/gpu/spirv_shader_translator_alu.cc:23"
         }
       }
     },

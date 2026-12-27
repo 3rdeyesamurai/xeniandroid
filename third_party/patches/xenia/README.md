@@ -2,13 +2,13 @@
 
 Minimal numbered patches applied on top of `has207/xenia-edge @ 8f8d7a3c70a388715e58161fdddbc98f921d0b8a` (`NFR-17`).
 Applied in file-name order to a clean checkout of that commit, the queue gives tree
-`e92d82d4b0d032c2e389ffa928fcf32b716e04f4`. Check it without touching a working tree:
+`bf84ba7132c1a187c7f75e6fb1d5624fcdc409c0`. Check it without touching a working tree:
 
 ```bash
 export GIT_INDEX_FILE="$(mktemp -u)"
 git read-tree 8f8d7a3c70a388715e58161fdddbc98f921d0b8a
 for p in /path/to/third_party/patches/xenia/p*.patch; do git apply --cached "$p"; done
-git write-tree   # e92d82d4b0d032c2e389ffa928fcf32b716e04f4
+git write-tree   # bf84ba7132c1a187c7f75e6fb1d5624fcdc409c0
 ```
 
 Patch numbers are stable identifiers that code and docs refer to, so they are never reused.
@@ -39,3 +39,4 @@ There is no P8: audio output is the host's `RustAudioDriver`
 | P21 | `p21-vulkan-gpu-telemetry-counters.patch` | `src/xenia/gpu/command_processor.h`, `src/xenia/gpu/vulkan/vulkan_command_processor.h`, `vulkan_pipeline_cache.{h,cc}` | M5 | Counts pipeline lookups, cache hits and draw/submission waits on shader translation or pipeline creation, and exposes the session totals through `CommandProcessor::ReadGpuTelemetryCounters` so the Android HUD can show shader stalls and pipeline cache hit rate. |
 | P22 | `p22-vulkan-max-storage-buffer-range.patch` | `src/xenia/gpu/vulkan/vulkan_texture_cache.cc`, `vulkan_render_target_cache.cc` | M5 | Keep texture-load and resolve storage-buffer descriptors legal when `maxStorageBufferRange` is below the 512 MiB shared-memory size: align offsets, clamp ranges, split oversized binds, and make `guest_offset` / `dest_base` relative to the bound window. The persistent 512 MiB set is unchanged when the limit allows it. |
 | P23 | `p23-vulkan-sparse-bind-failure-log.patch` | `src/xenia/gpu/vulkan/vulkan_command_processor.cc` | M5 | Log the `VkResult`, the bind count and the recent submissions when `vkQueueBindSparse` fails, so a device loss that began earlier can be told from a rejected bind. |
+| P24 | `p24-spirv-native-estimates.patch` | `src/xenia/gpu/spirv_shader_translator_alu.cc` | M5 | `spirv_native_estimates` cvar (default false): translate the guest reciprocal, square root, exponent and logarithm to the host's own instructions instead of indexed copies of the Xenos lookup tables. The Adreno 830 driver 0800.64.8 hangs in vertex shaders that index both the reciprocal and the inverse square root table. |
