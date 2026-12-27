@@ -67,19 +67,42 @@ class EmulationTest {
         val dir = tmp.root.resolve("xenia/config")
         val launcher = TitleLauncher(rt, FakeProfileSource(), dir)
         assertEquals(LaunchOutcome.Launched, launcher.launch("/games/a.iso"))
-        assertEquals(listOf("4D5307D5.config.toml"), dir.list()!!.toList())
+        assertEquals(listOf("4D5307D5.config.toml", "4D5307D5.shipped.toml"), dir.list()!!.sorted())
         assertEquals("[Profile]\ntitle_id = \"4D5307D5\"\n", dir.resolve("4D5307D5.config.toml").readText())
         assertEquals(listOf("/games/a.iso" to "[GPU]\nbase = true\n"), rt.launchRequests)
     }
 
     @Test
-    fun launchKeepsAPresetThatAlreadyExists() {
+    fun anUpdateReplacesAnUntouchedPresetAndKeepsAnEditedOne() {
+        val rt = FakeRuntimeBridge().apply { launchStatus = XeStatus.OK }
+        val dir = tmp.root.resolve("xenia/config")
+        val launcher = TitleLauncher(rt, FakeProfileSource(), dir)
+        val preset = dir.resolve("4D5307D5.config.toml")
+        val shipped = dir.resolve("4D5307D5.shipped.toml")
+        launcher.launch("/games/a.iso")
+        val bundled = preset.readText()
+
+        preset.writeText("older bundled text")
+        shipped.writeText("older bundled text")
+        launcher.launch("/games/a.iso")
+        assertEquals(bundled, preset.readText())
+        assertEquals(bundled, shipped.readText())
+
+        preset.writeText("edited by the user")
+        launcher.launch("/games/a.iso")
+        assertEquals("edited by the user", preset.readText())
+        assertEquals(2, dir.list()!!.size)
+    }
+
+    @Test
+    fun aPresetWithNoRecordIsReplacedAndItsContentKeptAsABackup() {
         val rt = FakeRuntimeBridge().apply { launchStatus = XeStatus.OK }
         val dir = tmp.root.resolve("xenia/config")
         dir.mkdirs()
-        dir.resolve("4D5307D5.config.toml").writeText("edited by the user")
+        dir.resolve("4D5307D5.config.toml").writeText("from an older app")
         TitleLauncher(rt, FakeProfileSource(), dir).launch("/games/a.iso")
-        assertEquals("edited by the user", dir.resolve("4D5307D5.config.toml").readText())
+        assertEquals("[Profile]\ntitle_id = \"4D5307D5\"\n", dir.resolve("4D5307D5.config.toml").readText())
+        assertEquals("from an older app", dir.resolve("4D5307D5.config.toml.bak").readText())
     }
 
     @Test

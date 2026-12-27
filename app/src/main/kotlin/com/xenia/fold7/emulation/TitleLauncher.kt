@@ -29,8 +29,10 @@ sealed interface LaunchOutcome {
 }
 
 /**
- * Starts a title: writes the bundled per-title presets to `<presetDir>/<ID>.config.toml` unless that file exists (so edits
- * made by the user or saved by the emulator survive), then calls `launchTitle(uriKey, baseProfileToml)`.
+ * Starts a title: writes the bundled per-title presets to `<presetDir>/<ID>.config.toml`, then calls
+ * `launchTitle(uriKey, baseProfileToml)`. `<ID>.shipped.toml` beside a preset records the text the app wrote, so an app
+ * update replaces a preset nobody edited and leaves an edited one alone. A preset with no record gets the bundled text, and
+ * its old content is kept as `<ID>.config.toml.bak`.
  *
  * Every launch path goes through [launch], which refuses while [driverReady] is false: a title started before the driver
  * start-up sequence would create its Vulkan device on whatever loader happened to be first.
@@ -77,7 +79,17 @@ class TitleLauncher(
         if (!presetDir.isDirectory && !presetDir.mkdirs()) throw IOException("cannot create ${presetDir.path}")
         for ((asset, target) in names) {
             val file = File(presetDir, target)
-            if (!file.exists()) file.writeText(profiles.readGamePreset(asset))
+            val shipped = File(presetDir, target.replace(".config.toml", ".shipped.toml"))
+            val bundled = profiles.readGamePreset(asset)
+            if (file.exists() && file.readText() != bundled) {
+                if (!shipped.exists()) {
+                    file.copyTo(File(presetDir, "$target.bak"), overwrite = true)
+                } else if (file.readText() != shipped.readText()) {
+                    continue
+                }
+            }
+            file.writeText(bundled)
+            shipped.writeText(bundled)
         }
     }
 

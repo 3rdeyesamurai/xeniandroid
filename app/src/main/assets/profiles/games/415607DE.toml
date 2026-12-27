@@ -4,8 +4,8 @@
 # Fold 7 run on 2026-12-25 with the base profile (occlusion_query = "strict",
 # framerate_limit = 0): a 3494 ms late-bound pipeline wait at frame 449, then
 # "Failed to submit Vulkan sparse binds" at frame 455 and VK_ERROR_DEVICE_LOST at
-# frame 456. These keys do not change sparse binding. The effect of the keys below
-# is unverified on device.
+# frame 456, which ends the app at the menu. vulkan_sparse_shared_memory below removes
+# those binds. The effect of the keys below is unverified on device.
 
 [GPU]
 # Device default is strict, so the guest waits on query results. fast writes a cached
@@ -15,3 +15,9 @@ occlusion_query = "fast"
 # Host present cap; guest vblanks stay at 60 Hz, and the thermal governor applies
 # min(30, its target). 30 divides 120 Hz (gpu/gpu_flags.cc:76).
 framerate_limit = 30
+
+[Vulkan]
+# Back all 512 MiB of guest memory on the GPU at start, so no vkQueueBindSparse runs and no
+# shader can read a page that has no memory yet. Costs up to 512 MiB of RAM; the phone's
+# driver allows 1 GiB in one allocation (gpu/vulkan/vulkan_shared_memory.cc:27).
+vulkan_sparse_shared_memory = false

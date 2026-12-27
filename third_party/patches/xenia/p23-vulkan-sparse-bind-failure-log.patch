@@ -1,0 +1,16 @@
+diff --git a/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+index 6cbce1b..4648f96 100644
+--- a/src/xenia/gpu/vulkan/vulkan_command_processor.cc
++++ b/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+@@ -6107,7 +6107,10 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+             queue_acquisition.queue(), 1, &bind_sparse_info, VK_NULL_HANDLE);
+       }
+       if (bind_sparse_result != VK_SUCCESS) {
+-        XELOGE("Failed to submit Vulkan sparse binds");
++        XELOGE("Failed to submit Vulkan sparse binds - VkResult: {}, binds: {}",
++               static_cast<int32_t>(bind_sparse_result),
++               sparse_memory_binds_.size());
++        LogRecentSubmissions("sparse-bind-failure");
+         return false;
+       }
+       current_submission_wait_semaphores_.push_back(bind_sparse_semaphore);

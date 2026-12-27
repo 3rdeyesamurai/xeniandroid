@@ -103,6 +103,11 @@
           "default": true,
           "description": "src/xenia/gpu/vulkan/vulkan_command_processor.cc:43"
         },
+        "vulkan_sparse_shared_memory": {
+          "type": "boolean",
+          "default": true,
+          "description": "src/xenia/gpu/vulkan/vulkan_shared_memory.cc:27"
+        },
         "vulkan_mid_frame_submission_draws": {
           "type": "integer",
           "minimum": 0,

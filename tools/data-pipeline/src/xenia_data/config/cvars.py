@@ -64,6 +64,15 @@ CVARS: tuple[CVar, ...] = (
         "gpu/vulkan/vulkan_command_processor.cc:43",
         True,
     ),
+    # False allocates the whole 512 MiB shared-memory buffer at start instead of binding 4 MiB
+    # pieces to it with vkQueueBindSparse while the title runs.
+    CVar(
+        "Vulkan",
+        "vulkan_sparse_shared_memory",
+        "bool",
+        "gpu/vulkan/vulkan_shared_memory.cc:27",
+        True,
+    ),
     # EndSubmissionIfGpuStarved() only tests draw counts that are multiples of 16, so a
     # threshold behaves as 16 * ceil(T / 16); 0 disables the mid-frame flush.
     CVar(
