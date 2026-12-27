@@ -1,6 +1,6 @@
 # ADR-0015: Measured Thermal Thresholds and Two Prime Cores for Guest Threads
 
-- **Status:** Accepted (2026-12-27). The thresholds come from phone measurements; the build that carries them and the thread placement below are unverified on device.
+- **Status:** Accepted (2026-12-27). The thresholds come from phone measurements; the thread placement was checked on a Fold 7 in one title (see Verification). Effects on heat and frame rate are not measured.
 - **Date:** 2026-12-27
 - **Inputs:** `docs/PRD.md` (FR-THM-3, FR-THM-4); [`m4-verification.md`](../m4-verification.md) sections 8.2, 8.5 and 8.7; [`wolfram-derivations.md`](../wolfram-derivations.md) W10 to W13, W21 and W22.
 - **Amends:** [ADR-0014](0014-turnip-thermal-governance-and-surgical-thread-bins.md): the preferred-guest rule, the compiler release and the release of bins in the Warm and Throttled tiers. Its decision that one governor serves Turnip and the stock driver stays.
@@ -37,3 +37,4 @@
 
 - `thread_bins` unit tests cover the election, the masks and the failed-affinity fallback. `adpf_governor` unit tests pin the constants and place the measured temperatures in their tiers.
 - On a device: `Cpus_allowed_list` of the `Guest CPU*`, compiler and audio threads while a title runs, and the tier in the HUD.
+- 2026-12-27, Fold 7, device driver, title `4156084E` at its sign-in screen: the busiest guest thread was allowed on cores 6-7 only; every other `Guest CPU*`, compiler, audio, graphics and log thread on 0-5. The title held 30 FPS and the governor showed Warm with a 30 FPS target at headroom 0.99, before the 30 s dwell allowed Throttled. A second heavy guest thread did not occur.

@@ -53,7 +53,7 @@ M4: the patched Xenia core is built from source and linked into `libxenia_androi
 - Patch P8 (an upstream audio driver). Audio output is the host's `RustAudioDriver`, which needs no upstream change; the queue has no P8 (`94dba65`).
 
 ### Known gaps
-- `415607DE` ends at its menu on the device's own driver: the GPU hangs in the main scene pass (`VK_ERROR_DEVICE_LOST`).
+- `415607DE` ends at its menu on the device's own driver: the GPU hangs in the main scene pass (`VK_ERROR_DEVICE_LOST`), in the first submission where that pass has 243 draws instead of 239. `async_shader_vs_interpreter = false` does not prevent it.
 - The bundled Turnip driver shows a black picture in `415607DE` while the title runs with sound. With `TU_DEBUG=sysmem` off the title stops at frame 1 and the phone needed a reset.
 - On-device framerate and behaviour are known for one title in one scene on one phone ([`docs/architecture/m4-verification.md`](docs/architecture/m4-verification.md), section 8).
 - The diagnostics export writes placeholders for the device model, the title ID and the verification status.
