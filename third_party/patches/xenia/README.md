@@ -2,13 +2,13 @@
 
 Minimal numbered patches applied on top of `has207/xenia-edge @ 8f8d7a3c70a388715e58161fdddbc98f921d0b8a` (`NFR-17`).
 Applied in file-name order to a clean checkout of that commit, the queue gives tree
-`1482d301477a856143061db203416141b7719bee`. Check it without touching a working tree:
+`876cd0a3dba7459c85778ed5ce9dd19d370e9954`. Check it without touching a working tree:
 
 ```bash
 export GIT_INDEX_FILE="$(mktemp -u)"
 git read-tree 8f8d7a3c70a388715e58161fdddbc98f921d0b8a
 for p in /path/to/third_party/patches/xenia/p*.patch; do git apply --cached "$p"; done
-git write-tree   # 1482d301477a856143061db203416141b7719bee
+git write-tree   # 876cd0a3dba7459c85778ed5ce9dd19d370e9954
 ```
 
 Patch numbers are stable identifiers that code and docs refer to, so they are never reused.
@@ -43,3 +43,4 @@ There is no P8: audio output is the host's `RustAudioDriver`
 | P25 | `p25-vulkan-qualcomm-buffer-uploads.patch` | `src/xenia/gpu/vulkan/vulkan_texture_cache.cc` | M5 | Upload textures with `vkCmdCopyBufferToImage` on Qualcomm's driver (`VK_DRIVER_ID_QUALCOMM_PROPRIETARY`) instead of through the staging image. That driver allocates kernel memory in each `vkCmdCopyImage` and frees it in `vkResetCommandPool`; the two calls took 94% of the graphics thread's samples in the `415607DE` menu on the Fold 7. Other drivers, Turnip included, keep the staging image. |
 | P26 | `p26-vulkan-fast-query-skips-draws.patch` | `src/xenia/gpu/vulkan/vulkan_command_processor.cc` | M5 | With `occlusion_query = "fast"`, a draw inside an occlusion measurement is skipped while its pipeline compiles, like any other draw, instead of stalling the graphics thread. The other modes still wait. Such a draw appears, and counts samples, a few frames late the first time a pipeline is used. |
 | P27 | `p27-vulkan-bound-new-scene-waits.patch` | `src/xenia/gpu/pipeline_creation_queue.h`, `gpu_flags.*`, `render_target_cache.*`, `async_pipeline.h`, `vulkan/vulkan_pipeline_cache.*`, `vulkan/vulkan_command_processor.cc` | M5 | `async_shader_max_wait_ms` cvar (default 500): how long one frame waits for new pipelines that draw into render targets not drawn recently, which is every draw of a new scene. Later ones are translated and compiled on the creation threads, their draws are skipped until then, and each appears as soon as it is ready instead of after everything queued before it. Small render targets and memory exports still wait without a limit, as their output is not redrawn. A larger one-off render that takes longer may stay incomplete; 0 waits for everything. A skipped draw is no longer logged. |
+| P28 | `p28-vulkan-submission-thread.patch` | `src/xenia/gpu/vulkan/vulkan_command_processor.*`, `vulkan_query_pool.*`, `deferred_command_buffer.h`, `src/xenia/ui/vulkan/vulkan_gpu_completion_timeline.*` | M5 | `vulkan_submission_thread` cvar (default false, as it raised the processor load but not the frame rate on the phone): when on, a `GPU Submission` thread replays ended submissions into Vulkan command buffers and submits them while the graphics command thread interprets the next guest commands. The completion timeline does not touch a fence before that thread has submitted it. The swap and the copy of a resolve from a page fault wait until the submissions before them are in the queue. A failed submission is final and handled as a lost device (ADR-0017). |

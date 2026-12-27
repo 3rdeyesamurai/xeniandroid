@@ -53,8 +53,9 @@ enum ThreadClass {
 
 /// Classifies a thread by the name the kernel reports (at most 15 bytes).
 fn classify(comm: &str) -> ThreadClass {
-    const SERVICE: [&str; 9] = [
+    const SERVICE: [&str; 10] = [
         "GPU Commands",
+        "GPU Submission",
         "GPU Frame limit",
         "Audio Worker",
         "Audio Media Pla",
@@ -602,6 +603,7 @@ mod tests {
     fn thread_names_sort_into_bins() {
         for name in [
             "GPU Commands (0",
+            "GPU Submission",
             "GPU Frame limit",
             "Audio Worker (0",
             "Audio Media Pla",

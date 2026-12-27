@@ -25,6 +25,7 @@ M4: the patched Xenia core is built from source and linked into `libxenia_androi
 - Thread placement (ADR-0014, ADR-0015): the busiest `Guest CPU*` thread is pinned to the highest-`cpu_capacity` cores, and a second one joins it when it fills its core. Shader compilers, audio, graphics-service, log and light guest threads stay on the slower cores in every thermal tier. Mesa Turnip and the stock driver share the same governor. Effects on a title are unverified on device.
 - Upstream patch P23: a failed `vkQueueBindSparse` logs its `VkResult`, the bind count and the recent submissions.
 - Upstream patches P17 (the idle graphics command thread spins 200 times and then blocks on its event, instead of 500 `sched_yield` calls) and P18 (the log writer blocks while idle). P18 removed the log writer's 4.1% of a core on the phone; P17 made no measurable difference in the scene measured (`5939eb9`).
+- `vulkan_submission_thread` setting, off by default: records and submits Vulkan command buffers on a thread of their own (upstream patch P28, ADR-0017). Five runs each way in `4156084E` on the phone show no frame rate gain (median 24.7 FPS with it, 25.9 without, overlapping) and about a third more processor time for graphics commands. With it on or off, a Vulkan submission that fails is handled as a lost device and not tried again.
 - The HUD snapshot carries `thermal_headroom` and `driver_name`, and the overlay shows both (`7baf80c`).
 
 ### Changed
