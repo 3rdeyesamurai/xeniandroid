@@ -5,8 +5,6 @@
 # effect of the keys below is unverified on device. Desktop notes for this title also
 # mention readback_resolve and vsync; those cvars are not in the profile allow-list
 # (tools/data-pipeline/src/xenia_data/config/cvars.py) and cannot be set here.
-# Bulletstorm already loaded this cap with occlusion_query = "fast" and the post-intro stall remained
-# (51 guest frames in 120 s).
 
 [GPU]
 # Host present cap; guest vblanks stay at 60 Hz, and the thermal governor applies
