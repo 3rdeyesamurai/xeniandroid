@@ -22,6 +22,7 @@ int32_t xe_turnip_open_vulkan(const uint8_t* driver_id_utf8, size_t driver_id_le
                               const uint8_t* native_lib_dir_utf8, size_t native_lib_dir_len,
                               uint8_t enable_sysmem_fallback, void** out_dlopen_handle);
 void*   xe_vulkan_get_injected_handle(void);
+uint8_t xe_vulkan_custom_driver_active(void);
 void*   xe_vulkan_get_instance_proc_addr(void);
 ```
 
@@ -32,6 +33,7 @@ void*   xe_vulkan_get_instance_proc_addr(void);
 | `xe_driver_select`, `xe_driver_delete` | `[CONTROL-PLANE]` Select the active driver id; delete an installed driver. |
 | `xe_turnip_open_vulkan` | `[CONTROL-PLANE]` Records `enable_sysmem_fallback` in the driver manager, then loads the driver's entry library: copies it into a sealed `memfd`, creates an isolated linker namespace whose parent is the `sphal` namespace (search path `/vendor/lib64:/system/lib64:<driver dir>:<native_lib_dir>`), calls `android_dlopen_ext`, retries with the `memfd` alone when the namespace load fails, and requires `dlsym("vkGetInstanceProcAddr")` to resolve (otherwise the handle is closed). `XE_STATUS_DRIVER_LOAD_FAILED` (-11) when the library cannot be loaded or exports no `vkGetInstanceProcAddr`; the active driver rolls back to the last known-good one. Every failure leaves its reason as the runtime's last error (`xe_rt_last_error`), never an empty string and never the host's last failure. |
 | `xe_vulkan_get_injected_handle` | The `dlopen` handle that exports `vkGetInstanceProcAddr`: the opened custom driver when `xe_turnip_open_vulkan` succeeded, otherwise the Android system loader (opened once, cached; a failure records its reason and returns NULL). Called by upstream patch P1 and by the host before it creates the graphics system. |
+| `xe_vulkan_custom_driver_active` | 1 when that handle is an opened custom driver, 0 when it is the system loader. The host reads it when it receives a window and, for a custom driver, asks for linear display buffers. |
 | `xe_vulkan_get_instance_proc_addr` | `vkGetInstanceProcAddr` of that handle, NULL when none can be opened. |
 
 `TU_DEBUG=sysmem` is exported into the process environment once, by `xe_rt_init`, when the stored sysmem toggle is on. The toggle changed on the Driver Manager screen therefore applies at the next app start.

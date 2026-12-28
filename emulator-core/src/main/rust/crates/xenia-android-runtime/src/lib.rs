@@ -1598,6 +1598,12 @@ pub extern "C" fn xe_vulkan_get_injected_handle() -> *mut c_void {
     handle
 }
 
+/// 1 when [`xe_vulkan_get_injected_handle`] hands out a selected custom driver, else 0.
+#[no_mangle]
+pub extern "C" fn xe_vulkan_custom_driver_active() -> u8 {
+    u8::from(CUSTOM_VK_HANDLE.load(Ordering::Acquire) != 0)
+}
+
 /// `vkGetInstanceProcAddr` of the injected handle (null when none can be opened).
 #[no_mangle]
 pub extern "C" fn xe_vulkan_get_instance_proc_addr() -> *mut c_void {

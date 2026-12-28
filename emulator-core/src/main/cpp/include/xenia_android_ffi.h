@@ -225,6 +225,8 @@ int32_t xe_turnip_open_vulkan(const uint8_t* driver_id_utf8,
                               uint8_t enable_sysmem_fallback,
                               void** out_dlopen_handle);
 void* xe_vulkan_get_injected_handle(void);
+// 1 when that handle is a selected custom driver, 0 when it is the system loader.
+uint8_t xe_vulkan_custom_driver_active(void);
 void* xe_vulkan_get_instance_proc_addr(void);
 
 // Audio, input, ADPF & telemetry

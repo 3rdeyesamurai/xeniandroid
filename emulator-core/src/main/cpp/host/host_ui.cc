@@ -1,11 +1,66 @@
 #include "host_ui.h"
 
+#include <android/hardware_buffer.h>
+#include <dlfcn.h>
+
+#include <cstdarg>
 #include <memory>
 #include <utility>
 
+#include "xenia/base/logging.h"
 #include "xenia/ui/surface_android.h"
+#include "xenia_android_ffi.h"
 
 namespace fold7 {
+
+namespace {
+
+// libnativewindow exports the interceptor but the NDK headers do not declare it.
+using PerformFn = int (*)(ANativeWindow*, int, va_list);
+using PerformInterceptor = int (*)(ANativeWindow*, PerformFn, void*, int,
+                                   va_list);
+using SetPerformInterceptorFn = int (*)(ANativeWindow*, PerformInterceptor,
+                                        void*);
+constexpr int kSetUsage64 = 30;  // NATIVE_WINDOW_SET_USAGE64
+
+int CallPerform(PerformFn perform, ANativeWindow* window, int operation, ...) {
+  va_list args;
+  va_start(args, operation);
+  const int result = perform(window, operation, args);
+  va_end(args);
+  return result;
+}
+
+int LinearBuffersInterceptor(ANativeWindow* window, PerformFn perform, void*,
+                             int operation, va_list args) {
+  if (operation != kSetUsage64) {
+    return perform(window, operation, args);
+  }
+  const uint64_t usage = va_arg(args, uint64_t) |
+                         AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
+                         AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN;
+  return CallPerform(perform, window, operation, usage);
+}
+
+// Turnip cannot read the compression (UBWC) state of this phone's gralloc
+// buffers and draws into them as linear, which the display shows as black.
+// CPU access makes gralloc allocate them linear. The device's own driver keeps
+// compressed buffers.
+void RequestLinearBuffers(ANativeWindow* window) {
+  if (!xe_vulkan_custom_driver_active()) {
+    return;
+  }
+  static const auto set_interceptor = reinterpret_cast<SetPerformInterceptorFn>(
+      dlsym(RTLD_DEFAULT, "ANativeWindow_setPerformInterceptor"));
+  const int result =
+      set_interceptor
+          ? set_interceptor(window, LinearBuffersInterceptor, nullptr)
+          : -1;
+  XELOGI("HostWindow: linear display buffers for the custom driver: {}",
+         result == 0 ? "requested" : "unavailable");
+}
+
+}  // namespace
 
 void HostAppContext::NotifyUILoopOfPendingFunctions() {
   {
@@ -81,6 +136,7 @@ void HostWindow::SetNativeWindow(ANativeWindow* window, uint32_t width,
   if (window) {
     ANativeWindow_acquire(window);
     native_window_ = window;
+    RequestLinearBuffers(window);
     SetContentFrameRate(content_fps_);
     if (!width || !height) {
       const int32_t w = ANativeWindow_getWidth(window);
