@@ -41,6 +41,17 @@ class EmulationTest {
         assertEquals("Idle", CoreStatus.decode(0x100).describe(""))
     }
 
+    @Test
+    fun overlayFadesOnlyWhileTheTitleRunsNormally() {
+        val running = EmulationUiState(status = CoreStatus.decode(0x102))
+        assertTrue(running.overlayMayFade)
+        assertFalse(running.copy(stopping = true).overlayMayFade)
+        assertFalse(running.copy(message = "Could not stop").overlayMayFade)
+        for (raw in listOf(0x100, 0x101, 0x103, 0x104, 0x105)) {
+            assertFalse(EmulationUiState(status = CoreStatus.decode(raw)).overlayMayFade)
+        }
+    }
+
     // ---- preset naming ----
     @Test
     fun presetFileNamesNeedAnEightDigitUppercaseHexId() {

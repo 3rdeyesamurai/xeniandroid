@@ -1,6 +1,7 @@
 package com.xenia.fold7.emulation
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
@@ -14,13 +15,17 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
@@ -32,7 +37,11 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.view.Surface
+import android.view.accessibility.AccessibilityManager
 import android.view.inputmethod.InputMethodManager
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import com.xenia.fold7.drivers.DriverBadgeKind
 import com.xenia.fold7.fold.GameLayoutPlanner
 import com.xenia.fold7.nativebridge.FoldPosture
@@ -76,6 +85,12 @@ fun EmulationScreen(
         lock?.lock()
         onDispose { lock?.restore() }
     }
+    DisposableEffect(activity) {
+        val bars = activity?.window?.let { WindowCompat.getInsetsController(it, it.decorView) }
+        bars?.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        bars?.hide(WindowInsetsCompat.Type.systemBars())
+        onDispose { bars?.show(WindowInsetsCompat.Type.systemBars()) }
+    }
     val currentRefresh by rememberUpdatedState(onRefresh)
     val lifecycleOwner = LocalLifecycleOwner.current
     LaunchedEffect(lifecycleOwner) {
@@ -88,29 +103,58 @@ fun EmulationScreen(
         }
     }
     val t = LocalDesignTokens.current
-    Box(modifier.fillMaxSize().background(Color.Black)) {
+    val accessibility = LocalContext.current.getSystemService(AccessibilityManager::class.java)
+    var touches by remember { mutableIntStateOf(0) }
+    var revealed by remember { mutableStateOf(true) }
+    LaunchedEffect(touches, emulation.overlayMayFade) {
+        revealed = true
+        if (!emulation.overlayMayFade) return@LaunchedEffect
+        delay(OVERLAY_VISIBLE_MS)
+        // A screen reader cannot tap "anywhere" to bring the controls back.
+        revealed = accessibility?.isTouchExplorationEnabled == true
+    }
+    val overlayAlpha = if (revealed) 1f else FADED_OVERLAY_ALPHA
+    Box(
+        modifier.fillMaxSize().background(Color.Black).pointerInput(Unit) {
+            // Watches without consuming, so the game still gets the touch. Counts on release: the tap that reveals the
+            // panel must not also press Stop.
+            awaitEachGesture {
+                do {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                } while (event.changes.any { it.pressed })
+                touches++
+            }
+        },
+    ) {
         GameViewport(Modifier.fillMaxSize(), onSurface, onViewport, guestUi)
-        if (hudEnabled) HudOverlay(hud, Modifier.align(Alignment.TopStart).padding(t.spacing.sm.dp), driverBadge)
-        SessionPanel(emulation, onStop, Modifier.align(Alignment.TopEnd).padding(t.spacing.sm.dp).widthIn(max = SESSION_PANEL_MAX_WIDTH))
+        if (hudEnabled) HudOverlay(hud, Modifier.align(Alignment.TopStart).padding(t.spacing.sm.dp).alpha(overlayAlpha), driverBadge)
+        SessionPanel(emulation, revealed, onStop, Modifier.alpha(overlayAlpha).align(Alignment.TopEnd).padding(t.spacing.sm.dp).widthIn(max = SESSION_PANEL_MAX_WIDTH))
     }
 }
 
 /**
  * In-game session menu over the game surface. Its own composable, so expanding or collapsing it recomposes only this
  * panel and never [GameViewport]. Open by default so Stop stays one tap away; the status stays in the header when folded.
+ * Stop is disabled while the panel is faded, so an unseen button cannot end the game.
  * Only the header and Stop take input; the rest of the panel passes touches through, as the plain overlay did.
  */
 @Composable
-private fun SessionPanel(emulation: EmulationUiState, onStop: () -> Unit, modifier: Modifier) {
+private fun SessionPanel(emulation: EmulationUiState, revealed: Boolean, onStop: () -> Unit, modifier: Modifier) {
     val status = emulation.status.describe(emulation.error)
     CollapsibleSection("Session", modifier, initiallyExpanded = true, summary = status, tone = GlassTone.Overlay, blocksTouches = false) {
         Text(status, color = MaterialTheme.colorScheme.onSurface)
         emulation.message?.let { Text(it, color = MaterialTheme.colorScheme.onSurface) }
-        Button(onClick = onStop, enabled = !emulation.stopping) { Text("Stop") }
+        Button(onClick = onStop, enabled = revealed && !emulation.stopping) { Text("Stop") }
     }
 }
 
 private val SESSION_PANEL_MAX_WIDTH = 280.dp
+
+/** 97% transparent. */
+private const val FADED_OVERLAY_ALPHA = 0.03f
+
+/** How long the in-game UI stays readable after the title starts or the screen is touched. */
+private const val OVERLAY_VISIBLE_MS = 4_000L
 
 private const val STATUS_POLL_MS = 250L
 

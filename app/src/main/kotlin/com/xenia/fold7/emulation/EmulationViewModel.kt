@@ -23,7 +23,10 @@ data class EmulationUiState(
     val message: String? = null,
     /** One-shot: the shell performs it, then calls [EmulationViewModel.consumeExit]. */
     val exit: ExitAction? = null,
-)
+) {
+    /** The in-game UI fades only over a title that runs normally; a failure or a stop in progress must stay readable. */
+    val overlayMayFade: Boolean get() = status.state == CoreState.Running && !stopping && message == null
+}
 
 class EmulationViewModel(
     private val runtime: RuntimeBridge,

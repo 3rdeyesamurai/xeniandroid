@@ -221,12 +221,14 @@ fun XeniaApp(container: AppContainer, callbacks: ShellCallbacks, driverExpectedS
         if (flex != null) {
             FlexShell(flex, current, navigate, movableDestinations)
         } else {
-            Scaffold(containerColor = Color.Transparent, bottomBar = { if (compact) ShellNavigationBar(current, navigate) }) { inner ->
-                Row(Modifier.fillMaxSize().padding(inner)) {
-                    if (!compact) ShellNavigationRail(current, navigate)
+            // Play is fullscreen: no app navigation and no inset padding. Back returns to the library.
+            val playing = current == AppDestination.Play
+            Scaffold(containerColor = Color.Transparent, bottomBar = { if (compact && !playing) ShellNavigationBar(current, navigate) }) { inner ->
+                Row(if (playing) Modifier.fillMaxSize() else Modifier.fillMaxSize().padding(inner)) {
+                    if (!compact && !playing) ShellNavigationRail(current, navigate)
                     Box(Modifier.weight(1f), contentAlignment = Alignment.TopCenter) {
-                        // Play is full-bleed; every other screen is capped at the design system's content max width.
-                        val maxWidth = if (current == AppDestination.Play) Dp.Unspecified else XeniaSize.contentMaxWidth
+                        // Every screen but Play is capped at the design system's content max width.
+                        val maxWidth = if (playing) Dp.Unspecified else XeniaSize.contentMaxWidth
                         Box(Modifier.widthIn(max = maxWidth)) { movableDestinations() }
                     }
                 }
