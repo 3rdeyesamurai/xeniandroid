@@ -2,13 +2,13 @@
 
 Minimal numbered patches applied on top of `has207/xenia-edge @ 8f8d7a3c70a388715e58161fdddbc98f921d0b8a` (`NFR-17`).
 Applied in file-name order to a clean checkout of that commit, the queue gives tree
-`15d39d7eb2d3d990d79341c29101c72cc6d06b30`. Check it without touching a working tree:
+`7e19d69ba58c8f6dcbd7f2179b47715193309f54`. Check it without touching a working tree:
 
 ```bash
 export GIT_INDEX_FILE="$(mktemp -u)"
 git read-tree 8f8d7a3c70a388715e58161fdddbc98f921d0b8a
 for p in /path/to/third_party/patches/xenia/p*.patch; do git apply --cached "$p"; done
-git write-tree   # 15d39d7eb2d3d990d79341c29101c72cc6d06b30
+git write-tree   # 7e19d69ba58c8f6dcbd7f2179b47715193309f54
 ```
 
 Patch numbers are stable identifiers that code and docs refer to, so they are never reused.
@@ -46,3 +46,4 @@ There is no P8: audio output is the host's `RustAudioDriver`
 | P28 | `p28-vulkan-submission-thread.patch` | `src/xenia/gpu/vulkan/vulkan_command_processor.*`, `vulkan_query_pool.*`, `deferred_command_buffer.h`, `src/xenia/ui/vulkan/vulkan_gpu_completion_timeline.*` | M5 | `vulkan_submission_thread` cvar (default false, as it raised the processor load but not the frame rate on the phone): when on, a `GPU Submission` thread replays ended submissions into Vulkan command buffers and submits them while the graphics command thread interprets the next guest commands. The completion timeline does not touch a fence before that thread has submitted it. The swap and the copy of a resolve from a page fault wait until the submissions before them are in the queue. A failed submission is final and handled as a lost device (ADR-0017). |
 | P29 | `p29-vulkan-qualcomm-no-7e3-companions.patch` | `src/xenia/gpu/vulkan/vulkan_render_target_cache.cc` | M5 | Do not attach the 2-bit alpha companion images of `2_10_10_10_FLOAT` render targets on Qualcomm's driver (`VK_DRIVER_ID_QUALCOMM_PROPRIETARY`). Draws with them hang the Adreno 830 (driver 0800.64.8) until the device is lost, with render passes and with dynamic rendering. Upstream's path for hosts without companions is used: alpha is blended in the 16-bit float image, so it is less exact. |
 | P30 | `p30-spirv-qualcomm-no-denorm-flush.patch` | `src/xenia/gpu/spirv_shader_translator.cc` | M5 | Do not request the `DenormFlushToZero` execution mode on Qualcomm's driver (`VK_DRIVER_ID_QUALCOMM_PROPRIETARY`). The Adreno 830 driver 0800.64.8 reports support for it, but pixel shaders that declare it read a `gl_FragCoord` of 0, which breaks every guest effect that uses the screen position. How the driver treats denormals is then its own choice. |
+| P31 | `p31-depth-fill-as-clear.patch` | `src/xenia/gpu/draw_extent_estimator.*`, `render_target_cache.*`, `vulkan/vulkan_render_target_cache.*`, `vulkan/vulkan_command_processor.cc` | M5 | `depth_fill_as_clear` cvar (default true): when a depth-only draw fills rectangles with one value in EDRAM that a color render target, or a depth buffer with another sample count, owns, clear that owner directly. Direct3D 9 clears this way through a 4x MSAA depth buffer, and each clear otherwise converts the render target to depth and back. The rectangles come from running the vertex shader on the CPU. Anything but a whole-tile-wide, unconditional fill of all 32 bits is drawn as usual. An open occlusion measurement gets the exact number of samples filled. |
