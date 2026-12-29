@@ -203,7 +203,7 @@ jq -r '.records|length,(.[0].timestamp_ns),(.[-1].timestamp_ns)' telemetry.json
 
 ### 6.1 Threshold table
 
-Reference target for the absolute columns = NFR-1 "30 FPS sustained while cool" (33.3 ms). The governor's base target is 60 FPS (`BASE_TARGET_FPS`); tier 1 caps it at `min(base, 30)` FPS and tier 2 at `min(base, 20)` FPS, and the host applies the cap to the frame limit only while the tier is above Cool (`adpf_governor`). The hitch counter's budget follows each record's own `adpf_target_fps` (25 ms at 60, 62.5 ms at 24). "Regression" column = `compare` default (From code). Absolute columns are **Proposed (SRE)** unless marked.
+Reference target for the absolute columns = NFR-1 "30 FPS sustained while cool" (33.3 ms). The governor's base target is 60 FPS (`BASE_TARGET_FPS`); with Thermal Mode on, tier 1 caps it at `min(base, 30)` FPS and tier 2 at `min(base, 20)` FPS, and the host applies a target below 60 to the frame limit (`adpf_governor`, ADR-0018). The hitch counter's budget follows each record's own `adpf_target_fps` (25 ms at 60, 62.5 ms at 24). "Regression" column = `compare` default (From code). Absolute columns are **Proposed (SRE)** unless marked.
 
 | Signal | Source / computation | Healthy | Warn | Alert | Regression (`compare` default) |
 |---|---|---|---|---|---|

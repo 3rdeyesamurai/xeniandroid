@@ -661,10 +661,10 @@ void Tick(Host& h) {
   if (xe_rt_on_frame_presented(&metrics, &target) != XE_STATUS_OK) {
     return;
   }
-  // The governor's target holds the title back only while it is throttling
-  // for heat; otherwise the profile's own limit (0 is unlimited) stands.
+  // The governor's target holds the title back only when it is below the guest
+  // refresh rate; otherwise the profile's own limit (0 is unlimited) stands.
   uint32_t limit = h.profile_fps_limit;
-  if (target.thermal_tier != 0 && target.target_fps != 0) {
+  if (target.target_fps != 0 && target.target_fps < kGuestRefreshHz) {
     limit = limit != 0 ? std::min(limit, target.target_fps) : target.target_fps;
   }
   if (limit != h.applied_fps_limit) {

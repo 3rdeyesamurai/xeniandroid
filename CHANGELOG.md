@@ -32,7 +32,8 @@ M4: the patched Xenia core is built from source and linked into `libxenia_androi
 
 ### Changed
 - Every title now gets `occlusion_query = "fast"`, `spirv_native_estimates = true` and `alu_round_toward_zero = false` from the base profile; a title can override each (ADR-0016). Without the console's rounding the opening view of `4156084E` needs about 13% less graphics work per frame on the Fold 7 (median 165 against 190, in multiples of a fixed-size copy in the same frame; 5 and 6 alternating runs, ranges 159-168 and 183-195). The frame rate on the hot phone did not measurably change (median 14.3 and 14.1 FPS, ranges overlap), and temperature was not compared.
-- Thermal thresholds: Warm enters at headroom 0.92 (42.6 C on the Fold 7) and caps at 30 FPS; Throttled enters at 0.97 (44.1 C) and caps at 20 FPS (ADR-0015).
+- Thermal thresholds: Warm enters at headroom 0.92 (42.6 C on the Fold 7) and Throttled at 0.97 (44.1 C) (ADR-0015).
+- The thermal governor lowers a title's frame rate (Warm 30 FPS, Throttled 20 FPS) only with Thermal Mode on, in every title (ADR-0018). `534507F2` was held to 30 FPS a few seconds into its first level, once the Fold 7 reached 42.6 C.
 - The Vulkan loader handle for P1 comes from the Rust runtime and is the Android system loader opened at run time; `libvulkan.so` is never a `DT_NEEDED` entry (`baf3c35`, ADR-0011, amends ADR-0004 decision 4).
 - Thermal governor: base target is 60 fps; the target reaches upstream's `framerate_limit` only while the thermal tier is above Cool, and the profile's own limit is restored at Cool. `TU_DEBUG=sysmem` is exported once at `xe_rt_init`, so the switch applies at the next app start (`5b094e3`, `ce0808e`, `7c3ab3c`).
 - Launch hands the runtime a duplicate of the SAF descriptor and keeps it until the next launch or shutdown (`5b094e3`, `733527a`).
@@ -45,6 +46,7 @@ M4: the patched Xenia core is built from source and linked into `libxenia_androi
 - The error text for a title whose executable cannot be loaded names the cause (`a2719fe`).
 
 ### Fixed
+- Effects that use the screen position draw correctly on the device's own driver, in every title. With the `DenormFlushToZero` execution mode, the Adreno 830 driver 0800.64.8 gives pixel shaders a `gl_FragCoord` of 0; patch P30 does not request that mode on Qualcomm's driver. In the first level of `534507F2` on the Fold 7 (2026-12-29) the flamethrower's heat haze covered the flames with flat squares and the character and rocks had no shadows; both draw correctly with the patch. Other titles have not been checked with it.
 - AAudio stream control is serialised, the disabled flag is honoured and the same-surface size is guarded (`732b9d7`).
 - A launch is guarded against a busy host before bad TOML, the pause sweep stays off a replaced kernel and audio is muted on the worker (`4dc1545`).
 - The process ends after a failed teardown, and the app pauses when Play is left (`6a4c27e`).
@@ -63,6 +65,7 @@ M4: the patched Xenia core is built from source and linked into `libxenia_androi
 - Patch P8 (an upstream audio driver). Audio output is the host's `RustAudioDriver`, which needs no upstream change; the queue has no P8 (`94dba65`).
 
 ### Known gaps
+- `534507F2` is limited by the graphics clock. The opening view of its first level takes 13.0 to 13.8 million graphics cycles per frame on the Fold 7 (8 runs on 2026-12-29, clock 471 to 822 MHz), so its frame rate falls as Android lowers the clock on a hot phone. Fused multiply-adds in pixel shaders, host filtering of 16-bit float textures, no anisotropic filtering, no border color fractions and render passes instead of dynamic rendering, all together, made no difference (13.2 and 13.5 against 13.2 and 13.3; two alternating runs per side).
 - `415607DE` draws its menu at about 20 FPS on the device's own driver with the GPU 99% busy and the phone throttled. Its opening campaign cinematic plays at 30 FPS; play after that is untested.
 - The first time a title reaches a scene, objects may appear up to a few seconds late while their pipelines compile. A one-off render to a texture that takes longer than 0.5 s to compile may stay incomplete; `async_shader_max_wait_ms = 0` in the title's profile waits for everything.
 - The bundled Turnip driver shows a black picture in `415607DE` while the title runs with sound. With `TU_DEBUG=sysmem` off the title stops at frame 1 and the phone needed a reset.

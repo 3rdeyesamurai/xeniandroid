@@ -56,9 +56,9 @@ fun PerformanceScreen(
             LabeledSwitch(
                 label = "Thermal Mode",
                 description = if (thermal.thermalModeEnabled) {
-                    "On: the thermal ladder engages earlier and the frame-rate target is capped for long sessions."
+                    "On: games are held to 30 or 20 FPS when the phone gets warm, to run a little cooler."
                 } else {
-                    "Off: Standard. The governor still protects the device."
+                    "Off (default): games keep their own frame rate. Android still slows the phone when it gets hot."
                 },
                 checked = thermal.thermalModeEnabled,
                 onCheckedChange = onThermalMode,
@@ -69,10 +69,10 @@ fun PerformanceScreen(
             LabeledSwitch(
                 label = "Sustained 30 FPS",
                 description = if (thermal.sustained30Enabled) {
-                    "On: the app does not lower its frame cap below 30 FPS when the phone gets warm. Android's own thermal " +
+                    "On: Thermal Mode does not lower its frame cap below 30 FPS when the phone gets warm. Android's own thermal " +
                         "limits still apply, so 30 FPS is not guaranteed."
                 } else {
-                    "Off (default): the app may lower its frame cap to 24 or 20 FPS when the phone gets warm."
+                    "Off (default): Thermal Mode may lower its frame cap to 20 FPS when the phone gets warm."
                 },
                 checked = thermal.sustained30Enabled,
                 onCheckedChange = onSustained30,

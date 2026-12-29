@@ -13,7 +13,8 @@ pub const T1_ENTER_HEADROOM: f32 = 0.92;
 pub const T1_EXIT_HEADROOM: f32 = 0.90;
 pub const T2_ENTER_HEADROOM: f32 = 0.97;
 pub const T2_EXIT_HEADROOM: f32 = 0.95;
-/// Frame-rate caps of the Warm and Throttled tiers.
+/// Frame-rate caps of the Warm and Throttled tiers, applied only in Thermal Mode: a 30 FPS cap
+/// cools the Fold 7 by a median 0.22 C (W22), too little to pay for by default (ADR-0018).
 pub const WARM_FPS: u32 = 30;
 pub const THROTTLED_FPS: u32 = 20;
 /// Thermal Mode shifts all thresholds earlier by 0.10 (`US-THM-2`).
@@ -212,7 +213,8 @@ impl AdpfGovernor {
         self.ema_work_ns.store(next_ema, Ordering::Relaxed);
 
         let headroom = self.current_headroom();
-        let shift = if self.thermal_mode() {
+        let thermal_mode = self.thermal_mode();
+        let shift = if thermal_mode {
             THERMAL_MODE_SHIFT
         } else {
             0.0
@@ -270,6 +272,13 @@ impl AdpfGovernor {
         // The floor raises only the cap; the tier, the HUD downsample and the worker count
         // still report the real thermal state.
         let floor_fps = self.fps_floor().min(base_fps);
+        let capped = |fps: u32| {
+            if thermal_mode {
+                base_fps.min(fps)
+            } else {
+                base_fps
+            }
+        };
         let mut target = match next {
             ThermalTier::Cool => XeFramePacingTarget {
                 target_fps: base_fps,
@@ -279,14 +288,14 @@ impl AdpfGovernor {
                 _pad: [0; 2],
             },
             ThermalTier::Warm => XeFramePacingTarget {
-                target_fps: base_fps.min(WARM_FPS),
+                target_fps: capped(WARM_FPS),
                 max_worker_threads: 4,
                 thermal_tier: 1,
                 hud_downsample: 2,
                 _pad: [0; 2],
             },
             ThermalTier::Throttled => XeFramePacingTarget {
-                target_fps: base_fps.min(THROTTLED_FPS),
+                target_fps: capped(THROTTLED_FPS),
                 max_worker_threads: 2,
                 thermal_tier: 2,
                 hud_downsample: 4,
@@ -314,7 +323,7 @@ mod tests {
         gov.update_thermal_headroom(0.93);
         let t1 = gov.step(20_000_000, 5_000_000_000);
         assert_eq!(t1.thermal_tier, 1);
-        assert_eq!(t1.target_fps, 30);
+        assert_eq!(t1.target_fps, 60);
         assert_eq!(t1.hud_downsample, 2);
 
         // Drop below T1 exit (0.90) before 30 s dwell -> must STAY in T1
@@ -333,7 +342,7 @@ mod tests {
         assert_eq!(held.thermal_tier, 0);
         let t2 = gov.step(25_000_000, 66_000_000_000);
         assert_eq!(t2.thermal_tier, 2);
-        assert_eq!(t2.target_fps, 20);
+        assert_eq!(t2.target_fps, 60);
         assert_eq!(t2.max_worker_threads, 2);
     }
 
@@ -395,11 +404,12 @@ mod tests {
         for celsius in [38.4, 40.9, 40.98] {
             assert_eq!(settle(celsius).thermal_tier, 0, "{celsius} C");
         }
-        // A hot phone (42.6 to 43.0 C, system status "moderate") runs at 30.
-        assert_eq!(settle(42.9).target_fps, 30);
-        // Just under the system's 45 C clamp it runs at 20.
-        assert_eq!(settle(44.2).target_fps, 20);
-        // Warm holds between its exit and its entry: 30 FPS at 42.3 C does not flap.
+        // A hot phone reports its tier and keeps the title's own rate.
+        for (celsius, tier) in [(42.9, 1), (44.2, 2)] {
+            let t = settle(celsius);
+            assert_eq!((t.thermal_tier, t.target_fps), (tier, 60), "{celsius} C");
+        }
+        // Warm holds between its exit and its entry: 42.3 C does not flap.
         let gov = AdpfGovernor::new(60, false);
         gov.update_thermal_headroom(headroom(42.9));
         assert_eq!(gov.step(16_000_000, 0).thermal_tier, 1);
@@ -409,10 +419,10 @@ mod tests {
         assert_eq!(gov.step(16_000_000, 61_000_000_000).thermal_tier, 0);
     }
 
-    /// Target of a fresh governor driven straight into the tier `headroom` selects.
+    /// Target of a fresh Thermal Mode governor driven straight into the tier `headroom` selects.
     fn target_in_tier(base: u32, floor: u32, headroom: f32) -> XeFramePacingTarget {
-        let gov = AdpfGovernor::new(base, false);
-        gov.configure(base, false);
+        let gov = AdpfGovernor::new(base, true);
+        gov.configure(base, true);
         assert!(gov.set_fps_floor(floor));
         gov.update_thermal_headroom(headroom);
         gov.step(16_000_000, 1_000_000_000)
@@ -432,8 +442,8 @@ mod tests {
         for (base, floor, cool, warm, throttled) in table {
             for (headroom, tier, want, downsample, workers) in [
                 (0.0, 0u8, cool, 1u8, 6u32),
-                (0.93, 1, warm, 2, 4),
-                (0.98, 2, throttled, 4, 2),
+                (0.83, 1, warm, 2, 4),
+                (0.88, 2, throttled, 4, 2),
             ] {
                 let t = target_in_tier(base, floor, headroom);
                 assert_eq!(t.target_fps, want, "base {base} floor {floor} tier {tier}");
@@ -471,7 +481,7 @@ mod tests {
 
     #[test]
     fn fps_floor_changes_race_with_steps_without_tearing() {
-        let gov = std::sync::Arc::new(AdpfGovernor::new(60, false));
+        let gov = std::sync::Arc::new(AdpfGovernor::new(60, true));
         gov.update_thermal_headroom(0.96);
         let writer = {
             let gov = std::sync::Arc::clone(&gov);
