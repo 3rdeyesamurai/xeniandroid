@@ -57,11 +57,18 @@ mod sys {
     pub const PROT_WRITE: c_int = 0x2;
     pub const PROT_EXEC: c_int = 0x4;
     pub const MAP_SHARED: c_int = 0x01;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub const MAP_PRIVATE: c_int = 0x02;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub const MAP_ANONYMOUS: c_int = 0x20;
     pub const MFD_CLOEXEC: u32 = 0x0001;
+    pub const MFD_EXEC: u32 = 0x0010;
 
     pub const EPERM: c_int = 1;
+    pub const EINVAL: c_int = 22;
     pub const ENOMEM: c_int = 12;
     pub const EACCES: c_int = 13;
+    pub const MADV_DONTNEED: c_int = 4;
 
     pub const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
 
@@ -78,6 +85,7 @@ mod sys {
             offset: i64,
         ) -> *mut c_void;
         pub fn munmap(addr: *mut c_void, length: usize) -> c_int;
+        pub fn madvise(addr: *mut c_void, length: usize, advice: c_int) -> c_int;
         #[cfg(any(target_os = "linux", target_os = "android"))]
         pub fn memfd_create(name: *const c_char, flags: u32) -> c_int;
     }
@@ -208,17 +216,33 @@ fn last_errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)
 }
 
+/// Creates a memfd with `MFD_EXEC` so it stays mappable executable under `vm.memfd_noexec`;
+/// kernels older than 6.3 reject the flag with `EINVAL`, so the call is retried without it.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn memfd_create_exec_with_fallback(
+    mut create: impl FnMut(u32) -> Result<i32, i32>,
+) -> Result<i32, i32> {
+    match create(sys::MFD_CLOEXEC | sys::MFD_EXEC) {
+        Err(sys::EINVAL) => create(sys::MFD_CLOEXEC),
+        other => other,
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 impl MemoryOps for OsMemoryOps {
     fn create_memfd(&self, name: &core::ffi::CStr, size_bytes: u64) -> Result<i32, i32> {
         let Ok(len_i64) = i64::try_from(size_bytes) else {
             return Err(sys::ENOMEM);
         };
-        // SAFETY: name is a valid NUL-terminated CStr; MFD_CLOEXEC is a valid Linux memfd flag.
-        let fd = unsafe { sys::memfd_create(name.as_ptr(), sys::MFD_CLOEXEC) };
-        if fd < 0 {
-            return Err(last_errno());
-        }
+        let fd = memfd_create_exec_with_fallback(|flags| {
+            // SAFETY: name is a valid NUL-terminated CStr; flags are valid Linux memfd flags.
+            let fd = unsafe { sys::memfd_create(name.as_ptr(), flags) };
+            if fd < 0 {
+                Err(last_errno())
+            } else {
+                Ok(fd)
+            }
+        })?;
         // SAFETY: fd is a freshly created valid memfd owned by this function.
         let tr = unsafe { sys::ftruncate(fd, len_i64) };
         if tr != 0 {
@@ -542,6 +566,268 @@ pub extern "C" fn xe_mem_unmap_wx_jit(mapping: *mut XeWxMapping) -> i32 {
     }
 }
 
+/// Xenos maps guest 0xE0000000..=0xFFFFFFFF to physical memory one 4 KiB guest page higher.
+pub const XENOS_E000_PHYSICAL_SKEW: u32 = 0x1000; // ALLOW_4KB_GUEST_OFFSET: ADR-0003
+
+/// Mirrors upstream `NeedsPhysicalRemap()` (`a64_seq_util.h:300-302`): the bias is applied only
+/// when the host allocation granularity is larger than the skew, because the host view of
+/// `0xE0000000` then cannot start at the skewed file offset. On Android `allocation_granularity`
+/// is `host_page_size()` (`memory_posix.cc:96`). Rust emits no guest code; this mirrors the rule
+/// for tests and tooling only.
+#[must_use]
+pub const fn needs_physical_remap(allocation_granularity: usize) -> bool {
+    allocation_granularity > XENOS_E000_PHYSICAL_SKEW as usize
+}
+
+/// Bias added to a 32-bit guest address before it is used as a host offset; mirrors
+/// `ApplyPhysicalRemapW0` (`a64_seq_util.h:306-316`). Callers add it with `u32::wrapping_add`,
+/// matching upstream's 32-bit `W`-register add.
+#[must_use]
+pub const fn e000_host_view_bias(guest_addr: u32, allocation_granularity: usize) -> u32 {
+    if guest_addr >= 0xE000_0000 && needs_physical_remap(allocation_granularity) {
+        XENOS_E000_PHYSICAL_SKEW
+    } else {
+        0
+    }
+}
+
+/// Size above which [`ScratchMapping::discard`] returns the pages to the kernel. This is the
+/// memory-architecture paper's 64 KiB policy for cached temporary buffers, not a page size.
+pub const LARGE_BUFFER_DISCARD_BYTES: usize = 64 * 1024;
+
+/// Private anonymous mapping owned by this value (`MAP_PRIVATE | MAP_ANONYMOUS`,
+/// `PROT_READ | PROT_WRITE`), with a length rounded up to `host_page_size()`.
+///
+/// Only private mappings are used: on a `MAP_SHARED` memfd `MADV_DONTNEED` frees nothing because
+/// the pages stay in the file. Guest RAM is never passed here. The type exists on Linux and
+/// Android only.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[derive(Debug)]
+pub struct ScratchMapping {
+    ptr: core::ptr::NonNull<u8>,
+    len: usize,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl ScratchMapping {
+    /// Maps `len` bytes rounded up to `host_page_size()`; the contents start zeroed.
+    ///
+    /// # Errors
+    /// `STATUS_INVALID_ARG` for `len == 0`, `STATUS_OUT_OF_MEMORY` when rounding overflows or
+    /// `mmap` fails.
+    pub fn new(len: usize) -> Result<Self, i32> {
+        if len == 0 {
+            return Err(STATUS_INVALID_ARG);
+        }
+        let len = align_up_with(len, host_page_size()).ok_or(STATUS_OUT_OF_MEMORY)?;
+        // SAFETY: a fresh anonymous private mapping with a null hint aliases no existing memory.
+        let raw = unsafe {
+            sys::mmap(
+                ptr::null_mut(),
+                len,
+                sys::PROT_READ | sys::PROT_WRITE,
+                sys::MAP_PRIVATE | sys::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if raw == sys::MAP_FAILED {
+            return Err(STATUS_OUT_OF_MEMORY);
+        }
+        let ptr = core::ptr::NonNull::new(raw.cast::<u8>()).ok_or(STATUS_OUT_OF_MEMORY)?;
+        Ok(Self { ptr, len })
+    }
+
+    /// Mapped length in bytes, a multiple of `host_page_size()`.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Always `false`: a mapping is never empty.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: `ptr..ptr+len` is a live RW mapping owned by `self`, and `&mut self` makes this the only reference.
+        unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+
+    /// `MADV_DONTNEED` over the whole mapping when `len() > LARGE_BUFFER_DISCARD_BYTES`, otherwise
+    /// a no-op that keeps the contents. After a discard every byte reads as zero and the address
+    /// range stays reserved.
+    ///
+    /// # Errors
+    /// `STATUS_IO_ERROR` when `madvise` fails.
+    pub fn discard(&mut self) -> Result<(), i32> {
+        if self.len <= LARGE_BUFFER_DISCARD_BYTES {
+            return Ok(());
+        }
+        // SAFETY: the whole page-aligned private mapping is owned by `self`; `&mut self` rules out live borrows of its bytes.
+        let rc = unsafe {
+            sys::madvise(
+                self.ptr.as_ptr().cast::<c_void>(),
+                self.len,
+                sys::MADV_DONTNEED,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(STATUS_IO_ERROR)
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl Drop for ScratchMapping {
+    fn drop(&mut self) {
+        // SAFETY: `ptr`/`len` describe the mapping created in `new`, unmapped exactly once here.
+        let _ = unsafe { sys::munmap(self.ptr.as_ptr().cast::<c_void>(), self.len) };
+    }
+}
+
+/// Handle to guest RAM that Rust reads and writes only through 8-byte atomics.
+///
+/// The base is stored as `UnsafeCell<u8>` and no method returns a reference, slice or pointer
+/// into the range, so Rust never asserts immutability or uniqueness over memory that the JIT,
+/// C++ or the GPU may write. No production code reads guest RAM from Rust (upstream C++ owns it);
+/// the type is a tested building block. It is neither `Copy` nor `Clone`.
+#[derive(Debug)]
+pub struct GuestMemoryArena {
+    base: core::ptr::NonNull<core::cell::UnsafeCell<u8>>,
+    len: usize,
+}
+
+// SAFETY: every access goes through raw pointers and atomics; see `from_raw_parts`.
+unsafe impl Send for GuestMemoryArena {}
+// SAFETY: every access goes through raw pointers and atomics; see `from_raw_parts`.
+unsafe impl Sync for GuestMemoryArena {}
+
+impl GuestMemoryArena {
+    /// Wraps `[base, base + len)` without creating any Rust reference to it. Returns `None` unless
+    /// `base` is 8-byte aligned and `len` is a multiple of 8; this is checked in release builds.
+    ///
+    /// # Safety
+    /// - `[base, base + len)` is one live mapping that stays mapped, and is not remapped, for the
+    ///   whole lifetime of the returned value;
+    /// - the mapping is readable, and writable if `write_u64_chunks` is used;
+    /// - no Rust reference (`&`/`&mut` to `[u8]` or any other type) to any byte of the range
+    ///   exists or is created while the value lives; Rust code touches the range only through
+    ///   this type's methods;
+    /// - code outside Rust (JIT, C++, GPU) that writes the range synchronises with Rust readers
+    ///   only through the fence protocol of `read_u64_chunks`/`write_u64_chunks`; such writes are
+    ///   outside the Rust memory model, and this type promises atomicity only for its own 8-byte
+    ///   accesses.
+    #[must_use]
+    pub unsafe fn from_raw_parts(base: core::ptr::NonNull<u8>, len: usize) -> Option<Self> {
+        if !base.cast::<u64>().as_ptr().is_aligned() || !len.is_multiple_of(8) {
+            return None;
+        }
+        Some(Self {
+            base: base.cast::<core::cell::UnsafeCell<u8>>(),
+            len,
+        })
+    }
+
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Start of the 8-byte chunk run `[offset, offset + 8 * chunks)`, or `None` when `offset` is
+    /// not 8-byte aligned or the run leaves the arena.
+    fn chunk_base(&self, offset: usize, chunks: usize) -> Option<*mut u64> {
+        let end = chunks.checked_mul(8)?.checked_add(offset)?;
+        if !offset.is_multiple_of(8) || end > self.len {
+            return None;
+        }
+        // SAFETY: `offset <= end <= len`, so the result stays inside the mapping (`from_raw_parts`).
+        let start = unsafe { self.base.as_ptr().cast::<u8>().add(offset) };
+        // `from_raw_parts` requires an 8-byte aligned base and `offset` is a multiple of 8.
+        #[allow(clippy::cast_ptr_alignment)]
+        let start = start.cast::<u64>();
+        Some(start)
+    }
+
+    /// Relaxed `AtomicU64` loads of `dst.len()` chunks starting at `offset`, then
+    /// `fence(Acquire)`. Pairs with a writer that runs `fence(Release)` before its stores.
+    ///
+    /// # Errors
+    /// `STATUS_INVALID_ARG` when `offset % 8 != 0` or the range leaves the arena.
+    pub fn read_u64_chunks(&self, offset: usize, dst: &mut [u64]) -> Result<(), i32> {
+        let start = self
+            .chunk_base(offset, dst.len())
+            .ok_or(STATUS_INVALID_ARG)?;
+        for (i, slot) in dst.iter_mut().enumerate() {
+            // SAFETY: chunk `i` lies in the range checked by `chunk_base`, is 8-byte aligned (base and offset are), and is only accessed atomically (`from_raw_parts`).
+            let atom = unsafe { core::sync::atomic::AtomicU64::from_ptr(start.add(i)) };
+            *slot = atom.load(Ordering::Relaxed);
+        }
+        core::sync::atomic::fence(Ordering::Acquire);
+        Ok(())
+    }
+
+    /// `fence(Release)`, then relaxed `AtomicU64` stores of `src` starting at `offset`.
+    ///
+    /// # Errors
+    /// `STATUS_INVALID_ARG` when `offset % 8 != 0` or the range leaves the arena.
+    pub fn write_u64_chunks(&self, offset: usize, src: &[u64]) -> Result<(), i32> {
+        let start = self
+            .chunk_base(offset, src.len())
+            .ok_or(STATUS_INVALID_ARG)?;
+        core::sync::atomic::fence(Ordering::Release);
+        for (i, &value) in src.iter().enumerate() {
+            // SAFETY: chunk `i` lies in the range checked by `chunk_base`, is 8-byte aligned, writable, and only accessed atomically (`from_raw_parts`).
+            let atom = unsafe { core::sync::atomic::AtomicU64::from_ptr(start.add(i)) };
+            atom.store(value, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+}
+
+/// Volatile accessor for a 32-bit memory-mapped register, read and written only as a raw `u32`.
+/// Callers turn values into enums with `TryFrom<u32>`, never with `transmute`.
+///
+/// There is no consumer: guest MMIO is handled by upstream's `MMIOHandler`
+/// (`src/xenia/cpu/mmio_handler.h`). It is neither `Copy` nor `Clone`.
+#[derive(Debug)]
+pub struct MmioRegister<'a> {
+    ptr: core::ptr::NonNull<u32>,
+    _life: core::marker::PhantomData<&'a ()>,
+}
+
+impl MmioRegister<'_> {
+    /// # Safety
+    /// `ptr` is 4-byte aligned and valid for volatile `u32` reads and writes for `'a`, and reading
+    /// or writing it has no effect beyond the register's own semantics.
+    #[must_use]
+    pub unsafe fn new(ptr: core::ptr::NonNull<u32>) -> Self {
+        Self {
+            ptr,
+            _life: core::marker::PhantomData,
+        }
+    }
+
+    #[must_use]
+    pub fn read_raw(&self) -> u32 {
+        // SAFETY: `new`'s contract makes `ptr` aligned and valid for volatile reads for the borrow.
+        unsafe { core::ptr::read_volatile(self.ptr.as_ptr()) }
+    }
+
+    pub fn write_raw(&self, value: u32) {
+        // SAFETY: `new`'s contract makes `ptr` aligned and valid for volatile writes for the borrow.
+        unsafe { core::ptr::write_volatile(self.ptr.as_ptr(), value) }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -644,8 +930,36 @@ mod tests {
         assert_eq!(mapping.memfd, -1);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn memfd_exec_flag_requested_first_and_dropped_on_einval() {
+        let mut seen = Vec::new();
+        let rc = memfd_create_exec_with_fallback(|flags| {
+            seen.push(flags);
+            if flags & sys::MFD_EXEC != 0 {
+                Err(sys::EINVAL)
+            } else {
+                Ok(7)
+            }
+        });
+        assert_eq!(rc, Ok(7));
+        assert_eq!(
+            seen,
+            vec![sys::MFD_CLOEXEC | sys::MFD_EXEC, sys::MFD_CLOEXEC]
+        );
+
+        let mut calls = 0;
+        let rc = memfd_create_exec_with_fallback(|_| {
+            calls += 1;
+            Err(sys::ENOMEM)
+        });
+        assert_eq!(rc, Err(sys::ENOMEM));
+        assert_eq!(calls, 1);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
+    #[cfg_attr(miri, ignore = "memfd_create/mmap are not modelled by Miri")]
     fn os_dual_mapped_wx_memfd_shares_backing_bytes() {
         let ps = host_page_size();
         let mut mapping = XeWxMapping::default();
@@ -667,6 +981,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[cfg_attr(miri, ignore = "memfd_create/ftruncate are not modelled by Miri")]
     fn os_guest_memfd_sparse_allocation() {
         let mut fd = -1i32;
         // 4.5 GiB sparse guest arena (0x120000000 + page_size)
@@ -674,5 +989,160 @@ mod tests {
         assert_eq!(xe_mem_create_guest_memfd(size, &raw mut fd), STATUS_OK);
         assert!(fd >= 0);
         OsMemoryOps.close_fd(fd);
+    }
+
+    #[test]
+    fn e000_bias_mirrors_upstream_needs_physical_remap() {
+        let skew = XENOS_E000_PHYSICAL_SKEW;
+        assert_eq!(e000_host_view_bias(0xE000_0000, 1 << 12), 0);
+        assert_eq!(e000_host_view_bias(0xE000_0000, 1 << 14), skew);
+        assert_eq!(e000_host_view_bias(0xDFFF_FFFF, 1 << 14), 0);
+        assert_eq!(e000_host_view_bias(0xFFFF_FFFF, 1 << 16), skew);
+        assert_eq!(
+            0xFFFF_FFFFu32.wrapping_add(e000_host_view_bias(0xFFFF_FFFF, 1 << 16)),
+            skew - 1
+        );
+        assert!(!needs_physical_remap(1 << 12));
+        assert!(needs_physical_remap(1 << 14));
+        assert_eq!(
+            e000_host_view_bias(0xE000_0000, host_page_size()) != 0,
+            needs_physical_remap(host_page_size())
+        );
+    }
+
+    /// Arena over 8-byte aligned atomic storage; the `Box` outlives every arena built from it.
+    fn atomic_backing(chunks: usize) -> Box<[core::sync::atomic::AtomicU64]> {
+        (0..chunks)
+            .map(|_| core::sync::atomic::AtomicU64::new(0))
+            .collect()
+    }
+
+    fn arena_over(backing: &[core::sync::atomic::AtomicU64]) -> GuestMemoryArena {
+        let base = core::ptr::NonNull::from(backing).cast::<u8>();
+        // SAFETY: `backing` is 8-byte aligned, a multiple of 8 bytes, outlives the arena in every test, and is touched only through the arena.
+        unsafe { GuestMemoryArena::from_raw_parts(base, core::mem::size_of_val(backing)) }
+            .expect("aligned backing")
+    }
+
+    #[test]
+    fn guest_arena_rejects_misaligned_base_or_length() {
+        let backing = atomic_backing(2);
+        let base = core::ptr::NonNull::from(&*backing).cast::<u8>();
+        // SAFETY: `backing` outlives every arena here, and each is dropped unused or rejected.
+        unsafe {
+            assert!(GuestMemoryArena::from_raw_parts(base, 12).is_none());
+            assert!(GuestMemoryArena::from_raw_parts(base.add(4), 8).is_none());
+            assert!(GuestMemoryArena::from_raw_parts(base, 16).is_some());
+        }
+    }
+
+    #[test]
+    fn guest_arena_chunk_round_trip_and_argument_checks() {
+        let backing = atomic_backing(4);
+        let arena = arena_over(&backing);
+        assert_eq!(arena.len(), 32);
+        arena
+            .write_u64_chunks(8, &[0xDEAD_BEEF_CAFE_BABE, 0x0123_4567_89AB_CDEF])
+            .expect("aligned write");
+        let mut out = [0u64; 4];
+        arena.read_u64_chunks(0, &mut out).expect("aligned read");
+        assert_eq!(out, [0, 0xDEAD_BEEF_CAFE_BABE, 0x0123_4567_89AB_CDEF, 0]);
+
+        let mut one = [0u64; 1];
+        assert_eq!(arena.read_u64_chunks(4, &mut one), Err(STATUS_INVALID_ARG));
+        assert_eq!(arena.read_u64_chunks(32, &mut one), Err(STATUS_INVALID_ARG));
+        assert_eq!(arena.write_u64_chunks(24, &[1, 2]), Err(STATUS_INVALID_ARG));
+        assert_eq!(
+            arena.write_u64_chunks(usize::MAX - 7, &[1]),
+            Err(STATUS_INVALID_ARG)
+        );
+        assert_eq!(arena.read_u64_chunks(32, &mut []), Ok(()));
+    }
+
+    /// One writer publishes a payload then a flag; the reader's acquire fence after seeing the
+    /// flag must make the payload visible (the writer's release fence precedes the flag store).
+    #[test]
+    fn guest_arena_fence_pairing_publishes_payload_across_threads() {
+        const PAYLOAD: [u64; 3] = [0x1111, 0x2222_2222, 0x3333_3333_3333];
+        let backing = atomic_backing(4);
+        let arena = arena_over(&backing);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                arena.write_u64_chunks(8, &PAYLOAD).expect("payload");
+                arena.write_u64_chunks(0, &[1]).expect("flag");
+            });
+            s.spawn(|| {
+                let mut flag = [0u64; 1];
+                loop {
+                    arena.read_u64_chunks(0, &mut flag).expect("flag");
+                    if flag[0] == 1 {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+                let mut payload = [0u64; 3];
+                arena.read_u64_chunks(8, &mut payload).expect("payload");
+                assert_eq!(payload, PAYLOAD);
+            });
+        });
+    }
+
+    #[test]
+    fn mmio_register_reads_and_writes_raw_values() {
+        let mut cell = 0x55AA_u32;
+        let ptr = core::ptr::NonNull::from(&mut cell);
+        {
+            // SAFETY: `cell` is aligned, lives past the register, and is not otherwise accessed while it exists.
+            let reg = unsafe { MmioRegister::new(ptr) };
+            assert_eq!(reg.read_raw(), 0x55AA);
+            reg.write_raw(0xFFFF_FFFF);
+            assert_eq!(reg.read_raw(), u32::MAX);
+        }
+        assert_eq!(cell, u32::MAX);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    #[cfg_attr(miri, ignore = "mmap/madvise are not modelled by Miri")]
+    fn scratch_mapping_discard_zeroes_large_mappings_only() {
+        let ps = host_page_size();
+        assert_eq!(ScratchMapping::new(0).unwrap_err(), STATUS_INVALID_ARG);
+
+        let mut big = ScratchMapping::new(1 << 20).expect("map 1 MiB");
+        assert_eq!(big.len() % ps, 0);
+        assert!(big.len() >= 1 << 20);
+        big.as_mut_slice().fill(0xA5);
+        big.discard().expect("discard");
+        assert!(big.as_mut_slice().iter().all(|&b| b == 0));
+
+        let mut small = ScratchMapping::new(ps + 1).expect("map");
+        assert_eq!(small.len(), 2 * ps);
+        small.as_mut_slice().fill(0x5A);
+        small.discard().expect("no-op");
+        if small.len() <= LARGE_BUFFER_DISCARD_BYTES {
+            assert!(small.as_mut_slice().iter().all(|&b| b == 0x5A));
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    #[cfg_attr(miri, ignore = "mmap/madvise are not modelled by Miri")]
+    fn scratch_mapping_discard_threshold_is_exclusive_at_64k() {
+        let ps = host_page_size();
+        let mut at = ScratchMapping::new(LARGE_BUFFER_DISCARD_BYTES).expect("map 64 KiB");
+        at.as_mut_slice().fill(0x3C);
+        at.discard().expect("discard");
+        if at.len() == LARGE_BUFFER_DISCARD_BYTES {
+            assert!(at.as_mut_slice().iter().all(|&b| b == 0x3C));
+        }
+
+        let mut above = ScratchMapping::new(LARGE_BUFFER_DISCARD_BYTES + 1).expect("map");
+        assert_eq!(
+            above.len(),
+            (LARGE_BUFFER_DISCARD_BYTES + 1).next_multiple_of(ps)
+        );
+        above.as_mut_slice().fill(0x3C);
+        above.discard().expect("discard");
+        assert!(above.as_mut_slice().iter().all(|&b| b == 0));
     }
 }

@@ -1,0 +1,82 @@
+diff --git a/src/xenia/base/filesystem.h b/src/xenia/base/filesystem.h
+index 493c8bf..29c055e 100644
+--- a/src/xenia/base/filesystem.h
++++ b/src/xenia/base/filesystem.h
+@@ -180,6 +180,11 @@ void AndroidShutdown();
+ bool IsAndroidContentUri(const std::string_view source);
+ int OpenAndroidContentFileDescriptor(const std::string_view uri,
+                                      const char* mode);
++// A duplicate of the descriptor that a "/proc/self/fd/N" path names, or -1
++// for any other path. A document from a storage provider reaches the process
++// as an open descriptor, and the storage sandbox refuses to open it a second
++// time by path.
++int AndroidDuplicateDescriptorPath(const std::filesystem::path& path);
+ #endif  // XE_PLATFORM_ANDROID
+ 
+ }  // namespace filesystem
+diff --git a/src/xenia/base/filesystem_posix.cc b/src/xenia/base/filesystem_posix.cc
+index 17ac6b7..2aaf4d6 100644
+--- a/src/xenia/base/filesystem_posix.cc
++++ b/src/xenia/base/filesystem_posix.cc
+@@ -106,7 +106,42 @@ std::filesystem::path GetUserFolder() {
+   return std::filesystem::path(home) / ".local" / "share";
+ }
+ 
++#if XE_PLATFORM_ANDROID
++int AndroidDuplicateDescriptorPath(const std::filesystem::path& path) {
++  static constexpr char kPrefix[] = "/proc/self/fd/";
++  constexpr size_t kPrefixLength = sizeof(kPrefix) - 1;
++  const std::string& native = path.native();
++  // At most nine digits, so the number cannot overflow an int.
++  if (native.size() <= kPrefixLength || native.size() > kPrefixLength + 9 ||
++      native.compare(0, kPrefixLength, kPrefix) != 0) {
++    return -1;
++  }
++  int descriptor = 0;
++  for (size_t i = kPrefixLength; i < native.size(); ++i) {
++    if (native[i] < '0' || native[i] > '9') {
++      return -1;
++    }
++    descriptor = descriptor * 10 + (native[i] - '0');
++  }
++  return fcntl(descriptor, F_DUPFD_CLOEXEC, 0);
++}
++#endif  // XE_PLATFORM_ANDROID
++
+ FILE* OpenFile(const std::filesystem::path& path, const std::string_view mode) {
++#if XE_PLATFORM_ANDROID
++  const int descriptor = AndroidDuplicateDescriptorPath(path);
++  if (descriptor >= 0) {
++    // A duplicate shares the file position of the descriptor it was made
++    // from, so the stream starts at the beginning as a fresh open does. Only
++    // one such stream per descriptor can be read at a time.
++    lseek(descriptor, 0, SEEK_SET);
++    FILE* file = fdopen(descriptor, std::string(mode).c_str());
++    if (!file) {
++      close(descriptor);
++    }
++    return file;
++  }
++#endif  // XE_PLATFORM_ANDROID
+   return fopen(path.c_str(), std::string(mode).c_str());
+ }
+ 
+diff --git a/src/xenia/base/mapped_memory_posix.cc b/src/xenia/base/mapped_memory_posix.cc
+index 0f5a96b..b6c0385 100644
+--- a/src/xenia/base/mapped_memory_posix.cc
++++ b/src/xenia/base/mapped_memory_posix.cc
+@@ -130,7 +130,13 @@ std::unique_ptr<MappedMemory> MappedMemory::Open(
+       open_flags |= O_RDWR;
+       break;
+   }
+-  int file_descriptor = open(path.c_str(), open_flags);
++  int file_descriptor = -1;
++#if XE_PLATFORM_ANDROID
++  file_descriptor = xe::filesystem::AndroidDuplicateDescriptorPath(path);
++#endif  // XE_PLATFORM_ANDROID
++  if (file_descriptor < 0) {
++    file_descriptor = open(path.c_str(), open_flags);
++  }
+   if (file_descriptor < 0) {
+     return nullptr;
+   }

@@ -6,8 +6,8 @@ All FFI boundaries, binary ring layouts, configuration formats, and driver manif
 
 | File | Scope | Validation |
 |---|---|---|
-| [ffi/README.md](ffi/README.md) | Common `XeStatus` error codes, ownership/threading annotations, and `< 200 LOC` C++ bridge budget across all 12 crates | Manual + `GATE-C7` |
-| [ffi/core-runtime-and-memory.md](ffi/core-runtime-and-memory.md) | FFI specs for `xenia-android-runtime`, `page_size`, `exception_bridge`, `writewatch_tracker` | Struct size/align tests |
+| [ffi/README.md](ffi/README.md) | Common `XeStatus` error codes, ownership/threading annotations, and `< 200 LOC` C++ bridge budget across all 14 crates | Manual + `GATE-C7` |
+| [ffi/core-runtime-and-memory.md](ffi/core-runtime-and-memory.md) | FFI specs for `xenia-android-runtime` (the `xe_rt_*` facade), the emulator host C ABI (`xe_host_*`, `XeHostState`, status codes), `page_size`, `exception_bridge`, `writewatch_tracker` | Struct size/align tests |
 | [ffi/media-and-io.md](ffi/media-and-io.md) | FFI specs for `audio_pipeline`, `saf_vfs`, `xex_iso_reader`, `input_mapper` | Struct size/align tests |
 | [ffi/gpu-thermal-and-telemetry.md](ffi/gpu-thermal-and-telemetry.md) | FFI specs for `turnip_loader`, `pipeline_cache_store`, `adpf_governor`, `telemetry_ring` | Struct size/align tests |
 | [telemetry_ring.md](telemetry_ring.md) | `#[repr(C, align(64))]` cache-line-aligned ring header & 64-byte slot binary layout + Acquire/Release protocol | Miri + unit tests |

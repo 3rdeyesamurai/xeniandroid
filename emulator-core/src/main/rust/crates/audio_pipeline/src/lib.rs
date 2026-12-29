@@ -6,11 +6,19 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
+#[cfg(all(test, feature = "alloc_guard"))]
+#[global_allocator]
+static ALLOC_GUARD: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
+
 pub const STATUS_OK: i32 = 0;
 pub const STATUS_INVALID_ARG: i32 = -1;
 pub const STATUS_NOT_INITIALIZED: i32 = -2;
 pub const STATUS_RING_FULL: i32 = -14;
 pub const STATUS_AUDIO_STREAM_DISCONNECTED: i32 = -16;
+
+/// 5.1 to stereo downmix gains (`apu/conversion.h`): centre and surrounds at -3 dB, LFE at -6 dB.
+const CENTRE_SURROUND_GAIN: f32 = core::f32::consts::FRAC_1_SQRT_2;
+const LFE_GAIN: f32 = 0.5;
 
 /// XMA2 frame period numerator/denominator: `16000 / 3` us (~5.333 ms).
 pub const XMA2_FRAME_NUMERATOR_US: u32 = 16_000;
@@ -51,26 +59,24 @@ pub struct XeAudioStats {
     pub _pad: [u8; 6],
 }
 
-#[repr(align(64))]
-struct CachePaddedUsize(AtomicUsize);
-
 /// Maximum stereo ring capacity in frames (1 MiB frames = 2M f32 samples = 8 MiB) (`CR-M2`).
 pub const MAX_RING_CAPACITY_FRAMES: usize = 1 << 20;
 
-/// Lock-free SPSC PCM sample ring buffer for real-time AAudio/Oboe callback consumption.
-/// Uses lock-free `AtomicBool` single-producer / single-consumer busy guards so concurrent
-/// same-role callers can never trigger data-race UB on `UnsafeCell` (`CR-M1`).
+/// Wait-free SPSC PCM sample ring for real-time `AAudio` callback consumption, backed by
+/// `rtrb`. The FFI may call either role from any thread, so each half sits behind a
+/// compare-and-swap busy guard: a second caller of the same role gets `0` instead of racing
+/// (`CR-M1`). Neither push nor pop allocates.
 pub struct AudioSpscRing {
-    buf: Box<[UnsafeCell<f32>]>,
-    mask: usize,
-    write_idx: CachePaddedUsize,
-    read_idx: CachePaddedUsize,
+    producer: UnsafeCell<rtrb::Producer<f32>>,
+    consumer: UnsafeCell<rtrb::Consumer<f32>>,
+    capacity: usize,
     producer_busy: AtomicBool,
     consumer_busy: AtomicBool,
 }
 
-// SAFETY: SPSC protocol synchronizes producer vs consumer via Acquire/Release on write_idx and read_idx;
-// producer_busy and consumer_busy CAS guards enforce exclusive access within each role without blocking.
+// SAFETY: `producer` is only touched while `producer_busy` is held and `consumer` only while
+// `consumer_busy` is held (Acquire on take, Release on give back), so each half has one user at a
+// time; rtrb's `Producer` and `Consumer` are `Send` and synchronise with each other internally.
 unsafe impl Sync for AudioSpscRing {}
 
 impl AudioSpscRing {
@@ -80,15 +86,11 @@ impl AudioSpscRing {
         if capacity_samples == 0 || !capacity_samples.is_power_of_two() {
             return None;
         }
-        let mut buf = Vec::with_capacity(capacity_samples);
-        for _ in 0..capacity_samples {
-            buf.push(UnsafeCell::new(0.0));
-        }
+        let (producer, consumer) = rtrb::RingBuffer::new(capacity_samples);
         Some(Self {
-            buf: buf.into_boxed_slice(),
-            mask: capacity_samples - 1,
-            write_idx: CachePaddedUsize(AtomicUsize::new(0)),
-            read_idx: CachePaddedUsize(AtomicUsize::new(0)),
+            producer: UnsafeCell::new(producer),
+            consumer: UnsafeCell::new(consumer),
+            capacity: capacity_samples,
             producer_busy: AtomicBool::new(false),
             consumer_busy: AtomicBool::new(false),
         })
@@ -96,66 +98,51 @@ impl AudioSpscRing {
 
     #[must_use]
     pub fn capacity(&self) -> usize {
-        self.buf.len()
+        self.capacity
+    }
+
+    fn try_take(busy: &AtomicBool) -> bool {
+        busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
     }
 
     /// Producer-only non-blocking push. Returns number of samples written (0 if another producer is active).
     pub fn push_slice(&self, samples: &[f32]) -> usize {
-        if self
-            .producer_busy
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
+        if !Self::try_take(&self.producer_busy) {
             return 0;
         }
-        let w = self.write_idx.0.load(Ordering::Relaxed);
-        let r = self.read_idx.0.load(Ordering::Acquire);
-        let free = self.buf.len().saturating_sub(w.wrapping_sub(r));
-        let n = usize::min(free, samples.len());
-        for (i, &sample) in samples.iter().take(n).enumerate() {
-            let idx = w.wrapping_add(i) & self.mask;
-            // SAFETY: Producer exclusively owns slots in [w, w + n) while producer_busy is true.
-            unsafe {
-                *self.buf[idx].get() = sample;
-            }
-        }
-        if n > 0 {
-            self.write_idx.0.store(w.wrapping_add(n), Ordering::Release);
-        }
+        // SAFETY: `producer_busy` was taken with Acquire above and is released with Release below, so this is the only reference to the producer.
+        let producer = unsafe { &mut *self.producer.get() };
+        let (pushed, _) = producer.push_partial_slice(samples);
+        let n = pushed.len();
         self.producer_busy.store(false, Ordering::Release);
         n
     }
 
     /// Consumer-only RT-safe non-blocking pop. Returns number of samples read (0 if another consumer is active).
     pub fn pop_slice(&self, out: &mut [f32]) -> usize {
-        if self
-            .consumer_busy
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
+        if !Self::try_take(&self.consumer_busy) {
             return 0;
         }
-        let r = self.read_idx.0.load(Ordering::Relaxed);
-        let w = self.write_idx.0.load(Ordering::Acquire);
-        let avail = w.wrapping_sub(r);
-        let n = usize::min(avail, out.len());
-        for (i, dst) in out.iter_mut().take(n).enumerate() {
-            let idx = r.wrapping_add(i) & self.mask;
-            // SAFETY: Consumer exclusively reads slots in [r, r + n) while consumer_busy is true.
-            *dst = unsafe { *self.buf[idx].get() };
-        }
-        if n > 0 {
-            self.read_idx.0.store(r.wrapping_add(n), Ordering::Release);
-        }
+        // SAFETY: `consumer_busy` was taken with Acquire above and is released with Release below, so this is the only reference to the consumer.
+        let consumer = unsafe { &mut *self.consumer.get() };
+        let (popped, _) = consumer.pop_partial_slice(out);
+        let n = popped.len();
         self.consumer_busy.store(false, Ordering::Release);
         n
     }
 
+    /// Samples ready to pop, or `None` if a pop is in flight. Never waits, so it cannot delay
+    /// the consumer callback.
     #[must_use]
-    pub fn available_samples(&self) -> usize {
-        let w = self.write_idx.0.load(Ordering::Acquire);
-        let r = self.read_idx.0.load(Ordering::Acquire);
-        w.wrapping_sub(r)
+    pub fn available_samples(&self) -> Option<usize> {
+        if !Self::try_take(&self.consumer_busy) {
+            return None;
+        }
+        // SAFETY: `consumer_busy` is held (Acquire above, Release below), so no `&mut` to the consumer exists.
+        let slots = unsafe { &*self.consumer.get() }.slots();
+        self.consumer_busy.store(false, Ordering::Release);
+        Some(slots)
     }
 }
 
@@ -171,6 +158,8 @@ pub struct AudioEngine {
     is_low_latency: AtomicBool,
     last_l_bits: AtomicU32,
     last_r_bits: AtomicU32,
+    submitted_frames: AtomicU64,
+    rendered_frames: AtomicU64,
 }
 
 impl AudioEngine {
@@ -199,6 +188,8 @@ impl AudioEngine {
             is_low_latency: AtomicBool::new(true),
             last_l_bits: AtomicU32::new(0),
             last_r_bits: AtomicU32::new(0),
+            submitted_frames: AtomicU64::new(0),
+            rendered_frames: AtomicU64::new(0),
         })
     }
 
@@ -227,6 +218,16 @@ impl AudioEngine {
         self.disconnected.store(false, Ordering::Release);
     }
 
+    /// Monotonic `(submitted, rendered)` frame counters: frames accepted into the ring and
+    /// frames the output stream consumed from it.
+    #[must_use]
+    pub fn position(&self) -> (u64, u64) {
+        (
+            self.submitted_frames.load(Ordering::Acquire),
+            self.rendered_frames.load(Ordering::Acquire),
+        )
+    }
+
     /// Producer submit of interleaved PCM frames (2ch or 6ch downmixed to stereo). Returns frames written.
     #[allow(clippy::similar_names, clippy::missing_errors_doc)]
     pub fn submit_interleaved(
@@ -243,8 +244,10 @@ impl AudioEngine {
             return Err(STATUS_INVALID_ARG);
         }
         if ch == 2 {
-            let written_samples = self.ring.push_slice(&interleaved[..needed]);
-            return Ok(written_samples / 2);
+            let written_frames = self.ring.push_slice(&interleaved[..needed]) / 2;
+            self.submitted_frames
+                .fetch_add(written_frames as u64, Ordering::Release);
+            return Ok(written_frames);
         }
         // 5.1 (6ch: FL, FR, FC, LFE, SL, SR) -> stereo downmix without heap alloc (stack chunking).
         let mut downmixed = [0.0f32; 128];
@@ -257,10 +260,13 @@ impl AudioEngine {
                 let fl = interleaved[base];
                 let fr = interleaved[base + 1];
                 let fc = interleaved[base + 2];
+                let lfe = interleaved[base + 3];
                 let sl = interleaved[base + 4];
                 let sr = interleaved[base + 5];
-                downmixed[i * 2] = (fl + 0.707 * fc + 0.5 * sl).clamp(-1.0, 1.0);
-                downmixed[i * 2 + 1] = (fr + 0.707 * fc + 0.5 * sr).clamp(-1.0, 1.0);
+                downmixed[i * 2] =
+                    (fl + CENTRE_SURROUND_GAIN * (fc + sl) + LFE_GAIN * lfe).clamp(-1.0, 1.0);
+                downmixed[i * 2 + 1] =
+                    (fr + CENTRE_SURROUND_GAIN * (fc + sr) + LFE_GAIN * lfe).clamp(-1.0, 1.0);
             }
             let pushed = self.ring.push_slice(&downmixed[..batch * 2]) / 2;
             frames_written += pushed;
@@ -269,6 +275,8 @@ impl AudioEngine {
             }
             pos += batch;
         }
+        self.submitted_frames
+            .fetch_add(frames_written as u64, Ordering::Release);
         Ok(frames_written)
     }
 
@@ -277,6 +285,8 @@ impl AudioEngine {
     pub fn render_stereo_callback(&self, out_stereo: &mut [f32]) {
         let gain = self.volume();
         let read = self.ring.pop_slice(out_stereo);
+        self.rendered_frames
+            .fetch_add((read / 2) as u64, Ordering::Release);
         for s in &mut out_stereo[..read] {
             *s *= gain;
         }
@@ -432,7 +442,7 @@ pub extern "C" fn xe_audio_submit_f32(
             unsafe {
                 *out_written_frames = w32;
             }
-            if frame_count > 0 && w32 == 0 {
+            if w32 < frame_count {
                 STATUS_RING_FULL
             } else {
                 STATUS_OK
@@ -440,6 +450,28 @@ pub extern "C" fn xe_audio_submit_f32(
         }
         Err(status) => status,
     }
+}
+
+/// FFI export: reads the monotonic submitted and rendered frame counters since `xe_audio_init`.
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn xe_audio_get_position(
+    out_submitted_frames: *mut u64,
+    out_rendered_frames: *mut u64,
+) -> i32 {
+    if out_submitted_frames.is_null() || out_rendered_frames.is_null() {
+        return STATUS_INVALID_ARG;
+    }
+    let Some(guard) = acquire_audio_engine() else {
+        return STATUS_NOT_INITIALIZED;
+    };
+    let (submitted, rendered) = guard.as_ref().position();
+    // SAFETY: both out pointers were checked non-null and point to caller-owned u64 values.
+    unsafe {
+        *out_submitted_frames = submitted;
+        *out_rendered_frames = rendered;
+    }
+    STATUS_OK
 }
 
 /// FFI export: atomically updates master gain in `[0.0, 1.0]`.
@@ -516,6 +548,9 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::thread;
+
+    /// Serializes tests that swap the process-global audio engine.
+    static GLOBAL_ENGINE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn spsc_concurrent_transfer_miri_safe() {
@@ -594,6 +629,152 @@ mod tests {
     }
 
     #[test]
+    fn partial_submit_reports_ring_full_and_counters_track_frames() {
+        let _serial = GLOBAL_ENGINE_TEST_LOCK.lock().expect("test lock");
+        let cfg = XeAudioConfig {
+            ring_capacity_frames: 64,
+            ..XeAudioConfig::default()
+        };
+        assert_eq!(xe_audio_init(&raw const cfg), STATUS_OK);
+        let pcm = [0.5f32; 200];
+        let mut written = 0u32;
+        // 100 frames into a 64-frame ring: 64 accepted, the rest dropped.
+        assert_eq!(
+            xe_audio_submit_f32(pcm.as_ptr(), 100, &raw mut written),
+            STATUS_RING_FULL
+        );
+        assert_eq!(written, 64);
+        assert_eq!(
+            xe_audio_submit_f32(pcm.as_ptr(), 0, &raw mut written),
+            STATUS_OK
+        );
+
+        let (mut submitted, mut rendered) = (0u64, 0u64);
+        assert_eq!(
+            xe_audio_get_position(&raw mut submitted, &raw mut rendered),
+            STATUS_OK
+        );
+        assert_eq!((submitted, rendered), (64, 0));
+
+        let mut out = [0.0f32; 80];
+        assert_eq!(xe_audio_render_stereo_f32(out.as_mut_ptr(), 40), STATUS_OK);
+        assert_eq!(
+            xe_audio_get_position(&raw mut submitted, &raw mut rendered),
+            STATUS_OK
+        );
+        assert_eq!((submitted, rendered), (64, 40));
+        assert_eq!(
+            xe_audio_get_position(core::ptr::null_mut(), &raw mut rendered),
+            STATUS_INVALID_ARG
+        );
+        assert_eq!(xe_audio_shutdown(), STATUS_OK);
+    }
+
+    #[test]
+    fn six_channel_submit_downmixes_with_lfe_and_surround_gains() {
+        let cfg = XeAudioConfig {
+            channels: 6,
+            ring_capacity_frames: 64,
+            ..XeAudioConfig::default()
+        };
+        let engine = AudioEngine::new(cfg).expect("engine");
+        // Frames: FL, FR, FC, LFE, SL, SR.
+        let pcm = [
+            0.1, 0.2, 0.3, 0.4, 0.5, 0.2, // mixed
+            0.0, 0.0, 0.0, 1.0, 0.0, 0.0, // LFE only
+            0.9, 0.0, 0.9, 0.0, 0.9, 0.0, // clips on the left
+        ];
+        assert_eq!(engine.submit_interleaved(&pcm, 3), Ok(3));
+        let mut out = [0.0f32; 6];
+        engine.render_stereo_callback(&mut out);
+        let k = core::f32::consts::FRAC_1_SQRT_2;
+        let expect = [
+            0.1 + k * 0.3 + k * 0.5 + 0.5 * 0.4,
+            0.2 + k * 0.3 + k * 0.2 + 0.5 * 0.4,
+            0.5,
+            0.5,
+            1.0,
+            k * 0.9,
+        ];
+        for (got, want) in out.iter().zip(expect) {
+            assert!((got - want).abs() < 1e-4, "{out:?} vs {expect:?}");
+        }
+    }
+
+    #[test]
+    fn ring_capacity_full_and_empty_semantics() {
+        assert!(AudioSpscRing::new(0).is_none());
+        assert!(AudioSpscRing::new(96).is_none());
+        let ring = AudioSpscRing::new(64).expect("pow2");
+        assert_eq!(ring.capacity(), 64);
+        let mut out = [0.0f32; 8];
+        assert_eq!(ring.pop_slice(&mut out), 0);
+        assert_eq!(ring.push_slice(&[0.5; 100]), 64);
+        assert_eq!(ring.available_samples(), Some(64));
+        assert_eq!(ring.push_slice(&[0.5; 1]), 0);
+        assert_eq!(ring.pop_slice(&mut out), 8);
+        assert_eq!(ring.available_samples(), Some(56));
+        assert_eq!(ring.push_slice(&[0.25; 10]), 8);
+
+        assert!(AudioSpscRing::try_take(&ring.consumer_busy));
+        assert_eq!(ring.available_samples(), None);
+        ring.consumer_busy.store(false, Ordering::Release);
+        assert_eq!(ring.available_samples(), Some(64));
+    }
+
+    #[cfg(feature = "alloc_guard")]
+    #[test]
+    fn callback_render_and_downmix_submit_do_not_allocate() {
+        let stereo = AudioEngine::new(XeAudioConfig {
+            ring_capacity_frames: 512,
+            ..XeAudioConfig::default()
+        })
+        .expect("stereo engine");
+        let pcm = [0.25f32; 2 * 256];
+        assert_eq!(stereo.submit_interleaved(&pcm, 256), Ok(256));
+        let mut period = [0.0f32; 2 * 192];
+        assert_no_alloc::assert_no_alloc(|| stereo.render_stereo_callback(&mut period));
+        assert!(period.iter().all(|&s| (s - 0.25).abs() < 1e-6));
+
+        let surround = AudioEngine::new(XeAudioConfig {
+            channels: 6,
+            ring_capacity_frames: 512,
+            ..XeAudioConfig::default()
+        })
+        .expect("5.1 engine");
+        let block = [0.1f32; 6 * 256];
+        let written = assert_no_alloc::assert_no_alloc(|| surround.submit_interleaved(&block, 256));
+        assert_eq!(written, Ok(256));
+    }
+
+    #[cfg(feature = "alloc_guard")]
+    #[test]
+    fn ffi_render_through_underrun_fade_does_not_allocate() {
+        let _serial = GLOBAL_ENGINE_TEST_LOCK.lock().expect("test lock");
+        let cfg = XeAudioConfig {
+            ring_capacity_frames: 256,
+            ..XeAudioConfig::default()
+        };
+        assert_eq!(xe_audio_init(&raw const cfg), STATUS_OK);
+        let pcm = [0.5f32; 2 * 4];
+        let mut written = 0u32;
+        let mut out = [1.0f32; 2 * 192];
+        let (submit_rc, render_rc) = assert_no_alloc::assert_no_alloc(|| {
+            let submit_rc = xe_audio_submit_f32(pcm.as_ptr(), 4, &raw mut written);
+            // 192 frames requested with 4 queued: the rest is the underrun fade branch.
+            let render_rc = xe_audio_render_stereo_f32(out.as_mut_ptr(), 192);
+            (submit_rc, render_rc)
+        });
+        assert_eq!((submit_rc, render_rc, written), (STATUS_OK, STATUS_OK, 4));
+        assert!(out[..8].iter().all(|&s| s > 0.0));
+        assert!(out[out.len() - 2..].iter().all(|&s| s.abs() < 1e-6));
+        let mut stats = XeAudioStats::default();
+        assert_eq!(xe_audio_get_stats(&raw mut stats), STATUS_OK);
+        assert_eq!(stats.underrun_count, 1);
+        assert_eq!(xe_audio_shutdown(), STATUS_OK);
+    }
+
+    #[test]
     fn audio_engine_rejects_excessive_ring_capacity() {
         let cfg = XeAudioConfig {
             sample_rate_hz: 48_000,
@@ -607,6 +788,7 @@ mod tests {
 
     #[test]
     fn lock_free_rt_callback_and_concurrent_shutdown_is_ub_free_under_miri() {
+        let _serial = GLOBAL_ENGINE_TEST_LOCK.lock().expect("test lock");
         let cfg = XeAudioConfig {
             sample_rate_hz: 48_000,
             channels: 2,

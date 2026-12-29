@@ -1,0 +1,17 @@
+[package]
+name = "gpu_mem_pool"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+page_size = { path = "../page_size" }
+offset-allocator = "=0.2.0"
+slotmap = "=1.1.1"
+
+[dev-dependencies]
+assert_no_alloc = "=1.1.2"
+
+[features]
+alloc_guard = []

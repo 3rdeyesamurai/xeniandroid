@@ -1,0 +1,2 @@
+# Vendored sources must stay byte-identical to the pins plus patches (revendor.sh --check), on every checkout.
+* text eol=lf

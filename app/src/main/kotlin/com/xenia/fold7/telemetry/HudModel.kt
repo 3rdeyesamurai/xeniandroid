@@ -39,7 +39,8 @@ data class HudModel(
         /**
          * @param driverBadge the active driver's badge from the driver registry, which is authoritative for the label
          *   (a bundled driver whose digest is not pinned yet reads "Hash pending pin", never Verified); null falls back
-         *   to the status string in the snapshot.
+         *   to the status string in the snapshot. A snapshot with an empty status names a driver the app did not
+         *   select (the device's own), which gets no label at all.
          */
         fun from(snapshot: TelemetrySnapshot?, lastError: String?, driverBadge: DriverBadgeKind?): HudModel {
             val measured = snapshot?.isOnDeviceMeasured == true
@@ -47,7 +48,7 @@ data class HudModel(
             if (snapshot == null) return HudModel(badge, emptyList(), emptyList(), lastError ?: "Waiting for telemetry\u2026")
             val low = onePercentLowFps(snapshot.frameTimeP99Ms)?.let(::f1) ?: "n/a"
             val tier = snapshot.thermalTier
-            val driverLabel = driverBadge?.label ?: snapshot.driverStatus
+            val driverLabel = if (snapshot.driverStatus.isEmpty()) "" else driverBadge?.label ?: snapshot.driverStatus
             val pills = listOf(
                 HudPill("FPS", f1(snapshot.fps)),
                 HudPill("1% LOW", low),
@@ -66,7 +67,7 @@ data class HudModel(
                 add(HudDetail("Shader stalls", snapshot.shaderCompileStallsTotal?.toString() ?: NA))
                 add(HudDetail("Pipeline cache hit", snapshot.pipelineCacheHitRate?.let { String.format(Locale.ROOT, "%.1f%%", it * 100) } ?: NA))
                 add(HudDetail("Audio underruns", if (snapshot.audioUnderrunsTotal == null) NA else "${snapshot.audioUnderrunsTotal} ${snapshot.audioMode}".trim()))
-                add(HudDetail("Driver", "${snapshot.driverName}, $driverLabel"))
+                add(HudDetail("Driver", if (driverLabel.isEmpty()) snapshot.driverName else "${snapshot.driverName}, $driverLabel"))
                 add(HudDetail("Page size", "${snapshot.hostPageSizeBytes} B"))
                 if (snapshot.flags != 0) {
                     val active = buildList {

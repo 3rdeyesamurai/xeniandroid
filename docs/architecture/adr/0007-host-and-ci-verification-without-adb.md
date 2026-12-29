@@ -1,11 +1,11 @@
-# ADR-0007: Host & CI Verification Model Without Physical ADB
+# ADR-0007: Host & CI Verification Model
 
 - **Status:** Proposed (Gate 2)
 - **Date:** 2026-12-20
 - **Inputs:** Gate 1 Decision #1, `PRD.md` v0.1 (§8, `RK-2`), `UPSTREAM-AUDIT.md` (§5), `devops-toolchain-check.md` (§3)
 
 ## Context
-At Gate 1, the human approved building and verifying Phases 2–3 **without a physical Samsung Galaxy Z Fold 7 connected over ADB**. DevOps Engineer subsequently implemented and tested the exact host/CI audit scripts (`apk_audit.py`, `repro_check.sh`, `apk_diff.py`) against positive and negative controls on this box.
+At Gate 1, the human approved building and verifying Phases 2–3 with host and CI checks that need no connected Samsung Galaxy Z Fold 7. The DevOps Engineer implemented and tested the exact host/CI audit scripts (`apk_audit.py`, `repro_check.sh`, `apk_diff.py`) against positive and negative controls. This ADR covers what host and CI prove.
 
 ## Decision
 Establish a two-column **Verification Contract** enforced across M0–M6, QA Evaluator reports, and Gate 3/4 release notes:
@@ -21,12 +21,14 @@ Establish a two-column **Verification Contract** enforced across M0–M6, QA Eva
   - `check-no-audiotrack.sh` (`GATE-C9`) & `check-no-internet-perm.sh` (`NFR-14`/`FR-LIB-5`): Zero `AudioTrack`, zero `INTERNET`, zero `MANAGE_EXTERNAL_STORAGE`.
 - **Architecture & Security (`GATE-C7`, `GATE-C11`):** Every C++ bridge file `< 200 LOC`; zero hardcoded `4096/0x1000` outside allowlisted emitter offset; `cargo-audit` and `gitleaks` clean; host unit/fault-injection tests.
 
-### 2. Explicitly Marked "Unverified on Device (Pending User Sideload)"
-- Live 30 FPS sustained gameplay & 1% lows (`NFR-1`) and retail Ninja Gaiden 2 boot (`G-2`).
-- Real 38–43 °C Fold 7 skin-temperature calibration of ADPF Tier 1 / Tier 2 thresholds (`FR-THM-4`).
-- Adreno 830 Turnip Vulkan 1.4 rendering, GMEM vs `TU_DEBUG=sysmem` visual behavior, and `libadrenotools` linker-namespace hooks on Android 16 / One UI 8.
-- Android SELinux AVC behavior for dual-mapped RW/RX `memfd` JIT, 39-bit VA guest alias headroom, Boost.Context AAPCS64 fiber execution, and Oryon `CNTFRQ_EL0` (19.2 MHz check).
-- Real Bluetooth / wired audio route-change latency, physical hinge posture transitions, and real-world PGO speedups.
+### 2. Explicitly Marked "Unverified on Device"
+Host and CI cannot prove these. Nothing below is covered by the host and CI checks.
+- Sustained frame rate and 1% lows across titles (`NFR-1`); one title was observed in one scene, which is not a benchmark.
+- Fold 7 skin-temperature calibration of ADPF Tier 1 / Tier 2 thresholds (`FR-THM-4`).
+- Custom-driver (Turnip) rendering, GMEM vs `TU_DEBUG=sysmem` visual behavior, and linker-namespace loading of the bundled Turnip package (`libadrenotools` is not in the tree; ADR-0011).
+- Any title other than the one run, save and load, and sessions longer than about 40 minutes.
+- Android SELinux AVC behavior for dual-mapped RW/RX `memfd` JIT, 39-bit VA guest alias headroom, and the Oryon `CNTFRQ_EL0` (19.2 MHz) check, as separate checks.
+- Bluetooth / wired audio route-change latency and audio quality, physical hinge posture transitions, any measurement on battery power, and real-world PGO speedups.
 
 ## Verification
 - Enforced by `scripts/ci/ci-local.sh`, QA Evaluator's Phase 3 Verification Matrix, and `AGENTS.md §7`.

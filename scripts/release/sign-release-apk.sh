@@ -20,7 +20,8 @@
 #   SIGN_MIN_SDK        --min-sdk-version (default 24; see note below)
 # If no keystore password source is given, apksigner prompts on the terminal.
 #
-# Steps: A zipalign -f -P 16 4 | B zipalign -c -P 16 -v 4 | C apksigner sign (v2 + v3, no v1, v4 off unless --v4)
+# Steps: 0 refuse a debuggable or PGO-instrumented input (scripts/ci/apk_audit.py CHECKS=REL)
+#        | A zipalign -f -P 16 4 | B zipalign -c -P 16 -v 4 | C apksigner sign (v2 + v3, no v1, v4 off unless --v4)
 #        | D apksigner verify --verbose --print-certs + zipalign -c -P 16 -v 4 on the signed output.
 # Note: zipalign's -P <kb> replaces -p (they are mutually exclusive); -P 16 aligns uncompressed .so files to 16 KiB.
 # Note: apksigner reads minSdk (35) from the manifest and then silently drops the v2 block because v3 alone covers
@@ -87,6 +88,10 @@ trap 'rm -rf "$TMP"' EXIT
 ALIGNED="$TMP/aligned.apk"
 mkdir -p "$(dirname "$OUT")"
 
+command -v python3 >/dev/null 2>&1 || die "python3 not found (needed for the release audit)"
+echo "== 0. release audit: not debuggable, no PGO instrumentation ($IN)"
+CHECKS=REL python3 "$(dirname "$(readlink -f "$0")")/../ci/apk_audit.py" "$IN" \
+  || { echo "sign-release-apk: refusing to sign $IN (see the REL failures above)" >&2; exit 1; }
 echo "== A. zipalign -f -P 16 4  ($IN)"
 "$ZIPALIGN" -f -P 16 4 "$IN" "$ALIGNED"
 echo "== B. zipalign -c -P 16 -v 4 (aligned input)"

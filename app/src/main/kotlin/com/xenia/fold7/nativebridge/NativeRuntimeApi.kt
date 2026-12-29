@@ -28,11 +28,25 @@ interface NativeRuntimeApi {
 
     fun stopTitle(): XeStatus
 
+    fun setPaused(paused: Boolean): XeStatus
+
+    /** Raw `xe_rt_core_status`: bit 0x100 = core linked, low byte = host state (see [com.xenia.fold7.emulation.CoreStatus]). */
+    fun coreStatus(): Int
+
+    /** Most recent launch or setup failure, or "" when there is none. */
+    fun lastError(): String
+
     fun updateSurface(surface: Surface?, widthPx: Int, heightPx: Int, posture: Int, flexSplitEnabled: Boolean): XeStatus
 
     fun setThermalMode(enabled: Boolean): XeStatus
 
+    /** `xe_rt_set_fps_floor`: 0 = off, else a governor ladder rung (60, 40, 30, 24, 20). */
+    fun setFpsFloor(fps: Int): XeStatus
+
     fun exportDiagnosticZip(outZipPath: String): XeStatus
+
+    /** Writes `.profraw` counters in a `-PxeniaPgo=generate` build; OK and no write otherwise. */
+    fun flushPgoProfile(profrawPath: String): XeStatus
 
     // ---- saf_vfs (saf_fd_jni.cpp) ----
     /** Ownership of [detachedFd] transfers to Rust; Rust closes it on every error path. */
@@ -67,17 +81,36 @@ interface NativeRuntimeApi {
     /** Native clamps to [0.0, 0.95]. */
     fun setInputDeadzone(playerIdx: Int, deadzone: Float): XeStatus
 
+    /** Marks the player slot connected or disconnected; disconnecting clears its state natively. */
+    fun setInputConnected(playerIdx: Int, connected: Boolean): XeStatus
+
+    /** Touch on the game surface for guest dialogs. [action]: 0 down, 1 up, 2 cancel, 3 move. */
+    fun uiTouch(pointerId: Int, action: Int, x: Float, y: Float): XeStatus
+
+    fun uiKey(virtualKey: Int, down: Boolean): XeStatus
+
+    fun uiChar(utf16: Int): XeStatus
+
+    /** True when a guest dialog has a text field focused. */
+    fun uiWantsText(): Boolean
+
     // ---- turnip_loader (driver_jni.cpp) ----
     fun driverListJson(): String
 
     /** Returns the import JSON, or `{"error_code":-N}` on failure. Empty [expectedSha256] means "user import, unverified". */
     fun driverImportZipJson(detachedZipFd: Int, expectedSha256: String, extractRoot: String): String
 
+    /** `nativeDriverImportZipPinned`: [pinned] marks the bundled driver checked against its manifest SHA-256. */
+    fun driverImportZipPinnedJson(detachedZipFd: Int, expectedSha256: String, extractRoot: String, pinned: Boolean): String
+
     fun driverSelect(driverId: String): XeStatus
 
     fun driverDelete(driverId: String): XeStatus
 
     fun openVulkanDriver(driverId: String, nativeLibDir: String, enableSysmemFallback: Boolean): XeStatus
+
+    /** `xe_rt_probe_vulkan_driver` JSON; carries `"error_code"` on failure. */
+    fun probeVulkanDriverJson(): String
 
     // ---- telemetry_ring ----
     fun snapshotTelemetryHudJson(): String
@@ -105,12 +138,22 @@ object JniNativeRuntimeApi : NativeRuntimeApi {
 
     override fun stopTitle() = NativeRuntime.stopTitle()
 
+    override fun setPaused(paused: Boolean) = NativeRuntime.setPaused(paused)
+
+    override fun coreStatus(): Int = NativeRuntime.coreStatus()
+
+    override fun lastError(): String = NativeRuntime.lastError()
+
     override fun updateSurface(surface: Surface?, widthPx: Int, heightPx: Int, posture: Int, flexSplitEnabled: Boolean) =
         NativeRuntime.updateSurface(surface, widthPx, heightPx, posture, flexSplitEnabled)
 
     override fun setThermalMode(enabled: Boolean) = NativeRuntime.setThermalMode(enabled)
 
+    override fun setFpsFloor(fps: Int) = NativeRuntime.setFpsFloor(fps)
+
     override fun exportDiagnosticZip(outZipPath: String) = NativeRuntime.exportDiagnosticZip(outZipPath)
+
+    override fun flushPgoProfile(profrawPath: String) = NativeRuntime.flushPgoProfile(profrawPath)
 
     override fun registerSafFd(uriKey: String, detachedFd: Int, sizeBytes: Long) =
         NativeRuntime.registerSafFd(uriKey, detachedFd, sizeBytes)
@@ -142,10 +185,24 @@ object JniNativeRuntimeApi : NativeRuntimeApi {
 
     override fun setInputDeadzone(playerIdx: Int, deadzone: Float) = NativeRuntime.setInputDeadzone(playerIdx, deadzone)
 
+    override fun setInputConnected(playerIdx: Int, connected: Boolean) = NativeRuntime.setInputConnected(playerIdx, connected)
+
+    override fun uiTouch(pointerId: Int, action: Int, x: Float, y: Float) =
+        NativeRuntime.uiTouch(pointerId, action, x, y)
+
+    override fun uiKey(virtualKey: Int, down: Boolean) = NativeRuntime.uiKey(virtualKey, down)
+
+    override fun uiChar(utf16: Int) = NativeRuntime.uiChar(utf16)
+
+    override fun uiWantsText(): Boolean = NativeRuntime.uiWantsText()
+
     override fun driverListJson(): String = NativeRuntime.driverListJson()
 
     override fun driverImportZipJson(detachedZipFd: Int, expectedSha256: String, extractRoot: String): String =
         NativeRuntime.driverImportZipJson(detachedZipFd, expectedSha256, extractRoot)
+
+    override fun driverImportZipPinnedJson(detachedZipFd: Int, expectedSha256: String, extractRoot: String, pinned: Boolean): String =
+        NativeRuntime.driverImportZipPinnedJson(detachedZipFd, expectedSha256, extractRoot, pinned)
 
     override fun driverSelect(driverId: String) = NativeRuntime.driverSelect(driverId)
 
@@ -153,6 +210,8 @@ object JniNativeRuntimeApi : NativeRuntimeApi {
 
     override fun openVulkanDriver(driverId: String, nativeLibDir: String, enableSysmemFallback: Boolean) =
         NativeRuntime.openVulkanDriver(driverId, nativeLibDir, enableSysmemFallback)
+
+    override fun probeVulkanDriverJson(): String = NativeRuntime.probeVulkanDriverJson()
 
     override fun snapshotTelemetryHudJson(): String = NativeRuntime.snapshotTelemetryHudJson()
 

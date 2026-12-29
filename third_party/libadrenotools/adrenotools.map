@@ -1,0 +1,7 @@
+/* libadrenotools.so: turnip_loader dlsyms only this. */
+{
+  global:
+    adrenotools_open_libvulkan;
+  local:
+    *;
+};

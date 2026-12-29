@@ -1,0 +1,490 @@
+diff --git a/src/xenia/gpu/draw_extent_estimator.cc b/src/xenia/gpu/draw_extent_estimator.cc
+index 7035ec1..0d6dc8a 100644
+--- a/src/xenia/gpu/draw_extent_estimator.cc
++++ b/src/xenia/gpu/draw_extent_estimator.cc
+@@ -9,10 +9,12 @@
+ 
+ #include "xenia/gpu/draw_extent_estimator.h"
+ 
++#include <algorithm>
+ #include <cfloat>
+ 
+ #include "xenia/base/assert.h"
+ #include "xenia/base/cvar.h"
++#include "xenia/base/math.h"
+ #include "xenia/base/memory.h"
+ #include "xenia/base/profiling.h"
+ #include "xenia/gpu/draw_util.h"
+@@ -73,6 +75,135 @@ void DrawExtentEstimator::PositionYExportSink::Export(
+   }
+ }
+ 
++void DrawExtentEstimator::PositionExportSink::Export(
++    ucode::ExportRegister export_register, const float* value,
++    uint32_t value_mask) {
++  if (export_register == ucode::ExportRegister::kVSPosition) {
++    for (uint32_t i = 0; i < 4; ++i) {
++      if (value_mask & (1u << i)) {
++        position[i] = value[i];
++      }
++    }
++    position_mask |= value_mask;
++  } else if (export_register ==
++             ucode::ExportRegister::kVSPointSizeEdgeFlagKillVertex) {
++    if ((value_mask & 0b0100) &&
++        (xe::memory::Reinterpret<uint32_t>(value[2]) & ~(UINT32_C(1) << 31))) {
++      killed = true;
++    }
++  }
++}
++
++uint32_t DrawExtentEstimator::GetFillRectangles(const Shader& vertex_shader,
++                                                FillRectangle* rectangles_out,
++                                                uint32_t max_rectangles) {
++  SCOPE_profile_cpu_f("gpu");
++
++  const RegisterFile& regs = register_file_;
++
++  auto vgt_draw_initiator = regs.Get<reg::VGT_DRAW_INITIATOR>();
++  uint32_t vertex_count = vgt_draw_initiator.num_indices;
++  if (vgt_draw_initiator.prim_type != xenos::PrimitiveType::kRectangleList ||
++      vgt_draw_initiator.source_select != xenos::SourceSelect::kAutoIndex ||
++      !vertex_count || vertex_count % 3 || vertex_count / 3 > max_rectangles ||
++      !ShaderInterpreter::CanInterpretShader(vertex_shader)) {
++    return 0;
++  }
++
++  auto pa_cl_vte_cntl = regs.Get<reg::PA_CL_VTE_CNTL>();
++  const float scale[3] = {
++      pa_cl_vte_cntl.vport_x_scale_ena
++          ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_XSCALE)
++          : 1.0f,
++      pa_cl_vte_cntl.vport_y_scale_ena
++          ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_YSCALE)
++          : 1.0f,
++      pa_cl_vte_cntl.vport_z_scale_ena
++          ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_ZSCALE)
++          : 1.0f,
++  };
++  const float offset[3] = {
++      pa_cl_vte_cntl.vport_x_offset_ena
++          ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_XOFFSET)
++          : 0.0f,
++      pa_cl_vte_cntl.vport_y_offset_ena
++          ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_YOFFSET)
++          : 0.0f,
++      pa_cl_vte_cntl.vport_z_offset_ena
++          ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_ZOFFSET)
++          : 0.0f,
++  };
++  int32_t window_offset[2] = {};
++  if (regs.Get<reg::PA_SU_SC_MODE_CNTL>().vtx_window_offset_enable) {
++    auto pa_sc_window_offset = regs.Get<reg::PA_SC_WINDOW_OFFSET>();
++    window_offset[0] = pa_sc_window_offset.window_x_offset;
++    window_offset[1] = pa_sc_window_offset.window_y_offset;
++  }
++  int32_t half_pixel_24p8 =
++      regs.Get<reg::PA_SU_VTX_CNTL>().pix_center == xenos::PixelCenter::kD3DZero
++          ? 128
++          : 0;
++  uint32_t index_offset = regs.Get<reg::VGT_INDX_OFFSET>().indx_offset;
++  uint32_t min_index = regs.Get<reg::VGT_MIN_VTX_INDX>().min_indx;
++  uint32_t max_index = regs.Get<reg::VGT_MAX_VTX_INDX>().max_indx;
++
++  shader_interpreter_.SetShader(vertex_shader);
++  PositionExportSink sink;
++  shader_interpreter_.SetExportSink(&sink);
++  bool are_fills = true;
++  for (uint32_t i = 0; are_fills && i < vertex_count / 3; ++i) {
++    int32_t xy[3][2];
++    float z[3];
++    for (uint32_t j = 0; are_fills && j < 3; ++j) {
++      sink.position_mask = 0;
++      sink.killed = false;
++      shader_interpreter_.temp_registers()[0] = float(
++          std::min(max_index,
++                   std::max(min_index, (i * 3 + j + index_offset) & 0xFFFFFF)));
++      shader_interpreter_.Execute();
++      if (sink.position_mask != 0b1111 || sink.killed) {
++        are_fills = false;
++        break;
++      }
++      // With vtx_w0_fmt 0, the exported W is 1/W. It must be 1 either way.
++      if (sink.position[3] != 1.0f) {
++        are_fills = false;
++        break;
++      }
++      for (uint32_t k = 0; k < 2; ++k) {
++        int32_t position_24p8 =
++            ui::FloatToD3D11Fixed16p8(sink.position[k] * scale[k] + offset[k]) +
++            half_pixel_24p8 + window_offset[k] * 256;
++        are_fills &= !(position_24p8 & 0xFF);
++        xy[j][k] = position_24p8 >> 8;
++      }
++      z[j] = sink.position[2] * scale[2] + offset[2];
++    }
++    if (!are_fills) {
++      break;
++    }
++    FillRectangle& rectangle = rectangles_out[i];
++    rectangle.left = std::min({xy[0][0], xy[1][0], xy[2][0]});
++    rectangle.top = std::min({xy[0][1], xy[1][1], xy[2][1]});
++    rectangle.right = std::max({xy[0][0], xy[1][0], xy[2][0]});
++    rectangle.bottom = std::max({xy[0][1], xy[1][1], xy[2][1]});
++    rectangle.z = z[0];
++    // Three different corners of the bounds. NaN depth fails the range check.
++    uint32_t corners = 0;
++    for (uint32_t j = 0; j < 3; ++j) {
++      bool is_right = xy[j][0] == rectangle.right;
++      bool is_bottom = xy[j][1] == rectangle.bottom;
++      are_fills &= (is_right || xy[j][0] == rectangle.left) &&
++                   (is_bottom || xy[j][1] == rectangle.top);
++      corners |= 1u << (uint32_t(is_right) | (uint32_t(is_bottom) << 1));
++    }
++    are_fills &= xe::bit_count(corners) == 3 && z[0] >= 0.0f && z[0] <= 1.0f &&
++                 z[1] == z[0] && z[2] == z[0];
++  }
++  shader_interpreter_.SetExportSink(nullptr);
++  return are_fills ? vertex_count / 3 : 0;
++}
++
+ uint32_t DrawExtentEstimator::EstimateVertexMaxY(const Shader& vertex_shader,
+                                                  bool window_offset_in_edram) {
+   SCOPE_profile_cpu_f("gpu");
+diff --git a/src/xenia/gpu/draw_extent_estimator.h b/src/xenia/gpu/draw_extent_estimator.h
+index 43271cc..66a6bee 100644
+--- a/src/xenia/gpu/draw_extent_estimator.h
++++ b/src/xenia/gpu/draw_extent_estimator.h
+@@ -39,6 +39,19 @@ class DrawExtentEstimator {
+   uint32_t EstimateMaxY(const Shader& vertex_shader,
+                         bool window_offset_in_edram);
+ 
++  struct FillRectangle {
++    // Whole pixels, the right and the bottom are exclusive.
++    int32_t left, top, right, bottom;
++    float z;
++  };
++  // Gets the rectangles of an auto-indexed rectangle list, up to
++  // max_rectangles, if each one is aligned to the axes and to pixel edges and
++  // has one depth in 0...1. Returns 0 if any isn't, or if the vertex shader
++  // can't be executed on the CPU. The shader must have its ucode analyzed.
++  uint32_t GetFillRectangles(const Shader& vertex_shader,
++                             FillRectangle* rectangles_out,
++                             uint32_t max_rectangles);
++
+  private:
+   class PositionYExportSink : public ShaderInterpreter::ExportSink {
+    public:
+@@ -64,6 +77,17 @@ class DrawExtentEstimator {
+     std::optional<uint32_t> vertex_kill_;
+   };
+ 
++  class PositionExportSink : public ShaderInterpreter::ExportSink {
++   public:
++    void Export(ucode::ExportRegister export_register, const float* value,
++                uint32_t value_mask) override;
++
++    float position[4];
++    // Position components written.
++    uint32_t position_mask;
++    bool killed;
++  };
++
+   const RegisterFile& register_file_;
+   const Memory& memory_;
+   TraceWriter* trace_writer_;
+diff --git a/src/xenia/gpu/render_target_cache.cc b/src/xenia/gpu/render_target_cache.cc
+index 613c276..82ff094 100644
+--- a/src/xenia/gpu/render_target_cache.cc
++++ b/src/xenia/gpu/render_target_cache.cc
+@@ -227,6 +227,13 @@ DEFINE_bool(
+     "slightly increase overhead from keeping "
+     "both host targets live and bound.",
+     "GPU.Debug");
++DEFINE_bool(
++    depth_fill_as_clear, true,
++    "Clear a render target directly when the guest fills rectangles of it "
++    "through a depth buffer with another sample count at the same EDRAM base, "
++    "as Direct3D 9 does to clear faster. Otherwise each such clear converts "
++    "the render target to that depth buffer and back.",
++    "GPU");
+ DEFINE_string(
+     edram_tile_count, "standard",
+     "EDRAM size the guest renders into.\n"
+@@ -1812,6 +1819,165 @@ bool RenderTargetCache::PrepareHostRenderTargetsResolveClear(
+   return true;
+ }
+ 
++uint32_t RenderTargetCache::GetDepthFills(
++    reg::RB_DEPTHCONTROL normalized_depth_control, const Shader& vertex_shader,
++    RenderTargetKey& owner_key_out, DepthFill* fills_out) {
++  const RegisterFile& regs = register_file();
++
++  // All 32 bits must be replaced regardless of what's there.
++  auto rb_depth_info = regs.Get<reg::RB_DEPTH_INFO>();
++  auto stencil_ref_mask = regs.Get<reg::RB_STENCILREFMASK>();
++  auto pa_su_sc_mode_cntl = regs.Get<reg::PA_SU_SC_MODE_CNTL>();
++  if (!cvars::depth_fill_as_clear || !normalized_depth_control.z_enable ||
++      !normalized_depth_control.z_write_enable ||
++      normalized_depth_control.zfunc != xenos::CompareFunction::kAlways ||
++      !normalized_depth_control.stencil_enable ||
++      normalized_depth_control.backface_enable ||
++      normalized_depth_control.stencilfunc != xenos::CompareFunction::kAlways ||
++      normalized_depth_control.stencilzpass != xenos::StencilOp::kReplace ||
++      stencil_ref_mask.stencilwritemask != 0xFF ||
++      pa_su_sc_mode_cntl.poly_offset_front_enable ||
++      pa_su_sc_mode_cntl.poly_offset_back_enable ||
++      pa_su_sc_mode_cntl.poly_offset_para_enable ||
++      (regs[XE_GPU_REG_PA_SC_AA_MASK] & 0xFFFF) != 0xFFFF) {
++    return 0;
++  }
++  auto rb_surface_info = regs.Get<reg::RB_SURFACE_INFO>();
++  xenos::MsaaSamples msaa_samples = rb_surface_info.msaa_samples;
++  if (!rb_surface_info.surface_pitch ||
++      msaa_samples > xenos::MsaaSamples::k4X) {
++    return 0;
++  }
++  uint32_t samples_x_log2 = uint32_t(msaa_samples >= xenos::MsaaSamples::k4X);
++  uint32_t samples_y_log2 = uint32_t(msaa_samples >= xenos::MsaaSamples::k2X);
++  uint32_t pitch_tiles = ((rb_surface_info.surface_pitch << samples_x_log2) +
++                          (xenos::kEdramTileWidthSamples - 1)) /
++                         xenos::kEdramTileWidthSamples;
++  uint32_t base_tiles = WrapEdramBase(rb_depth_info.depth_base);
++
++  // If the depth buffer being drawn to, or nothing, owns the memory, the draw
++  // needs no round trip.
++  auto get_owner = [this](uint32_t tile) {
++    auto it = ownership_ranges_.upper_bound(tile);
++    if (it == ownership_ranges_.begin()) {
++      return RenderTargetKey();
++    }
++    return std::prev(it)->second.render_target;
++  };
++  auto is_other_owner = [&](RenderTargetKey key) {
++    return !key.IsEmpty() && !key.next_period && key.base_tiles == base_tiles &&
++           key.pitch_tiles_at_32bpp == pitch_tiles &&
++           (key.is_depth
++                ? key.GetDepthFormat() == rb_depth_info.depth_format &&
++                      key.msaa_samples != msaa_samples
++                : !xenos::IsColorRenderTargetFormat64bpp(key.GetColorFormat()));
++  };
++  if (!is_other_owner(get_owner(base_tiles))) {
++    return 0;
++  }
++
++  DrawExtentEstimator::FillRectangle rectangles[kMaxDepthFills];
++  uint32_t rectangle_count = draw_extent_estimator_.GetFillRectangles(
++      vertex_shader, rectangles, kMaxDepthFills);
++  if (!rectangle_count) {
++    return 0;
++  }
++  draw_util::Scissor scissor;
++  draw_util::GetScissor(regs, scissor);
++  RenderTargetKey owner_key;
++  uint32_t fill_count = 0;
++  for (uint32_t i = 0; i < rectangle_count; ++i) {
++    const DrawExtentEstimator::FillRectangle& rectangle = rectangles[i];
++    uint32_t left = std::max(rectangle.left, int32_t(scissor.offset[0]));
++    uint32_t top = std::max(rectangle.top, int32_t(scissor.offset[1]));
++    int32_t right = std::min(rectangle.right,
++                             int32_t(scissor.offset[0] + scissor.extent[0]));
++    int32_t bottom = std::min(rectangle.bottom,
++                              int32_t(scissor.offset[1] + scissor.extent[1]));
++    if (right <= int32_t(left) || bottom <= int32_t(top)) {
++      continue;
++    }
++    // To samples.
++    left <<= samples_x_log2;
++    top <<= samples_y_log2;
++    uint32_t width = (uint32_t(right) << samples_x_log2) - left;
++    uint32_t height = (uint32_t(bottom) << samples_y_log2) - top;
++    // Depth has the halves of each tile swapped compared to color, so only
++    // whole tiles cover the same samples in both.
++    if (left % xenos::kEdramTileWidthSamples ||
++        width % xenos::kEdramTileWidthSamples) {
++      return 0;
++    }
++    uint32_t start_tile = base_tiles +
++                          top / xenos::kEdramTileHeightSamples * pitch_tiles +
++                          left / xenos::kEdramTileWidthSamples;
++    uint32_t last_tile =
++        base_tiles +
++        (top + height - 1) / xenos::kEdramTileHeightSamples * pitch_tiles +
++        (left + width - 1) / xenos::kEdramTileWidthSamples;
++    if (last_tile >= edram_tile_count_) {
++      return 0;
++    }
++    RenderTargetKey owner = get_owner(start_tile);
++    if (!is_other_owner(owner) || (fill_count && owner != owner_key)) {
++      return 0;
++    }
++    owner_key = owner;
++    uint32_t owner_samples_x_log2 =
++        uint32_t(owner.msaa_samples >= xenos::MsaaSamples::k4X);
++    uint32_t owner_samples_y_log2 =
++        uint32_t(owner.msaa_samples >= xenos::MsaaSamples::k2X);
++    if ((top | height) & ((1u << owner_samples_y_log2) - 1)) {
++      return 0;
++    }
++    DepthFill& fill = fills_out[fill_count++];
++    fill.rectangle.x_pixels = left >> owner_samples_x_log2;
++    fill.rectangle.y_pixels = top >> owner_samples_y_log2;
++    fill.rectangle.width_pixels = width >> owner_samples_x_log2;
++    fill.rectangle.height_pixels = height >> owner_samples_y_log2;
++    uint32_t depth =
++        rb_depth_info.depth_format == xenos::DepthRenderTargetFormat::kD24FS8
++            ? xenos::Float32To20e4(rectangle.z, true)
++            : uint32_t(double(rectangle.z) * 0xFFFFFF + 0.5);
++    fill.value = (depth << 8) | stencil_ref_mask.stencilref;
++  }
++  owner_key_out = owner_key;
++  return fill_count;
++}
++
++RenderTargetCache::RenderTarget* RenderTargetCache::PrepareDepthFill(
++    RenderTargetKey owner_key, const Transfer::Rectangle& rectangle,
++    std::vector<Transfer>& transfers_out) {
++  transfers_out.clear();
++  RenderTarget* render_target = GetOrCreateRenderTarget(
++      owner_key, rectangle.y_pixels + rectangle.height_pixels);
++  if (!render_target) {
++    return nullptr;
++  }
++  uint32_t samples_x_log2 =
++      uint32_t(owner_key.msaa_samples >= xenos::MsaaSamples::k4X);
++  uint32_t samples_y_log2 =
++      uint32_t(owner_key.msaa_samples >= xenos::MsaaSamples::k2X);
++  auto get_tile = [&](uint32_t x_pixels, uint32_t y_pixels) {
++    return (y_pixels << samples_y_log2) / xenos::kEdramTileHeightSamples *
++               owner_key.pitch_tiles_at_32bpp +
++           (x_pixels << samples_x_log2) / xenos::kEdramTileWidthSamples;
++  };
++  uint32_t start_tile = get_tile(rectangle.x_pixels, rectangle.y_pixels);
++  uint32_t end_tile =
++      get_tile(rectangle.x_pixels + rectangle.width_pixels - 1,
++               rectangle.y_pixels + rectangle.height_pixels - 1) +
++      1;
++  ChangeOwnership(owner_key, start_tile, end_tile - start_tile, &transfers_out,
++                  &rectangle);
++  if (owner_key.is_depth) {
++    // Cleared depth is exact at any precision.
++    SetFloat24GuestPrecision(owner_key, start_tile, end_tile - start_tile,
++                             false, &rectangle);
++  }
++  return render_target;
++}
++
+ bool RenderTargetCache::InitializeTraceSubmitDownloads() {
+   if (IsDrawResolutionScaled()) {
+     // Scaled EDRAM has no 1:1 mapping to a guest snapshot.
+diff --git a/src/xenia/gpu/render_target_cache.h b/src/xenia/gpu/render_target_cache.h
+index 9c3c178..675ac8c 100644
+--- a/src/xenia/gpu/render_target_cache.h
++++ b/src/xenia/gpu/render_target_cache.h
+@@ -687,6 +687,27 @@ class RenderTargetCache {
+       RenderTarget*& color_render_target_out,
+       std::vector<Transfer>& color_transfers_out);
+ 
++  // Fills of one 32bpp value that a depth-only draw makes in the memory of
++  // another render target. Direct3D 9 clears the inside of rectangles this way,
++  // through a 4x MSAA depth buffer at the EDRAM base of the color or depth
++  // buffer being cleared, as the console fills 4x MSAA depth the fastest.
++  static constexpr uint32_t kMaxDepthFills = 16;
++  struct DepthFill {
++    // In the pixels of the render target that owns the memory.
++    Transfer::Rectangle rectangle;
++    uint32_t value;
++  };
++  // Returns the number of fills if clearing the owner is all the draw does, or
++  // 0 if the draw needs to be done.
++  uint32_t GetDepthFills(reg::RB_DEPTHCONTROL normalized_depth_control,
++                         const Shader& vertex_shader,
++                         RenderTargetKey& owner_key_out, DepthFill* fills_out);
++  // Makes the owner own the whole filled range, with transfers of only what's
++  // outside the rectangle.
++  RenderTarget* PrepareDepthFill(RenderTargetKey owner_key,
++                                 const Transfer::Rectangle& rectangle,
++                                 std::vector<Transfer>& transfers_out);
++
+   // For restoring EDRAM contents from frame traces, obtains or creates a render
+   // target at base 0 with of 1280 (only 1 sample and color because copying
+   // between MSAA render targets and buffers is not possible in Direct3D 12, and
+diff --git a/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+index 6245e68..8af7a40 100644
+--- a/src/xenia/gpu/vulkan/vulkan_command_processor.cc
++++ b/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+@@ -3908,6 +3908,21 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
+   int32_t window_offset_tiles = render_target_cache_->GetWindowOffsetTiles(
+       regs, normalized_depth_control, normalized_color_mask, frame_current_);
+ 
++  // A depth-only fill of another render target's memory is a clear of it.
++  if (is_rasterization_done && !normalized_color_mask && !pixel_shader &&
++      !memexport_used && !window_offset_tiles &&
++      !regs.Get<reg::PA_SC_VIZ_QUERY>().viz_query_ena) {
++    uint64_t samples_filled = render_target_cache_->ClearInsteadOfDepthFill(
++        normalized_depth_control, *vertex_shader);
++    if (samples_filled) {
++      if (active_segment_.report_measuring()) {
++        // Every sample passes.
++        zpd_current_report_.delta.z_pass += samples_filled;
++      }
++      return true;
++    }
++  }
++
+   // Set up the render targets - this may perform dispatches and draws.
+   if (!render_target_cache_->Update(
+           is_rasterization_done, normalized_depth_control,
+diff --git a/src/xenia/gpu/vulkan/vulkan_render_target_cache.cc b/src/xenia/gpu/vulkan/vulkan_render_target_cache.cc
+index 358138e..a49c526 100644
+--- a/src/xenia/gpu/vulkan/vulkan_render_target_cache.cc
++++ b/src/xenia/gpu/vulkan/vulkan_render_target_cache.cc
+@@ -1844,6 +1844,31 @@ bool VulkanRenderTargetCache::Resolve(
+   return copied && cleared;
+ }
+ 
++uint64_t VulkanRenderTargetCache::ClearInsteadOfDepthFill(
++    reg::RB_DEPTHCONTROL normalized_depth_control,
++    const Shader& vertex_shader) {
++  RenderTargetKey owner_key;
++  DepthFill fills[kMaxDepthFills];
++  uint32_t fill_count =
++      GetDepthFills(normalized_depth_control, vertex_shader, owner_key, fills);
++  uint64_t samples = 0;
++  for (uint32_t i = 0; i < fill_count; ++i) {
++    const Transfer::Rectangle& rectangle = fills[i].rectangle;
++    RenderTarget* render_target =
++        PrepareDepthFill(owner_key, rectangle, clear_transfers_[0]);
++    if (!render_target) {
++      // Fills already done are only repeated by the draw.
++      return 0;
++    }
++    uint64_t value = fills[i].value;
++    PerformTransfersAndResolveClears(1, &render_target, clear_transfers_,
++                                     &value, &rectangle);
++    samples += uint64_t(rectangle.width_pixels) * rectangle.height_pixels
++               << uint32_t(owner_key.msaa_samples);
++  }
++  return samples;
++}
++
+ bool VulkanRenderTargetCache::Update(
+     bool is_rasterization_done, reg::RB_DEPTHCONTROL normalized_depth_control,
+     uint32_t normalized_color_mask,
+diff --git a/src/xenia/gpu/vulkan/vulkan_render_target_cache.h b/src/xenia/gpu/vulkan/vulkan_render_target_cache.h
+index ebf2b5a..fcd4a27 100644
+--- a/src/xenia/gpu/vulkan/vulkan_render_target_cache.h
++++ b/src/xenia/gpu/vulkan/vulkan_render_target_cache.h
+@@ -146,6 +146,12 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
+               uint32_t color_targets_written_on_every_path,
+               const Shader& vertex_shader,
+               int32_t window_offset_tiles) override;
++  // Clears the render target owning the memory if that's all a depth-only draw
++  // does, see GetDepthFills. Returns the number of guest samples written, or 0
++  // if the draw needs to be done.
++  uint64_t ClearInsteadOfDepthFill(
++      reg::RB_DEPTHCONTROL normalized_depth_control,
++      const Shader& vertex_shader);
+   // Binding information for the last successful update.
+   RenderPassKey last_update_render_pass_key() const {
+     return last_update_render_pass_key_;

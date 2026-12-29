@@ -1,0 +1,133 @@
+diff --git a/src/xenia/gpu/command_processor.h b/src/xenia/gpu/command_processor.h
+index 0a390aa68..400614af8 100644
+--- a/src/xenia/gpu/command_processor.h
++++ b/src/xenia/gpu/command_processor.h
+@@ -204,6 +204,22 @@ class CommandProcessor {
+   // Writes the host driver's pipeline cache to disk. Callable from any thread.
+   virtual bool SaveDriverPipelineCache() { return false; }
+
++  // Session totals for the Android HUD. Any thread. Defaults stay zero when
++  // the backend does not count pipeline lookups.
++  virtual void ReadGpuTelemetryCounters(uint32_t* shader_stalls,
++                                        uint32_t* pipeline_hits,
++                                        uint32_t* pipeline_lookups) {
++    if (shader_stalls) {
++      *shader_stalls = 0;
++    }
++    if (pipeline_hits) {
++      *pipeline_hits = 0;
++    }
++    if (pipeline_lookups) {
++      *pipeline_lookups = 0;
++    }
++  }
++
+   void RequestFrameTrace(const std::filesystem::path& root_path);
+   // Sets the frame numbers to capture as frame traces, counted by the swaps
+   // before them. Must be called before Initialize.
+diff --git a/src/xenia/gpu/vulkan/vulkan_command_processor.h b/src/xenia/gpu/vulkan/vulkan_command_processor.h
+index bd02d633b..f71b4b20f 100644
+--- a/src/xenia/gpu/vulkan/vulkan_command_processor.h
++++ b/src/xenia/gpu/vulkan/vulkan_command_processor.h
+@@ -184,6 +184,21 @@ class VulkanCommandProcessor final : public CommandProcessor {
+     return pipeline_cache_ && pipeline_cache_->SaveVkPipelineCache();
+   }
+
++  void ReadGpuTelemetryCounters(uint32_t* shader_stalls, uint32_t* pipeline_hits,
++                                uint32_t* pipeline_lookups) override {
++    if (shader_stalls) {
++      *shader_stalls =
++          pipeline_cache_ ? pipeline_cache_->shader_stall_count() : 0;
++    }
++    if (pipeline_hits) {
++      *pipeline_hits = pipeline_cache_ ? pipeline_cache_->pipeline_hit_count() : 0;
++    }
++    if (pipeline_lookups) {
++      *pipeline_lookups =
++          pipeline_cache_ ? pipeline_cache_->pipeline_lookup_count() : 0;
++    }
++  }
++
+   void RestoreEdramSnapshot(const void* snapshot, size_t size_bytes) override;
+
+   void PollCompletedSubmission() override;
+diff --git a/src/xenia/gpu/vulkan/vulkan_pipeline_cache.cc b/src/xenia/gpu/vulkan/vulkan_pipeline_cache.cc
+index 5818d3788..405a86d24 100644
+--- a/src/xenia/gpu/vulkan/vulkan_pipeline_cache.cc
++++ b/src/xenia/gpu/vulkan/vulkan_pipeline_cache.cc
+@@ -625,12 +625,15 @@ bool VulkanPipelineCache::ConfigurePipeline(
+           zpd_total, description)) {
+     return false;
+   }
++  pipeline_lookups_.fetch_add(1, std::memory_order_relaxed);
+   if (last_pipeline_ && last_pipeline_->first == description) {
++    pipeline_hits_.fetch_add(1, std::memory_order_relaxed);
+     *pipeline_out = &last_pipeline_->second;
+     return true;
+   }
+   auto it = pipelines_.find(description);
+   if (it != pipelines_.end()) {
++    pipeline_hits_.fetch_add(1, std::memory_order_relaxed);
+     last_pipeline_ = &*it;
+     *pipeline_out = &it->second;
+     return true;
+@@ -811,6 +814,7 @@ bool VulkanPipelineCache::ConfigurePipeline(
+     // creation threads, queue it first for the submission to wait for.
+     if (!vertex_shader_translated ||
+         (pixel_shader && !pixel_shader_translated)) {
++      shader_stalls_.fetch_add(1, std::memory_order_relaxed);
+       if (!EnsureShadersTranslated(vertex_shader, pixel_shader)) {
+         return false;
+       }
+@@ -842,6 +846,7 @@ bool VulkanPipelineCache::ConfigurePipeline(
+           creation_queue_.PushFirst(creation_arguments),
+           std::memory_order_relaxed);
+     } else {
++      shader_stalls_.fetch_add(1, std::memory_order_relaxed);
+       CreationQueue::BusyScope busy_scope(creation_queue_);
+       if (!EnsurePipelineCreated(creation_arguments)) {
+         return false;
+@@ -871,6 +876,10 @@ void VulkanPipelineCache::EndSubmission() {
+         ++awaited_count;
+       }
+     }
++    if (awaited_count) {
++      shader_stalls_.fetch_add(static_cast<uint32_t>(awaited_count),
++                               std::memory_order_relaxed);
++    }
+     late_bound_pipelines_.clear();
+     late_bound_sequence_max_ = 0;
+     if (awaited_count) {
+diff --git a/src/xenia/gpu/vulkan/vulkan_pipeline_cache.h b/src/xenia/gpu/vulkan/vulkan_pipeline_cache.h
+index 58094f231..f12d966ed 100644
+--- a/src/xenia/gpu/vulkan/vulkan_pipeline_cache.h
++++ b/src/xenia/gpu/vulkan/vulkan_pipeline_cache.h
+@@ -247,6 +247,16 @@ class VulkanPipelineCache : public GuestSpirvShaderCache::Host {
+       VulkanRenderTargetCache::RenderPassKey render_pass_key, bool zpd_total,
+       const AsyncPipelinePlan& async_plan, Pipeline** pipeline_out);
+
++  uint32_t shader_stall_count() const {
++    return shader_stalls_.load(std::memory_order_relaxed);
++  }
++  uint32_t pipeline_hit_count() const {
++    return pipeline_hits_.load(std::memory_order_relaxed);
++  }
++  uint32_t pipeline_lookup_count() const {
++    return pipeline_lookups_.load(std::memory_order_relaxed);
++  }
++
+   // True while this draw must be fed the ucode interpreter's inputs (full float
+   // constants + ucode location). False once hot-swapped to the real VS.
+   static bool IsInterpreterPlaceholder(const Pipeline* pipeline) {
+@@ -631,6 +641,11 @@ class VulkanPipelineCache : public GuestSpirvShaderCache::Host {
+
+   // Previously used pipeline, to avoid lookups if the state wasn't changed.
+   std::pair<const PipelineDescription, Pipeline>* last_pipeline_ = nullptr;
++  // Session counters read by the Android host for the HUD. Relaxed: the HUD
++  // only needs a recent total, not a happens-before edge with the draw thread.
++  std::atomic<uint32_t> shader_stalls_{0};
++  std::atomic<uint32_t> pipeline_hits_{0};
++  std::atomic<uint32_t> pipeline_lookups_{0};
+   // Bound late by the current submission, maybe more than once.
+   std::vector<Pipeline*> late_bound_pipelines_;
+   // The latest Pipeline::creation_sequence among them.

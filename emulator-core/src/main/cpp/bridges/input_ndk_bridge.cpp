@@ -49,3 +49,11 @@ Java_com_xenia_fold7_nativebridge_NativeRuntime_nativeInputSetDeadzone(
   if (player_idx < 0) return XE_STATUS_INVALID_ARG;
   return xe_input_set_deadzone(static_cast<uint32_t>(player_idx), deadzone);
 }
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_xenia_fold7_nativebridge_NativeRuntime_nativeInputSetConnected(
+    JNIEnv* /*env*/, jclass /*clazz*/, jint player_idx, jboolean connected) {
+  if (player_idx < 0) return XE_STATUS_INVALID_ARG;
+  return xe_input_set_connected(static_cast<uint32_t>(player_idx),
+                                connected ? 1 : 0);
+}

@@ -79,8 +79,10 @@ class ControllerMappingTest {
     @Test
     fun deadzoneDefaultsAndValidation() {
         val d = DeadzoneConfig()
-        assertEquals(0.2395f, d.leftStick, 0.001f)
-        assertEquals(0.2652f, d.rightStick, 0.001f)
+        assertEquals(0.06f, d.leftStick, 0.001f)
+        assertEquals(0.06f, d.rightStick, 0.001f)
+        // A title's own XInput deadzone stacks on the native one: native + game * (1 - native).
+        assertEquals(0.285f, d.leftStick + 7849f / 32767f * (1f - d.leftStick), 0.001f)
         assertEquals(0.1176f, d.trigger, 0.001f)
         assertThrows(IllegalArgumentException::class.java) { DeadzoneConfig(leftStick = 0.9f) }
         assertEquals(0.5f, DeadzoneConfig.coerced(2f, -1f, 0.1f).leftStick, 0f)

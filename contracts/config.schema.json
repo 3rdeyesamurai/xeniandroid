@@ -2,27 +2,19 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://xenia-fold7.local/schemas/config.schema.json",
   "title": "Xenia Fold 7 Configuration & Per-Game Override Schema",
-  "description": "Precedence: user override > per-game profile > base xenia-canary.config.toml.",
+  "description": "Generated from tools/data-pipeline/src/xenia_data/config/cvars.py. Each table is a Xenia cvar category and each key a cvar defined in the Android build. Precedence: user override > per-game profile > base xenia-canary.config.toml.",
   "type": "object",
   "additionalProperties": false,
   "properties": {
-    "Profile": {
+    "Config": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "title_id": {
-          "type": "string",
-          "pattern": "^[0-9A-F]{8}$"
-        },
-        "title_name": {
-          "type": "string",
-          "minLength": 1
-        },
-        "provisional": {
-          "type": "boolean"
-        },
-        "notes": {
-          "type": "string"
+        "defaults_date": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "src/xenia/config.cc:40"
         }
       }
     },
@@ -30,25 +22,36 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "writable_executable_memory": {
-          "type": "boolean",
-          "default": false
-        },
         "clock_no_scaling": {
           "type": "boolean",
-          "default": true
+          "default": true,
+          "description": "src/xenia/base/clock.cc:30"
         },
         "clock_source_raw": {
           "type": "boolean",
-          "default": true
+          "default": true,
+          "description": "src/xenia/base/clock.cc:34"
         },
         "inline_loadclock": {
           "type": "boolean",
-          "default": false
+          "default": false,
+          "description": "src/xenia/cpu/backend/a64/a64_seq_memory.cc:29"
         },
         "context_promote_vec128": {
           "type": "boolean",
-          "default": true
+          "default": true,
+          "description": "src/xenia/cpu/compiler/passes/context_promotion_pass.cc:22"
+        }
+      }
+    },
+    "Memory": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "writable_executable_memory": {
+          "type": "boolean",
+          "default": false,
+          "description": "src/xenia/base/memory.cc:25"
         }
       }
     },
@@ -56,98 +59,90 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "gpu": {
-          "type": "string",
-          "enum": [
-            "vulkan"
-          ]
-        },
         "draw_resolution_scale_x": {
           "type": "integer",
           "enum": [
             1,
             2
-          ]
+          ],
+          "default": 1,
+          "description": "src/xenia/gpu/texture_cache.cc:38"
         },
         "draw_resolution_scale_y": {
           "type": "integer",
           "enum": [
             1,
             2
-          ]
-        },
-        "vulkan_dynamic_rendering": {
-          "type": "boolean",
-          "default": true
-        },
-        "vulkan_mid_frame_submission_draws": {
-          "type": "integer",
-          "minimum": 64,
-          "maximum": 4096
+          ],
+          "default": 1,
+          "description": "src/xenia/gpu/texture_cache.cc:51"
         },
         "shared_memory_zero_copy": {
           "type": "boolean",
-          "default": false
+          "default": false,
+          "description": "src/xenia/gpu/gpu_flags.cc:25"
         },
         "enable_host_buffer": {
           "type": "boolean",
-          "default": false
+          "default": false,
+          "description": "src/xenia/gpu/gpu_flags.cc:41"
         },
-        "vsync": {
-          "type": "boolean",
-          "default": true
-        }
-      }
-    },
-    "APU": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "apu": {
+        "framerate_limit": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "src/xenia/gpu/gpu_flags.cc:76"
+        },
+        "occlusion_query": {
           "type": "string",
           "enum": [
-            "android"
-          ]
+            "fake",
+            "fast",
+            "fast-alt",
+            "strict"
+          ],
+          "default": "strict",
+          "description": "src/xenia/gpu/command_processor.cc:61"
         },
-        "mute": {
+        "spirv_native_estimates": {
           "type": "boolean",
-          "default": false
+          "default": false,
+          "description": "src/xenia/gpu/spirv_shader_translator_alu.cc:23"
+        },
+        "alu_round_toward_zero": {
+          "type": "boolean",
+          "default": true,
+          "description": "src/xenia/gpu/gpu_flags.cc:260"
+        },
+        "async_shader_max_wait_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 500,
+          "description": "src/xenia/gpu/gpu_flags.cc:210"
         }
       }
     },
-    "Android": {
+    "Vulkan": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "target_fps": {
+        "vulkan_dynamic_rendering": {
+          "type": "boolean",
+          "default": true,
+          "description": "src/xenia/gpu/vulkan/vulkan_command_processor.cc:43"
+        },
+        "vulkan_sparse_shared_memory": {
+          "type": "boolean",
+          "default": true,
+          "description": "src/xenia/gpu/vulkan/vulkan_shared_memory.cc:27"
+        },
+        "vulkan_mid_frame_submission_draws": {
           "type": "integer",
-          "enum": [
-            20,
-            24,
-            30,
-            60
-          ]
-        },
-        "thermal_mode": {
-          "type": "boolean",
-          "default": false
-        },
-        "tu_debug_sysmem": {
-          "type": "boolean",
-          "default": false
-        },
-        "pipeline_cache_max_mib": {
-          "type": "integer",
-          "minimum": 256,
-          "maximum": 4096
-        },
-        "flex_split_enabled": {
-          "type": "boolean",
-          "default": true
-        },
-        "hud_enabled": {
-          "type": "boolean",
-          "default": false
+          "minimum": 0,
+          "maximum": 4096,
+          "multipleOf": 16,
+          "default": 128,
+          "description": "src/xenia/gpu/vulkan/vulkan_command_processor.cc:58"
         }
       }
     }

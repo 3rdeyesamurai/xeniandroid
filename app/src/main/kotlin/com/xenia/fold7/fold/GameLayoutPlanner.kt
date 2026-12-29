@@ -33,6 +33,20 @@ data class HingeMetrics(val minBandPx: Int, val clearancePx: Int) {
 
 object GameLayoutPlanner {
     /**
+     * The game viewport: the largest exact 16:9 integer rectangle (16k x 9k) that fits the available area, centred.
+     * An exact multiple keeps the integer scale factor to the guest's 1280x720 frame (2184x1968 gives 2176x1224,
+     * 2520x1080 gives 1920x1080, 2184x984 gives 1744x981). Empty when not even 16x9 fits.
+     */
+    fun viewport(areaWidthPx: Int, areaHeightPx: Int): ViewportRect {
+        if (areaWidthPx <= 0 || areaHeightPx <= 0) return ViewportRect.EMPTY
+        val k = minOf(areaWidthPx / 16, areaHeightPx / 9)
+        if (k <= 0) return ViewportRect.EMPTY
+        val w = 16 * k
+        val h = 9 * k
+        return ViewportRect((areaWidthPx - w) / 2, (areaHeightPx - h) / 2, w, h)
+    }
+
+    /**
      * @param flexSplitEnabled user toggle (AC-FOLD-2.2); when off the game stays full-screen even half-opened.
      * @param hinge folding feature in window pixels, used to centre the safe band on the fold line.
      * @param windowHeightPx full window height; fallback fold centre is the middle of the window.
@@ -61,7 +75,11 @@ object GameLayoutPlanner {
 }
 
 /** Centered rectangle inside a container, in pixels. */
-data class ViewportRect(val left: Int, val top: Int, val width: Int, val height: Int)
+data class ViewportRect(val left: Int, val top: Int, val width: Int, val height: Int) {
+    companion object {
+        val EMPTY = ViewportRect(0, 0, 0, 0)
+    }
+}
 
 /** Letterboxes (never stretches) a game of aspect [aspectW]:[aspectH] into a container (FR-FOLD-4). */
 object ViewportFit {

@@ -38,6 +38,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.xenia.fold7.R
 import com.xenia.fold7.drivers.DriverBadgeKind
+import com.xenia.fold7.ui.components.glass
+import com.xenia.fold7.ui.theme.GlassTone
 import com.xenia.fold7.ui.theme.XeniaFontFamily
 import com.xenia.fold7.ui.theme.XeniaGovernorTier
 import com.xenia.fold7.ui.theme.XeniaHud
@@ -46,6 +48,9 @@ import com.xenia.fold7.ui.theme.XeniaStatusStyle
 
 /** The HUD never scales past 1.3x the user's font size so a large font cannot cover the game (design/HANDOFF section 6). */
 private const val MAX_HUD_FONT_SCALE = 1.3f
+
+/** Neutral pill fill (white at 8%) drawn on the overlay glass. */
+internal const val HUD_PILL_FILL = 0x14FFFFFFL
 
 /**
  * Optional telemetry HUD (FR-TEL-3), default off. Anchored top-left of the game viewport by the caller (8 dp inset);
@@ -60,7 +65,7 @@ fun HudOverlay(state: HudUiState, modifier: Modifier = Modifier, driverBadge: Dr
         Column(
             modifier
                 .widthIn(max = 420.dp)
-                .background(XeniaHud.scrim, RoundedCornerShape(8.dp))
+                .glass(RoundedCornerShape(8.dp), GlassTone.Overlay)
                 .padding(8.dp)
                 .semantics { contentDescription = "Telemetry HUD" },
             verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -85,7 +90,7 @@ fun HudOverlay(state: HudUiState, modifier: Modifier = Modifier, driverBadge: Dr
 
 /**
  * SIMULATED DATA (flask glyph, dashed white border) or ON-DEVICE (chip glyph, solid border): 24 dp high, 4 dp radius,
- * 8 dp horizontal padding, 12 sp bold with +0.5 sp tracking, white on the scrim. The dashed border is deliberately unlike
+ * 8 dp horizontal padding, 12 sp bold with +0.5 sp tracking, white on the overlay glass. The dashed border is deliberately unlike
  * the solid coloured status badges so it cannot be read as a state.
  */
 @Composable
@@ -135,12 +140,13 @@ private fun HudPills(snapshot: TelemetrySnapshot?, pills: List<HudPill>) {
     }
 }
 
+/** Thermal pills sit on their status container, which keeps the status hue >= 4.5:1 whatever game video is behind the HUD. */
 @Composable
 private fun HudPillView(pill: HudPill, thermal: XeniaStatusStyle?) {
     Row(
         Modifier
             .defaultMinSize(minHeight = 32.dp)
-            .background(Color.White.copy(alpha = 0.08f), RoundedCornerShape(16.dp))
+            .background(thermal?.container ?: Color(HUD_PILL_FILL), RoundedCornerShape(16.dp))
             .padding(horizontal = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),

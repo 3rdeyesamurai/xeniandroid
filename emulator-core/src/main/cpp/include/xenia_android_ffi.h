@@ -9,6 +9,9 @@ extern "C" {
 
 // Unified panic-free status codes (docs/architecture/contracts/ffi/README.md).
 typedef enum XeStatus {
+  // Not an error: the title stopped but the process must restart before the
+  // next launch.
+  XE_STATUS_RESTART_REQUIRED = 1,
   XE_STATUS_OK = 0,
   XE_STATUS_INVALID_ARG = -1,
   XE_STATUS_NOT_INITIALIZED = -2,
@@ -27,6 +30,7 @@ typedef enum XeStatus {
   XE_STATUS_RING_EMPTY = -15,
   XE_STATUS_AUDIO_STREAM_DISCONNECTED = -16,
   XE_STATUS_UNSUPPORTED_PLATFORM_API = -17,
+  XE_STATUS_CORE_NOT_LINKED = -18,
   XE_STATUS_INTERNAL_ERROR = -99,
 } XeStatus;
 
@@ -40,6 +44,8 @@ typedef struct XeFrameMetrics {
   uint32_t gmem_stores;
   uint32_t fbo_switches;
   uint32_t shader_compile_stalls;
+  uint32_t pipeline_cache_hits;
+  uint32_t pipeline_cache_lookups;
   uint64_t jit_cache_used_bytes;
   uint64_t jit_cache_cap_bytes;
 } XeFrameMetrics;
@@ -138,11 +144,24 @@ int32_t xe_rt_shutdown(void);
 int32_t xe_rt_launch_title(const uint8_t* uri, size_t uri_len,
                            const uint8_t* override_toml, size_t override_len);
 int32_t xe_rt_stop_title(void);
+int32_t xe_rt_set_paused(uint8_t paused);
+// (linked ? 0x100 : 0) | XeHostState (xenia_host.h); never negative.
+int32_t xe_rt_core_status(void);
+// Copies the most recent launch or setup failure as NUL-terminated printable
+// ASCII (other bytes become '?') and returns its full length; 0 when none.
+size_t xe_rt_last_error(char* out_ascii, size_t cap);
 int32_t xe_rt_update_surface(const XeSurfaceUpdate* update);
 int32_t xe_rt_set_thermal_mode(uint8_t enabled);
+// Sustained 30: lowest frame cap the governor may return. 0 = off.
+int32_t xe_rt_set_fps_floor(uint32_t fps_floor);
+// Creates a throw-away VkInstance through xe_vulkan_get_injected_handle() and reports the driver as JSON.
+int32_t xe_rt_probe_vulkan_driver(uint8_t* out_json_buf, size_t buf_cap,
+                                  size_t* out_len);
 int32_t xe_rt_export_diagnostic_zip(const uint8_t* path, size_t path_len);
 int32_t xe_rt_on_frame_presented(const XeFrameMetrics* metrics,
                                  XeFramePacingTarget* out_target);
+// Sorts the emulator's threads into their core bins; call on the host tick.
+void xe_rt_apply_thread_bins(void);
 
 // Page size, memfd, exception bridge & writewatch
 size_t xe_page_size_bytes(void);
@@ -179,12 +198,24 @@ int32_t xe_reader_close(size_t reader_handle);
 
 // Turnip driver manager & Vulkan loader (zero libvulkan.so DT_NEEDED)
 int32_t xe_driver_list(uint8_t* out_json_buf, size_t buf_cap, size_t* out_len);
+// A user package: xe_driver_import_zip_fd_pinned with pinned 0.
 int32_t xe_driver_import_zip_fd(int32_t zip_fd,
                                 const uint8_t* expected_sha256_utf8,
                                 size_t expected_sha256_len,
                                 const uint8_t* extract_root_utf8,
                                 size_t extract_root_len, uint8_t* out_json_buf,
                                 size_t buf_cap, size_t* out_len);
+// pinned != 0 only for the APK's bundled package with the SHA-256 its asset
+// manifest pins; only such a driver is "verified". Any other package is
+// "unverified"; a typed SHA-256 only refuses a mismatch. An import never
+// changes the active driver.
+int32_t xe_driver_import_zip_fd_pinned(int32_t zip_fd,
+                                       const uint8_t* expected_sha256_utf8,
+                                       size_t expected_sha256_len,
+                                       const uint8_t* extract_root_utf8,
+                                       size_t extract_root_len, uint8_t pinned,
+                                       uint8_t* out_json_buf, size_t buf_cap,
+                                       size_t* out_len);
 int32_t xe_driver_select(const uint8_t* driver_id_utf8, size_t driver_id_len);
 int32_t xe_driver_delete(const uint8_t* driver_id_utf8, size_t driver_id_len);
 int32_t xe_turnip_open_vulkan(const uint8_t* driver_id_utf8,
@@ -194,6 +225,8 @@ int32_t xe_turnip_open_vulkan(const uint8_t* driver_id_utf8,
                               uint8_t enable_sysmem_fallback,
                               void** out_dlopen_handle);
 void* xe_vulkan_get_injected_handle(void);
+// 1 when that handle is a selected custom driver, 0 when it is the system loader.
+uint8_t xe_vulkan_custom_driver_active(void);
 void* xe_vulkan_get_instance_proc_addr(void);
 
 // Audio, input, ADPF & telemetry
@@ -206,6 +239,10 @@ int32_t xe_audio_mark_disconnected(void);
 int32_t xe_audio_mark_rebuilt(uint8_t is_exclusive, uint8_t is_low_latency);
 int32_t xe_audio_set_volume(float volume);
 int32_t xe_audio_get_stats(XeAudioStats* out_stats);
+// Monotonic frame counters since xe_audio_init: frames accepted by
+// xe_audio_submit_f32 and frames rendered to the output stream.
+int32_t xe_audio_get_position(uint64_t* out_submitted_frames,
+                              uint64_t* out_rendered_frames);
 int32_t xe_aaudio_start(uint32_t sample_rate_hz, uint32_t channels);
 int32_t xe_aaudio_stop(void);
 
@@ -216,6 +253,10 @@ int32_t xe_input_set_mapping(uint32_t player_idx, int32_t android_keycode,
                              uint32_t xinput_button_mask);
 int32_t xe_input_set_deadzone(uint32_t player_idx, float deadzone);
 int32_t xe_input_poll_state(uint32_t player_idx, XeGamepadState* out_state);
+// Marks a player slot connected or disconnected; disconnecting clears its
+// state. Bit i of the mask is set while player i is connected.
+int32_t xe_input_set_connected(uint32_t player_idx, uint8_t connected);
+uint32_t xe_input_connected_mask(void);
 
 int32_t xe_adpf_init(uint32_t target_fps, uint8_t thermal_mode_enabled);
 int32_t xe_adpf_set_thermal_mode(uint8_t enabled);
@@ -236,6 +277,16 @@ int32_t xe_tel_push_record(const uint8_t* record_64b);
 int32_t xe_tel_snapshot_hud(uint8_t* out_json_buf, size_t buf_cap,
                             size_t* out_len);
 int32_t xe_tel_export(const uint8_t* out_path, size_t path_len, uint8_t format);
+
+int32_t xe_rt_flush_pgo_profile(const uint8_t* profraw_path_utf8,
+                                size_t path_len);
+
+// Guest-dialog input forwarded to the host UI thread. action: 0 down, 1 up,
+// 2 cancel, 3 move. Coordinates are pixels in the attached game surface.
+int32_t xe_rt_ui_touch(uint32_t pointer_id, uint8_t action, float x, float y);
+int32_t xe_rt_ui_key(uint16_t virtual_key, uint8_t down);
+int32_t xe_rt_ui_char(uint16_t utf16);
+int32_t xe_rt_ui_wants_text(uint8_t* out_wants);
 
 #ifdef __cplusplus
 }

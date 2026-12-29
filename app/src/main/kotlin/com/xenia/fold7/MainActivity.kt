@@ -1,5 +1,6 @@
 package com.xenia.fold7
 
+import android.content.Intent
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
@@ -18,6 +19,7 @@ import com.xenia.fold7.fold.PostureEffect
 import com.xenia.fold7.fold.PostureViewModel
 import com.xenia.fold7.library.LibraryViewModel
 import com.xenia.fold7.library.OpenGameTreeContract
+import com.xenia.fold7.ui.NativeUnavailableScreen
 import com.xenia.fold7.ui.ShellCallbacks
 import com.xenia.fold7.ui.XeniaApp
 import com.xenia.fold7.ui.theme.XeniaTheme
@@ -47,6 +49,9 @@ class MainActivity : ComponentActivity() {
         window.callback = object : Window.Callback by original {
             override fun dispatchKeyEvent(event: KeyEvent): Boolean =
                 container.gamepadRouter.onKey(event.keyCode, event.action, event.source, event.repeatCount) ||
+                    (container.gamepadRouter.enabled &&
+                        event.isFromSource(android.view.InputDevice.SOURCE_KEYBOARD) &&
+                        container.guestUiInput.onKey(event)) ||
                     original.dispatchKeyEvent(event)
 
             override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
@@ -61,6 +66,29 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        if (!container.nativeBlocked) container.titlePauser.onActivityStarted()
+    }
+
+    override fun onPause() {
+        container.pgoHook.onPause()
+        super.onPause()
+    }
+
+    override fun onStop() {
+        if (!container.nativeBlocked) container.titlePauser.onActivityStopped()
+        container.pgoHook.onStop()
+        super.onStop()
+    }
+
+    /** Starts the launcher activity in a fresh task, then exits so the next title gets a clean process. */
+    private fun restartProcess() {
+        startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
+        // Runtime.exit would run native static destructors while emulator threads are alive; a kill skips them.
+        android.os.Process.killProcess(android.os.Process.myPid())
+    }
+
     override fun onDestroy() {
         // Shut the runtime down only when the user is really leaving, not on rotation/fold recreation.
         if (isFinishing) container.stopRuntimeAsync()
@@ -69,6 +97,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (container.nativeBlocked) {
+            setContent { XeniaTheme { NativeUnavailableScreen() } }
+            return
+        }
         container.startRuntimeAsync()
         installGamepadCapture()
         // Dark-only app: pin light system-bar icons regardless of the system theme (SystemBarStyle.auto would follow it).
@@ -79,6 +111,7 @@ class MainActivity : ComponentActivity() {
         val callbacks = ShellCallbacks(
             onPickGameFolder = { pickTree.launch(Unit) },
             onPickDriverZip = { pickZip.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream")) },
+            onRestartProcess = ::restartProcess,
         )
         setContent {
             XeniaTheme {

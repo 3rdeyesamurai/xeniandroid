@@ -1,0 +1,29 @@
+diff --git a/src/xenia/gpu/spirv_shader_translator_alu.cc b/src/xenia/gpu/spirv_shader_translator_alu.cc
+index d27f7f5..95528c9 100644
+--- a/src/xenia/gpu/spirv_shader_translator_alu.cc
++++ b/src/xenia/gpu/spirv_shader_translator_alu.cc
+@@ -19,6 +19,15 @@
+ #include "xenia/gpu/gpu_flags.h"
+ #include "xenia/gpu/spirv_compatibility.h"
+ 
++DEFINE_bool(
++    spirv_native_estimates, false,
++    "Compute the guest reciprocal, square root, exponent and logarithm with "
++    "the host's own instructions rather than the exact Xenos lookup tables. "
++    "The low bits of the results may differ from the console. Enable this if "
++    "the GPU hangs in vertex shaders that index several of the tables, as it "
++    "does with the Adreno 830 driver 0800.64.8.",
++    "GPU");
++
+ namespace xe {
+ namespace gpu {
+ 
+@@ -43,7 +52,7 @@ spv::Id SpirvShaderTranslator::ScalarEstimate(ScalarEstimateOp op,
+                                               spv::Id value) {
+   EnsureBuildPointAvailable();
+ 
+-  if (!alu_op_result_rounding_sensitive_) {
++  if (!alu_op_result_rounding_sensitive_ || cvars::spirv_native_estimates) {
+     switch (op) {
+       case ScalarEstimateOp::kRcp:
+         return builder_->createNoContractionBinOp(spv::OpFDiv, type_float_,

@@ -1,15 +1,7 @@
-# Per-Game Override — Ninja Gaiden 2 (Title ID: 544307D5)
-# Only keys that differ from xenia-canary.config.toml need to be specified.
+# Per-title profile: Ninja Gaiden 2 (title ID 544307D5).
+# Copied to <filesDir>/xenia/config/544307D5.config.toml; its keys override the base profile
+# for this title only, and keys it omits keep the base value.
+# First bootable title target. Unverified on device.
 
-[Profile]
-title_id = "544307D5"
-title_name = "Ninja Gaiden 2"
-provisional = true
-notes = "M4 first bootable title target; FPS/thermal tuning unverified on device until Fold 7 sideload."
-
-[GPU]
-vulkan_mid_frame_submission_draws = 1300
-
-[Android]
-target_fps = 30
-tu_debug_sysmem = false
+[Vulkan]
+vulkan_mid_frame_submission_draws = 1312  # multiple of 16, see the base profile

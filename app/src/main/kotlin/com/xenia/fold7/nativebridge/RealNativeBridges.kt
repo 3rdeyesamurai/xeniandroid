@@ -36,10 +36,18 @@ class NativeRuntimeBridge(private val api: NativeRuntimeApi) : RuntimeBridge {
 
     override fun stopTitle(): XeStatus = api.stopTitle()
 
+    override fun setPaused(paused: Boolean): XeStatus = api.setPaused(paused)
+
+    override fun coreStatus(): Int = api.coreStatus()
+
+    override fun lastError(): String = api.lastError()
+
     override fun updateSurface(update: SurfaceUpdate): XeStatus =
         api.updateSurface(update.surface, update.widthPx, update.heightPx, update.posture.code, update.flexSplitEnabled)
 
     override fun setThermalMode(enabled: Boolean): XeStatus = api.setThermalMode(enabled)
+
+    override fun setFpsFloor(fps: Int): XeStatus = api.setFpsFloor(fps)
 }
 
 /**
@@ -52,8 +60,13 @@ class NativeDriverBridge(
     /** Directory the driver ZIPs are extracted into (`<extractRoot>/<driver_id>/`); must be app-private. */
     private val extractRoot: String,
 ) : DriverBridge {
-    override fun importZip(zipFd: Int, expectedSha256: String): DriverImportResult {
-        val raw = api.driverImportZipJson(zipFd, expectedSha256.trim().lowercase(), extractRoot)
+    override fun importZip(zipFd: Int, expectedSha256: String): DriverImportResult =
+        importResult(api.driverImportZipJson(zipFd, expectedSha256.trim().lowercase(), extractRoot))
+
+    override fun importPinnedZip(zipFd: Int, pinnedSha256: String): DriverImportResult =
+        importResult(api.driverImportZipPinnedJson(zipFd, pinnedSha256.trim().lowercase(), extractRoot, pinned = true))
+
+    private fun importResult(raw: String): DriverImportResult {
         val parsed = try {
             json.decodeFromString(ImportResponse.serializer(), raw)
         } catch (e: SerializationException) {
@@ -96,6 +109,8 @@ class NativeDriverBridge(
 
     override fun openVulkan(driverId: String, nativeLibDir: String, enableSysmemFallback: Boolean): XeStatus =
         api.openVulkanDriver(driverId, nativeLibDir, enableSysmemFallback)
+
+    override fun probeVulkanDriverJson(): String = api.probeVulkanDriverJson()
 
     /** Anything that is not exactly `verified` or `unverified` is treated as the strictest status, Mismatch. */
     private fun parseStatus(s: String?): DriverVerifyStatus = when (s?.lowercase()) {
@@ -180,6 +195,8 @@ class NativeInputEventBridge(private val api: NativeRuntimeApi) : InputEventBrid
     override fun pushMotion(playerIdx: Int, deviceId: Int, axes: MotionAxes): XeStatus = api.pushInputMotion(
         playerIdx, deviceId, axes.lx, axes.ly, axes.rx, axes.ry, axes.ltrigger, axes.rtrigger, axes.brake, axes.gas, axes.hatX, axes.hatY,
     )
+
+    override fun setConnected(playerIdx: Int, connected: Boolean): XeStatus = api.setInputConnected(playerIdx, connected)
 }
 
 object NativeBridgesFactory {

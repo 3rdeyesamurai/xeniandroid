@@ -1,0 +1,450 @@
+diff --git a/src/xenia/gpu/async_pipeline.h b/src/xenia/gpu/async_pipeline.h
+index f285f7c..52f6451 100644
+--- a/src/xenia/gpu/async_pipeline.h
++++ b/src/xenia/gpu/async_pipeline.h
+@@ -149,7 +149,7 @@ bool AwaitDrawPipeline(const RenderTargetCache& render_target_cache,
+             double(xe::Clock::QueryHostTickFrequency()));
+   }
+   if (!has_pipeline()) {
+-    XELOGI("Draw skipped, pipeline not ready yet: VS {:016X}, PS {:016X}",
++    XELOGD("Draw skipped, pipeline not ready yet: VS {:016X}, PS {:016X}",
+            vertex_shader.ucode_data_hash(),
+            pixel_shader ? pixel_shader->ucode_data_hash() : 0);
+     return false;
+diff --git a/src/xenia/gpu/gpu_flags.cc b/src/xenia/gpu/gpu_flags.cc
+index 5e3ba5b..a407ed5 100644
+--- a/src/xenia/gpu/gpu_flags.cc
++++ b/src/xenia/gpu/gpu_flags.cc
+@@ -206,6 +206,14 @@ DEFINE_bool(
+     "the background. Avoids stutter but what they draw appears a few frames "
+     "late.",
+     "GPU");
++DEFINE_uint32(
++    async_shader_max_wait_ms, 500,
++    "The longest a frame waits for new pipelines drawing into render targets "
++    "that weren't drawn recently, such as a new scene's, in milliseconds. Those "
++    "still compiling then are skipped like async_shader_skip_draws does. A "
++    "one-off render to a texture may stay incomplete if it takes longer. 0 to "
++    "wait for all of them. Vulkan only.",
++    "GPU");
+ DEFINE_string(
+     async_shader_inline_hashes, "",
+     "Comma-separated vertex or pixel shader ucode hashes (hex, as logged) "
+diff --git a/src/xenia/gpu/gpu_flags.h b/src/xenia/gpu/gpu_flags.h
+index cfa6eae..414cf73 100644
+--- a/src/xenia/gpu/gpu_flags.h
++++ b/src/xenia/gpu/gpu_flags.h
+@@ -73,6 +73,7 @@ DECLARE_bool(async_shader_compilation);
+ DECLARE_bool(async_shader_vs_interpreter);
+ DECLARE_bool(async_shader_vs_interpreter_debug_color);
+ DECLARE_bool(async_shader_skip_draws);
++DECLARE_uint32(async_shader_max_wait_ms);
+ DECLARE_string(async_shader_inline_hashes);
+ 
+ DECLARE_bool(shader_profiling);
+diff --git a/src/xenia/gpu/pipeline_creation_queue.h b/src/xenia/gpu/pipeline_creation_queue.h
+index aa6f71c..cb7cb88 100644
+--- a/src/xenia/gpu/pipeline_creation_queue.h
++++ b/src/xenia/gpu/pipeline_creation_queue.h
+@@ -12,6 +12,7 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <chrono>
+ #include <condition_variable>
+ #include <cstddef>
+ #include <cstdint>
+@@ -146,9 +147,9 @@ class PipelineCreationQueue {
+   }
+ 
+   // Queues a pipeline the game is drawing now - it is stored once every request
+-  // queued before it has been. Returns its place in that order, from 1.
+-  uint32_t Push(TRequest request) {
+-    return PushRequest(std::move(request), true, false);
++  // queued before it has been.
++  void Push(TRequest request) {
++    PushRequest(std::move(request), true, false);
+   }
+ 
+   // Queues one nothing is drawing yet (the storage warm-up), stored as soon as
+@@ -159,9 +160,9 @@ class PipelineCreationQueue {
+ 
+   // Queues one a draw waits for when its submission is executed, built ahead
+   // of everything else, but like Push stored once every request queued before
+-  // it has been. Returns its place in that order, from 1.
+-  uint32_t PushFirst(TRequest request) {
+-    return PushRequest(std::move(request), true, true);
++  // it has been, unless it's expedited.
++  void PushFirst(TRequest request) {
++    PushRequest(std::move(request), true, true);
+   }
+ 
+   // Moves the queued request |match| picks to the front if no creation thread
+@@ -182,46 +183,6 @@ class PipelineCreationQueue {
+     queue_.push_front(std::move(entry));
+   }
+ 
+-  // Returns once the request |match| picks is stored, so everything queued in
+-  // order before it is too. Meanwhile, those still queued are created here
+-  // with |context|.
+-  template <typename Match>
+-  void AwaitStored(Match match, TThreadContext* context) {
+-    auto matches = [&](const std::pair<uint32_t, TRequest>& entry) {
+-      return match(entry.second);
+-    };
+-    std::unique_lock<std::mutex> lock(lock_);
+-    while (true) {
+-      uint32_t sequence;
+-      auto queued = std::find_if(queue_.begin(), queue_.end(), matches);
+-      if (queued != queue_.end()) {
+-        sequence = queued->first;
+-      } else {
+-        auto taken = std::find_if(taken_.begin(), taken_.end(), matches);
+-        if (taken == taken_.end()) {
+-          return;
+-        }
+-        sequence = taken->first;
+-      }
+-      auto next = std::find_if(
+-          queue_.begin(), queue_.end(),
+-          [&](const std::pair<uint32_t, TRequest>& entry) {
+-            return matches(entry) ||
+-                   (sequence && entry.first && entry.first < sequence);
+-          });
+-      if (next == queue_.end()) {
+-        stored_cond_.wait(lock);
+-        continue;
+-      }
+-      auto taken = taken_.insert(taken_.end(), std::move(*next));
+-      queue_.erase(next);
+-      ++threads_busy_;
+-      lock.unlock();
+-      Create(taken, context);
+-      lock.lock();
+-    }
+-  }
+-
+   // Wakes a creation thread without waiting for it.
+   void Notify() { cond_.notify_one(); }
+ 
+@@ -277,6 +238,36 @@ class PipelineCreationQueue {
+     });
+   }
+ 
++  // Like Expedite, but leaves the creation to the threads and stops waiting at
++  // |deadline|. The request is then still stored as soon as it's created.
++  // Returns whether it's stored already.
++  template <typename Match>
++  bool ExpediteUntil(Match match,
++                     std::chrono::steady_clock::time_point deadline) {
++    auto matches = [&](const std::pair<uint32_t, TRequest>& entry) {
++      return match(entry.second);
++    };
++    std::unique_lock<std::mutex> lock(lock_);
++    auto queued = std::find_if(queue_.begin(), queue_.end(), matches);
++    uint32_t sequence;
++    if (queued != queue_.end()) {
++      sequence = queued->first;
++    } else {
++      auto taken = std::find_if(taken_.begin(), taken_.end(), matches);
++      if (taken == taken_.end()) {
++        return true;
++      }
++      sequence = taken->first;
++    }
++    lock.unlock();
++    publish_order_.Expedite(sequence, StoreCreated());
++    lock.lock();
++    return stored_cond_.wait_until(lock, deadline, [&]() {
++      return std::none_of(queue_.begin(), queue_.end(), matches) &&
++             std::none_of(taken_.begin(), taken_.end(), matches);
++    });
++  }
++
+  private:
+   using TakenList = std::list<std::pair<uint32_t, TRequest>>;
+   // What the publish order carries for one created request.
+@@ -343,13 +334,12 @@ class PipelineCreationQueue {
+     }
+   }
+ 
+-  uint32_t PushRequest(TRequest request, bool ordered, bool first) {
+-    uint32_t sequence;
++  void PushRequest(TRequest request, bool ordered, bool first) {
+     {
+       std::lock_guard<std::mutex> lock(lock_);
+       // Numbered under the lock that orders the push, so the publish order
+       // matches the queue order.
+-      sequence = ordered ? publish_order_.NextSequence() : 0;
++      uint32_t sequence = ordered ? publish_order_.NextSequence() : 0;
+       if (first) {
+         queue_.emplace_front(sequence, std::move(request));
+       } else {
+@@ -358,7 +348,6 @@ class PipelineCreationQueue {
+       ReportBusyLocked();
+     }
+     cond_.notify_one();
+-    return sequence;
+   }
+ 
+   // Creates the next queued pipeline, or returns false with nothing queued.
+diff --git a/src/xenia/gpu/render_target_cache.cc b/src/xenia/gpu/render_target_cache.cc
+index 45133f0..613c276 100644
+--- a/src/xenia/gpu/render_target_cache.cc
++++ b/src/xenia/gpu/render_target_cache.cc
+@@ -1336,7 +1336,7 @@ const char* RenderTargetCache::GetPipelineStandInWaitReason(
+     return "vertex memexport";
+   }
+   if (!draw_target_recurring) {
+-    return "not drawn recently";
++    return kWaitReasonNotDrawnRecently;
+   }
+   return nullptr;
+ }
+diff --git a/src/xenia/gpu/render_target_cache.h b/src/xenia/gpu/render_target_cache.h
+index 98f3a6d..9c3c178 100644
+--- a/src/xenia/gpu/render_target_cache.h
++++ b/src/xenia/gpu/render_target_cache.h
+@@ -185,6 +185,7 @@ class RenderTargetCache {
+   // be written only once. Nothing uses a stand-in while the storage warm-up
+   // runs or for shaders in async_shader_inline_hashes. Call once per draw,
+   // after Update.
++  static constexpr char kWaitReasonNotDrawnRecently[] = "not drawn recently";
+   const char* GetPipelineStandInWaitReason(uint64_t frame,
+                                            const Shader& vertex_shader,
+                                            const Shader* pixel_shader,
+diff --git a/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+index 5a81aa0..dbff9f1 100644
+--- a/src/xenia/gpu/vulkan/vulkan_command_processor.cc
++++ b/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+@@ -3918,6 +3918,15 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
+       render_target_cache_->GetPipelineStandInWaitReason(
+           frame_current_, *vertex_shader, pixel_shader, memexport_used_vertex,
+           memexport_used_pixel, pipeline_cache_->IsStorageWarmUpRunning());
++  const bool late_bound_skip_allowed =
++      cvars::async_shader_skip_draws && skip_allowed &&
++      (!stand_in_wait_reason ||
++       stand_in_wait_reason == RenderTargetCache::kWaitReasonNotDrawnRecently);
++  if (late_bound_skip_allowed && pipeline_cache_->IsLateBoundWaitSpent()) {
++    // The submission wouldn't wait for it, so its shaders aren't translated
++    // here either.
++    stand_in_wait_reason = nullptr;
++  }
+ 
+   // Create the pipeline (for this, need the render pass from the render target
+   // cache), translating the shaders - doing this now to obtain the used
+@@ -3952,8 +3961,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
+   bool pipeline_late_bound = false;
+   if (pipeline->creation_pending.load(std::memory_order_acquire) &&
+       (async_plan.late_bind ||
+-       pipeline->late_bound.load(std::memory_order_acquire) ||
+-       pipeline_cache_->IsAwaitedBySubmission(*pipeline))) {
++       pipeline->late_bound.load(std::memory_order_acquire))) {
+     if (!pipeline_cache_->PrepareLateBoundPipeline(
+             pipeline, vertex_shader_translation, pixel_shader_translation)) {
+       return false;
+@@ -4053,11 +4061,11 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
+   // different layout, invalidate incompatible descriptor sets before updating
+   // current_guest_graphics_pipeline_layout_.
+   if (pipeline_late_bound) {
++    pipeline_cache_->AddLateBoundPipeline(pipeline, late_bound_skip_allowed);
+     if (current_guest_graphics_pipeline_late_ != pipeline) {
+       deferred_command_buffer_.CmdVkBindPipelineLate(
+           VK_PIPELINE_BIND_POINT_GRAPHICS, &pipeline->pipeline,
+           &pipeline->placeholder_pipeline);
+-      pipeline_cache_->AddLateBoundPipeline(pipeline);
+       current_guest_graphics_pipeline_ = VK_NULL_HANDLE;
+       current_guest_graphics_pipeline_late_ = pipeline;
+       current_external_graphics_pipeline_ = VK_NULL_HANDLE;
+diff --git a/src/xenia/gpu/vulkan/vulkan_pipeline_cache.cc b/src/xenia/gpu/vulkan/vulkan_pipeline_cache.cc
+index 405a86d..c61348c 100644
+--- a/src/xenia/gpu/vulkan/vulkan_pipeline_cache.cc
++++ b/src/xenia/gpu/vulkan/vulkan_pipeline_cache.cc
+@@ -398,7 +398,6 @@ void VulkanPipelineCache::Shutdown() {
+   // Destroy all pipelines.
+   last_pipeline_ = nullptr;
+   late_bound_pipelines_.clear();
+-  late_bound_sequence_max_ = 0;
+   for (const auto& pipeline_pair : pipelines_) {
+     if (pipeline_pair.second.pipeline != VK_NULL_HANDLE) {
+       dfn.vkDestroyPipeline(device, pipeline_pair.second.pipeline, nullptr);
+@@ -805,8 +804,7 @@ bool VulkanPipelineCache::ConfigurePipeline(
+     creation_arguments.render_pass_key = render_pass_key;
+     pipeline_pair.second.creation_pending.store(true,
+                                                 std::memory_order_relaxed);
+-    pipeline_pair.second.creation_sequence.store(
+-        creation_queue_.Push(creation_arguments), std::memory_order_relaxed);
++    creation_queue_.Push(creation_arguments);
+   } else {
+     // Sync mode (no creation threads / async off / no pixel shader without
+     // async_shader_skip_draws / storage warm-up / no stand-in allowed):
+@@ -842,9 +840,7 @@ bool VulkanPipelineCache::ConfigurePipeline(
+       pipeline_pair.second.late_bound.store(true, std::memory_order_relaxed);
+       pipeline_pair.second.creation_pending.store(true,
+                                                   std::memory_order_relaxed);
+-      pipeline_pair.second.creation_sequence.store(
+-          creation_queue_.PushFirst(creation_arguments),
+-          std::memory_order_relaxed);
++      creation_queue_.PushFirst(creation_arguments);
+     } else {
+       shader_stalls_.fetch_add(1, std::memory_order_relaxed);
+       CreationQueue::BusyScope busy_scope(creation_queue_);
+@@ -859,20 +855,52 @@ bool VulkanPipelineCache::ConfigurePipeline(
+   return true;
+ }
+ 
++bool VulkanPipelineCache::IsLateBoundWaitSpent() const {
++  return cvars::async_shader_max_wait_ms &&
++         late_bound_frame_ == command_processor_.GetCurrentFrame() &&
++         std::chrono::steady_clock::now() >= late_bound_deadline_;
++}
++
++void VulkanPipelineCache::AddLateBoundPipeline(Pipeline* pipeline,
++                                               bool skip_allowed) {
++  const uint64_t frame = command_processor_.GetCurrentFrame();
++  if (late_bound_frame_ != frame) {
++    late_bound_frame_ = frame;
++    late_bound_deadline_ =
++        std::chrono::steady_clock::now() +
++        std::chrono::milliseconds(cvars::async_shader_max_wait_ms);
++  }
++  late_bound_pipelines_.emplace_back(pipeline, skip_allowed);
++}
++
+ void VulkanPipelineCache::EndSubmission() {
+-  // The submission binds them once its commands are executed. They're stored
+-  // in the order the game drew them, so this waits for everything queued
+-  // before them too, also creating it here.
++  // The submission binds them once its commands are executed. Each is stored
++  // ahead of its turn, as those queued before it that nothing here binds late
++  // have a stand-in, and a scene's worth of them takes seconds.
+   if (!late_bound_pipelines_.empty()) {
+     uint64_t await_start = xe::Clock::QueryHostTickCount();
+     size_t awaited_count = 0;
+-    for (Pipeline* pipeline : late_bound_pipelines_) {
++    size_t skipped_count = 0;
++    for (const auto& [pipeline, skip_allowed] : late_bound_pipelines_) {
++      if (skip_allowed &&
++          !pipeline->late_bound.load(std::memory_order_acquire)) {
++        // Given up on for an earlier draw.
++        continue;
++      }
+       if (pipeline->creation_pending.load(std::memory_order_acquire)) {
+-        creation_queue_.AwaitStored(
+-            [pipeline](const PipelineCreationArguments& request) {
+-              return &request.pipeline->second == pipeline;
+-            },
+-            &guest_shader_cache_.translator());
++        if (!skip_allowed || !cvars::async_shader_max_wait_ms) {
++          ExpeditePipeline(pipeline);
++        } else if (!creation_queue_.ExpediteUntil(
++                       [pipeline = pipeline](
++                           const PipelineCreationArguments& request) {
++                         return &request.pipeline->second == pipeline;
++                       },
++                       late_bound_deadline_)) {
++          // Executing the submission skips its draws, and later ones may use a
++          // stand-in.
++          pipeline->late_bound.store(false, std::memory_order_release);
++          ++skipped_count;
++        }
+         ++awaited_count;
+       }
+     }
+@@ -881,10 +909,11 @@ void VulkanPipelineCache::EndSubmission() {
+                                std::memory_order_relaxed);
+     }
+     late_bound_pipelines_.clear();
+-    late_bound_sequence_max_ = 0;
+     if (awaited_count) {
+-      XELOGI("Awaited {} late bound pipelines for a submission, {:.2f} ms",
+-             awaited_count,
++      XELOGI(
++          "Awaited {} late bound pipelines for a submission, {} left to skip, "
++          "{:.2f} ms",
++          awaited_count, skipped_count,
+              double(xe::Clock::QueryHostTickCount() - await_start) * 1000.0 /
+                  double(xe::Clock::QueryHostTickFrequency()));
+     }
+diff --git a/src/xenia/gpu/vulkan/vulkan_pipeline_cache.h b/src/xenia/gpu/vulkan/vulkan_pipeline_cache.h
+index f12d966..831f3cf 100644
+--- a/src/xenia/gpu/vulkan/vulkan_pipeline_cache.h
++++ b/src/xenia/gpu/vulkan/vulkan_pipeline_cache.h
+@@ -11,6 +11,7 @@
+ #define XENIA_GPU_VULKAN_VULKAN_PIPELINE_STATE_CACHE_H_
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <atomic>
+ #include <cstddef>
+ #include <cstdio>
+@@ -89,9 +90,8 @@ class VulkanPipelineCache : public GuestSpirvShaderCache::Host {
+     std::atomic<bool> creation_pending{false};
+     // Set once a draw binds it late, after which every draw binds it late
+     // while its creation is pending, as the submission waits for it anyway.
++    // Cleared if that wait runs out.
+     std::atomic<bool> late_bound{false};
+-    // Its place in the order created pipelines are stored in, 0 if none.
+-    std::atomic<uint32_t> creation_sequence{0};
+     // The SpirvShaderTranslator::Alpha7e3CompanionBlend of each color render
+     // target's 2-bit alpha companion, 3 bits per render target.
+     const uint32_t alpha_7e3_companion_blends;
+@@ -114,8 +114,6 @@ class VulkanPipelineCache : public GuestSpirvShaderCache::Host {
+           creation_pending(
+               other.creation_pending.load(std::memory_order_acquire)),
+           late_bound(other.late_bound.load(std::memory_order_acquire)),
+-          creation_sequence(
+-              other.creation_sequence.load(std::memory_order_acquire)),
+           alpha_7e3_companion_blends(other.alpha_7e3_companion_blends) {}
+ 
+     // Move constructor
+@@ -131,8 +129,6 @@ class VulkanPipelineCache : public GuestSpirvShaderCache::Host {
+           creation_pending(
+               other.creation_pending.load(std::memory_order_acquire)),
+           late_bound(other.late_bound.load(std::memory_order_acquire)),
+-          creation_sequence(
+-              other.creation_sequence.load(std::memory_order_acquire)),
+           alpha_7e3_companion_blends(other.alpha_7e3_companion_blends) {}
+ 
+     // Deleted copy assignment to prevent accidental copying
+@@ -191,20 +187,11 @@ class VulkanPipelineCache : public GuestSpirvShaderCache::Host {
+   bool PrepareLateBoundPipeline(Pipeline* pipeline,
+                                 VulkanShader::VulkanTranslation* vertex_shader,
+                                 VulkanShader::VulkanTranslation* pixel_shader);
+-  // Makes EndSubmission wait for a pipeline the submission binds late.
+-  void AddLateBoundPipeline(Pipeline* pipeline) {
+-    late_bound_pipelines_.push_back(pipeline);
+-    late_bound_sequence_max_ =
+-        std::max(late_bound_sequence_max_,
+-                 pipeline->creation_sequence.load(std::memory_order_relaxed));
+-  }
+-  // Whether the submission waits for a pipeline anyway, as it is stored before
+-  // one the submission binds late, so a draw can bind it late too.
+-  bool IsAwaitedBySubmission(const Pipeline& pipeline) const {
+-    uint32_t sequence =
+-        pipeline.creation_sequence.load(std::memory_order_relaxed);
+-    return sequence && sequence <= late_bound_sequence_max_;
+-  }
++  // Makes EndSubmission wait for a pipeline a draw binds late, with
++  // |skip_allowed|, for no longer than async_shader_max_wait_ms.
++  void AddLateBoundPipeline(Pipeline* pipeline, bool skip_allowed);
++  // Whether async_shader_max_wait_ms is over in the frame.
++  bool IsLateBoundWaitSpent() const;
+ 
+   VulkanShader* LoadShader(xenos::ShaderType shader_type,
+                            const uint32_t* host_address, uint32_t dword_count);
+@@ -647,9 +634,11 @@ class VulkanPipelineCache : public GuestSpirvShaderCache::Host {
+   std::atomic<uint32_t> pipeline_hits_{0};
+   std::atomic<uint32_t> pipeline_lookups_{0};
+   // Bound late by the current submission, maybe more than once.
+-  std::vector<Pipeline*> late_bound_pipelines_;
+-  // The latest Pipeline::creation_sequence among them.
+-  uint32_t late_bound_sequence_max_ = 0;
++  std::vector<std::pair<Pipeline*, bool>> late_bound_pipelines_;
++  // The last frame with a pipeline bound late, and when
++  // async_shader_max_wait_ms from the first one in it is over.
++  uint64_t late_bound_frame_ = 0;
++  std::chrono::steady_clock::time_point late_bound_deadline_;
+ 
+   // Builds one queued pipeline on a creation thread, the thread expediting it
+   // or the one finishing a warm-up. VK_NULL_HANDLE if it failed.

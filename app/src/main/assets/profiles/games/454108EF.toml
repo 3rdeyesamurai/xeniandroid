@@ -1,0 +1,10 @@
+# Per-title profile: Bulletstorm (title ID 454108EF).
+# Copied to <filesDir>/xenia/config/454108EF.config.toml; its keys override the base profile
+# for this title only, and keys it omits keep the base value.
+# The PRESS START screen runs at 30 FPS on the Fold 7's own driver with patch P29, which keeps that
+# driver from hanging in this title's 7e3 render targets (third_party/patches/xenia/README.md).
+
+[GPU]
+# Host present cap; guest vblanks stay at 60 Hz, and the thermal governor applies
+# min(30, its target). 30 divides 120 Hz (gpu/gpu_flags.cc:76).
+framerate_limit = 30

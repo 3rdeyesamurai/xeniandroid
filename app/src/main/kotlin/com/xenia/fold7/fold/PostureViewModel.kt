@@ -17,6 +17,9 @@ data class PostureUiState(
     val layout: GameLayout = GameLayout.FullScreen,
     val windowWidthPx: Int = 0,
     val windowHeightPx: Int = 0,
+    /** Size of the game SurfaceView as laid out by the emulation screen; this, not the window, goes to native. */
+    val viewportWidthPx: Int = 0,
+    val viewportHeightPx: Int = 0,
 )
 
 /**
@@ -63,6 +66,12 @@ class PostureViewModel(
         pushSurfaceUpdate()
     }
 
+    /** The emulation screen reports the size of its SurfaceView (see [GameLayoutPlanner.viewport]). */
+    fun setViewport(widthPx: Int, heightPx: Int) {
+        _state.update { it.copy(viewportWidthPx = widthPx, viewportHeightPx = heightPx) }
+        pushSurfaceUpdate()
+    }
+
     /** Called by the SurfaceView host when a game surface appears/disappears. */
     fun setSurfaceAttached(attached: Boolean) {
         surfaceAttached = attached
@@ -84,8 +93,10 @@ class PostureViewModel(
     private fun pushSurfaceUpdate() {
         if (!surfaceAttached) return
         val s = _state.value
-        if (s.windowWidthPx <= 0 || s.windowHeightPx <= 0) return
-        val update = SurfaceUpdate(s.windowWidthPx, s.windowHeightPx, s.posture, s.flexSplitEnabled, surface)
+        // A live surface needs a usable viewport; releasing a surface native still holds must always reach native.
+        val releasing = surface == null && lastSent?.surface != null
+        if (!releasing && (s.viewportWidthPx <= 0 || s.viewportHeightPx <= 0)) return
+        val update = SurfaceUpdate(s.viewportWidthPx, s.viewportHeightPx, s.posture, s.flexSplitEnabled, surface)
         if (update == lastSent) return
         lastSent = update
         runtime.updateSurface(update)

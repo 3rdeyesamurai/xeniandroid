@@ -66,8 +66,10 @@ data class ControllerMapping(val bindings: Map<XInputButton, Int>) {
 }
 
 /**
- * Radial deadzones as fractions of full deflection (FR-INP-3). Defaults are the XInput reference values:
- * left stick 7849/32767, right stick 8689/32767, trigger threshold 30/255.
+ * Radial deadzones as fractions of full deflection (FR-INP-3). A title applies the XInput stick deadzone
+ * itself (7849/32767 left, 8689/32767 right) and the two stack: a stick first answers at
+ * `native + game * (1 - native)`. The stick defaults therefore only absorb drift: 0.06 puts the left
+ * stick's first response at 0.285 of full deflection. The trigger default is the XInput threshold 30/255.
  */
 data class DeadzoneConfig(
     val leftStick: Float = DEFAULT_LEFT,
@@ -79,8 +81,8 @@ data class DeadzoneConfig(
     }
 
     companion object {
-        const val DEFAULT_LEFT = 7849f / 32767f
-        const val DEFAULT_RIGHT = 8689f / 32767f
+        const val DEFAULT_LEFT = 0.06f
+        const val DEFAULT_RIGHT = 0.06f
         const val DEFAULT_TRIGGER = 30f / 255f
         val RANGE = 0f..0.5f
 

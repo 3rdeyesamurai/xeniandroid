@@ -1,0 +1,10 @@
+# Per-title profile: X-Men Origins: Wolverine (title ID 41560816).
+# Copied to <filesDir>/xenia/config/41560816.config.toml; its keys override the base profile
+# for this title only, and keys it omits keep the base value.
+# A Fold 7 run left a shader cache for this title. No FPS series was captured, so the
+# effect of the keys below is unverified on device.
+
+[GPU]
+# Host present cap; guest vblanks stay at 60 Hz, and the thermal governor applies
+# min(30, its target). 30 divides 120 Hz (gpu/gpu_flags.cc:76).
+framerate_limit = 30

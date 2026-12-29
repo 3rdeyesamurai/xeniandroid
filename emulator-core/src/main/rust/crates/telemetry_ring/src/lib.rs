@@ -3,7 +3,7 @@
 
 use core::cell::UnsafeCell;
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::fs::File;
 use std::io::Write as _;
 use std::path::Path;
@@ -216,6 +216,12 @@ pub struct TelemetryRing {
     consumer_lock: Mutex<()>,
     latest_seq: AtomicU64,
     latest_words: [AtomicU64; 8],
+    hud_frames: AtomicU64,
+    hud_shader_stalls: AtomicU64,
+    hud_audio_underruns: AtomicU64,
+    hud_pipeline_hits: AtomicU64,
+    hud_pipeline_lookups: AtomicU64,
+    hud_audio_live: AtomicBool,
 }
 
 // SAFETY: SPSC protocol synchronizes producer vs consumer via Acquire/Release on write_seq and read_seq;
@@ -254,6 +260,12 @@ impl TelemetryRing {
             consumer_lock: Mutex::new(()),
             latest_seq: AtomicU64::new(0),
             latest_words: [const { AtomicU64::new(0) }; 8],
+            hud_frames: AtomicU64::new(0),
+            hud_shader_stalls: AtomicU64::new(0),
+            hud_audio_underruns: AtomicU64::new(0),
+            hud_pipeline_hits: AtomicU64::new(0),
+            hud_pipeline_lookups: AtomicU64::new(0),
+            hud_audio_live: AtomicBool::new(false),
         })
     }
 
@@ -263,11 +275,28 @@ impl TelemetryRing {
     }
 
     /// Producer push (lock-free vs consumer; serialized across concurrent producers).
-    /// Returns false and increments `dropped_records` when full.
+    /// Returns false and increments `dropped_records` when full; `latest_slot()` still reflects the slot.
     pub fn push(&self, slot: TelemetrySlot) -> bool {
         let Ok(_pguard) = self.producer_lock.lock() else {
             return false;
         };
+        // Publish atomic seqlock snapshot for latest_slot() (pure atomic, zero UnsafeCell race).
+        // The snapshot is independent of ring occupancy so the HUD keeps updating when nobody drains.
+        let words = pack_slot_words(&slot);
+        let seq = self.latest_seq.load(Ordering::Relaxed);
+        self.latest_seq.store(seq.wrapping_add(1), Ordering::SeqCst);
+        for (dst, &val) in self.latest_words.iter().zip(&words) {
+            dst.store(val, Ordering::Relaxed);
+        }
+        self.latest_seq
+            .store(seq.wrapping_add(2), Ordering::Release);
+
+        self.hud_frames.fetch_add(1, Ordering::Relaxed);
+        self.hud_shader_stalls
+            .fetch_add(u64::from(slot.shader_stalls), Ordering::Relaxed);
+        self.hud_audio_underruns
+            .fetch_add(u64::from(slot.audio_underruns_delta), Ordering::Relaxed);
+
         let w = self.header.write_seq.load(Ordering::Relaxed);
         let r = self.header.read_seq.load(Ordering::Acquire);
         if w.wrapping_sub(r) >= u64::from(self.header.capacity_slots) {
@@ -280,15 +309,6 @@ impl TelemetryRing {
         unsafe {
             *self.slots[idx].get() = slot;
         }
-        // Publish atomic seqlock snapshot for latest_slot() (pure atomic, zero UnsafeCell race).
-        let words = pack_slot_words(&slot);
-        let seq = self.latest_seq.load(Ordering::Relaxed);
-        self.latest_seq.store(seq.wrapping_add(1), Ordering::SeqCst);
-        for (dst, &val) in self.latest_words.iter().zip(&words) {
-            dst.store(val, Ordering::Relaxed);
-        }
-        self.latest_seq
-            .store(seq.wrapping_add(2), Ordering::Release);
 
         self.header
             .write_seq
@@ -296,6 +316,50 @@ impl TelemetryRing {
         true
     }
 
+    /// Records one host window of pipeline lookups for the HUD hit rate.
+    pub fn note_pipeline_window(&self, hits: u32, lookups: u32) {
+        self.hud_pipeline_hits
+            .fetch_add(u64::from(hits.min(lookups)), Ordering::Relaxed);
+        self.hud_pipeline_lookups
+            .fetch_add(u64::from(lookups), Ordering::Relaxed);
+    }
+
+    /// Marks that the audio engine has reported a stats snapshot.
+    pub fn note_audio_live(&self) {
+        self.hud_audio_live.store(true, Ordering::Relaxed);
+    }
+
+    /// Session totals for the compact HUD snapshot. Absent fields stay omitted.
+    #[must_use]
+    pub fn hud_counters(&self) -> HudCounters {
+        let frames = self.hud_frames.load(Ordering::Relaxed);
+        let lookups = self.hud_pipeline_lookups.load(Ordering::Relaxed);
+        HudCounters {
+            shader_compile_stalls_total: (frames > 0)
+                .then(|| self.hud_shader_stalls.load(Ordering::Relaxed)),
+            pipeline_cache_hit_rate: (lookups > 0).then(|| {
+                let hits = self.hud_pipeline_hits.load(Ordering::Relaxed);
+                #[allow(clippy::cast_precision_loss)]
+                let rate = (hits as f64) / (lookups as f64);
+                rate
+            }),
+            audio_underruns_total: self
+                .hud_audio_live
+                .load(Ordering::Relaxed)
+                .then(|| self.hud_audio_underruns.load(Ordering::Relaxed)),
+        }
+    }
+}
+
+/// Optional HUD counters. `None` means the producer has not measured that field yet.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HudCounters {
+    pub shader_compile_stalls_total: Option<u64>,
+    pub pipeline_cache_hit_rate: Option<f64>,
+    pub audio_underruns_total: Option<u64>,
+}
+
+impl TelemetryRing {
     /// Consumer batch pop (lock-free vs producer; serialized across concurrent consumers).
     /// Returns number of slots popped into out.
     pub fn pop_batch(&self, out: &mut [TelemetrySlot]) -> usize {
@@ -602,6 +666,48 @@ pub extern "C" fn xe_tel_push_record(record_64b: *const u8) -> i32 {
     }
 }
 
+/// Compact HUD summary of one slot. `driver_name` is the driver that renders, from the session
+/// metadata. The governor's headroom is exactly zero until the platform has given a reading, so a
+/// zero is left out and never shown as a measurement.
+fn format_hud_json(
+    slot: &TelemetrySlot,
+    dropped_records: u64,
+    driver_name: &str,
+    counters: HudCounters,
+) -> String {
+    let fps = if slot.frame_time_us > 0 {
+        1_000_000.0 / f64::from(slot.frame_time_us)
+    } else {
+        0.0
+    };
+    let headroom = if slot.thermal_headroom_x1000 > 0 {
+        format!(
+            ",\"thermal_headroom\":{:.3}",
+            f64::from(slot.thermal_headroom_x1000) / 1000.0
+        )
+    } else {
+        String::new()
+    };
+    let mut extras = String::new();
+    if let Some(stalls) = counters.shader_compile_stalls_total {
+        let _ = write!(extras, ",\"shader_compile_stalls_total\":{stalls}");
+    }
+    if let Some(hit_rate) = counters.pipeline_cache_hit_rate {
+        let _ = write!(extras, ",\"pipeline_cache_hit_rate\":{hit_rate:.4}");
+    }
+    if let Some(underruns) = counters.audio_underruns_total {
+        let _ = write!(extras, ",\"audio_underruns_total\":{underruns}");
+    }
+    format!(
+        "{{\"frame_index\":{},\"fps\":{fps:.1},\"frame_time_us\":{},\"thermal_tier\":{},\"adpf_target_fps\":{},\"dropped_records\":{dropped_records}{headroom}{extras},\"driver_name\":\"{}\"}}",
+        slot.frame_index,
+        slot.frame_time_us,
+        slot.thermal_tier.min(2),
+        normalize_target_fps(slot.adpf_target_fps),
+        json_escape(driver_name),
+    )
+}
+
 /// FFI export: writes a compact JSON HUD summary snapshot of the latest telemetry slot.
 #[no_mangle]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -614,19 +720,11 @@ pub extern "C" fn xe_tel_snapshot_hud(
         return STATUS_INVALID_ARG;
     }
     let ring = global_ring();
-    let slot = ring.latest_slot().unwrap_or_default();
-    let fps = if slot.frame_time_us > 0 {
-        1_000_000.0 / f64::from(slot.frame_time_us)
-    } else {
-        0.0
-    };
-    let json = format!(
-        "{{\"frame_index\":{},\"fps\":{fps:.1},\"frame_time_us\":{},\"thermal_tier\":{},\"adpf_target_fps\":{},\"dropped_records\":{}}}",
-        slot.frame_index,
-        slot.frame_time_us,
-        slot.thermal_tier.min(2),
-        normalize_target_fps(slot.adpf_target_fps),
+    let json = format_hud_json(
+        &ring.latest_slot().unwrap_or_default(),
         ring.dropped_records(),
+        &get_session_metadata().driver_name,
+        ring.hud_counters(),
     );
     let bytes = json.as_bytes();
     let copy_len = usize::min(bytes.len(), buf_cap);
@@ -668,6 +766,37 @@ mod tests {
     use std::thread;
 
     #[test]
+    fn hud_json_names_the_driver_and_omits_a_missing_headroom() {
+        let mut slot = TelemetrySlot {
+            frame_index: 7,
+            frame_time_us: 33_333,
+            thermal_tier: 1,
+            adpf_target_fps: 24,
+            ..TelemetrySlot::default()
+        };
+        assert_eq!(
+            format_hud_json(&slot, 0, "System \"Vulkan\" driver", HudCounters::default()),
+            "{\"frame_index\":7,\"fps\":30.0,\"frame_time_us\":33333,\"thermal_tier\":1,\"adpf_target_fps\":24,\"dropped_records\":0,\"driver_name\":\"System \\\"Vulkan\\\" driver\"}"
+        );
+        slot.thermal_headroom_x1000 = 937;
+        assert!(format_hud_json(&slot, 2, "x", HudCounters::default())
+            .contains("\"dropped_records\":2,\"thermal_headroom\":0.937,"));
+        let measured = format_hud_json(
+            &slot,
+            0,
+            "x",
+            HudCounters {
+                shader_compile_stalls_total: Some(4),
+                pipeline_cache_hit_rate: Some(0.975),
+                audio_underruns_total: Some(1),
+            },
+        );
+        assert!(measured.contains("\"shader_compile_stalls_total\":4"));
+        assert!(measured.contains("\"pipeline_cache_hit_rate\":0.9750"));
+        assert!(measured.contains("\"audio_underruns_total\":1"));
+    }
+
+    #[test]
     fn ring_push_pop_wrap_and_drop() {
         let ring = TelemetryRing::new(4).expect("power of 2");
         assert_eq!(ring.header().magic, TELEMETRY_MAGIC);
@@ -684,6 +813,8 @@ mod tests {
             ..TelemetrySlot::default()
         }));
         assert_eq!(ring.dropped_records(), 1);
+        // A full ring still publishes the newest slot for the HUD snapshot.
+        assert_eq!(ring.latest_slot().expect("latest").frame_index, 99);
 
         let mut buf = [TelemetrySlot::default(); 2];
         assert_eq!(ring.pop_batch(&mut buf), 2);

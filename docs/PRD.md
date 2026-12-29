@@ -34,7 +34,7 @@ The product bet: a foldable owner can pick a game folder, load a title, and get 
 | SoC / CPU | Snapdragon 8 Elite, SM8750-AC (Oryon Gen 2), ARMv8.7-A safe feature set: `+crc,+dotprod,+fp16,+lse`, **no SVE/SVE2** | PLAN |
 | GPU | Adreno 830, Mesa Turnip A8xx driver, Vulkan 1.4 bring-up, 12 MB GMEM | PLAN |
 | ABI | arm64-v8a only | PLAN |
-| Page size | 16 KB kernel; code must be page-size agnostic (queried at runtime) | PLAN |
+| Page size | Code must be page-size agnostic (queried at runtime) and built 16 KB aligned. The tested phone (SM-F966U) uses a 4 KB kernel page size. | PLAN |
 | Toolchain | NDK r29, Gradle + CMake + Cargo (`cargo-ndk`), Jetpack Compose UI | PLAN |
 
 ### 1.3 Architecture in one paragraph
@@ -81,7 +81,7 @@ Six layers. **Xenia Core** (PPC frontend, HIR, `xbyak_aarch64` A64 emitter, Vulk
 | NG-2 | **No copyrighted content bundled.** No game ROMs, ISOs, GOD packages, XEX files, console keys or firmware in the APK, repo, CI or test fixtures. Test fixtures must be synthetic or user-supplied locally. | brief |
 | NG-3 | **No SVE or SVE2 instructions** anywhere (Rust, C++, or linked prebuilts), enforced by binary audit. | PLAN |
 | NG-4 | **No Java/Kotlin `AudioTrack`.** All audio output is native AAudio/Oboe. | PLAN |
-| NG-5 | **No direct `libvulkan.so` linkage.** The emulator builds with `VK_NO_PROTOTYPES=1` and obtains Vulkan only through the dynamic loader path (`adrenotools_open_libvulkan`). | PLAN |
+| NG-5 | **No direct `libvulkan.so` linkage.** The emulator builds with `VK_NO_PROTOTYPES=1` and obtains Vulkan only through a run-time loader handle (libadrenotools is not in the tree; the Rust runtime opens the Android system loader, ADR-0011). | PLAN |
 | NG-6 | **No 4 KB page-size assumptions.** All alignment, mapping and guard logic is page-size agnostic via the `page_size` crate. | PLAN |
 | NG-7 | **No non-arm64-v8a targets.** No x86, x86_64 or 32-bit ARM Android builds in scope. | PM (implied by "arm64-v8a only") |
 | NG-8 | **No Xbox Live / online multiplayer** services. | PM |
@@ -113,7 +113,7 @@ Six layers. **Xenia Core** (PPC frontend, HIR, `xbyak_aarch64` A64 emitter, Vulk
 
 | Scope | Language | Contents |
 |---|---|---|
-| Xenia Core | C++ | PPC frontend, HIR, `xbyak_aarch64` A64 emitter, `A64Backend` (`x19` = PPCContext, `x20` = `virtual_membase`), Vulkan command processor and FBO path, `xboxkrnl`/`xam` HLE |
+| Xenia Core | C++ | PPC frontend, HIR, `xbyak_aarch64` A64 emitter, `A64Backend` (`x19` = A64BackendContext, `x20` = PPCContext*, `x21` = membase), Vulkan command processor and FBO path, `xboxkrnl`/`xam` HLE |
 | Thin Android bridges | C++ (< 200 LOC each) | Glue between Xenia Core and the Rust workspace; no logic that can live in Rust |
 | Rust workspace | Rust | Twelve crates (4.2) at `emulator-core/src/main/rust/`, built with `cargo-ndk` |
 | Android shell | Kotlin / Compose | `:app`: library, SAF picker, Driver Manager, postures, Thermal Mode, controller UI, HUD |
@@ -127,7 +127,7 @@ Six layers. **Xenia Core** (PPC frontend, HIR, `xbyak_aarch64` A64 emitter, Vulk
 | 2 | `adpf_governor` | Closed-loop ADPF plus `AThermal_getThermalHeadroom` (1 Hz poll); two-tier thermal ladder; zero-alloc state machine | FR-THM |
 | 3 | `audio_pipeline` | Exclusive LowLatency AAudio/Oboe; 16000/3 µs XMA2 pump; lock-free SPSC ring; underrun fade; Bluetooth reconnect | FR-AUD |
 | 4 | `saf_vfs` | SAF document tree to `pread` file descriptors; `memfd` wrappers; no JVM byte-array copies over JNI | FR-LIB |
-| 5 | `turnip_loader` | SHA-256 verify of driver ZIP; private extract; `adrenotools_open_libvulkan` in an isolated linker namespace | FR-DRV |
+| 5 | `turnip_loader` | SHA-256 verify of driver ZIP; private extract; sealed-`memfd` load in a `sphal`-parented linker namespace; libadrenotools (`adrenotools_open_libvulkan`) is not in the tree | FR-DRV |
 | 6 | `page_size` | Runtime `sysconf(_SC_PAGESIZE)`; 16 KB alignment helpers; dual-mapped W^X `memfd` helpers | NFR, EC-2, EC-3 |
 | 7 | `exception_bridge` | Async-signal-safe `SIGSEGV` trampoline into C++ MMIO/writewatch; minimal audited `unsafe` | EC-2 |
 | 8 | `writewatch_tracker` | Lock-free dirty-page bitmap; coalesced dirty-range merger for GPU uploads (LSE atomics, NEON bit-scan) | EC-2, NFR-3 |
@@ -142,7 +142,7 @@ FFI hygiene [PLAN]: `#![deny(unsafe_op_in_unsafe_fn)]`; every `unsafe` block car
 
 ### 4.3 Memory and JIT scope (for context; designed in Phase 1)
 
-512 MiB `memfd` physical aliases; guest region `0xE0000000` mapped at offset 0 with a `+0x1000` offset in the A64 emitter; dual-mapped RW/RX `memfd` code cache with `__builtin___clear_cache`; `AHardwareBuffer` zero-copy path with `writewatch_tracker` fallback. GPU settings called out in the Plan: `render_target_path_vulkan = "fbo"`, 1× scale for the 10 MiB eDRAM in 12 MB GMEM, `vulkan_mid_frame_submission_draws = 1300`. [PLAN]
+512 MiB `memfd` physical aliases; guest region `0xE0000000` mapped at offset 0 with a `+0x1000` offset in the A64 emitter; dual-mapped RW/RX `memfd` code cache with `__builtin___clear_cache`; `AHardwareBuffer` zero-copy path with `writewatch_tracker` fallback. GPU settings called out in the Plan: `render_target_path_vulkan = "fbo"`, 1× scale for the 10 MiB eDRAM in 12 MB GMEM, `vulkan_mid_frame_submission_draws = 1312` (the value in the code). [PLAN]
 
 ### 4.4 Architecture diagram
 
@@ -267,7 +267,7 @@ Notation: each epic has requirements (FR-), one or more user stories (US-), and 
 | FR-DRV-1 | Import a Mesa Turnip A8xx driver package (`.zip`, and `.so` if the Architect approves a bare-library path) from SAF. | P0 | PLAN / brief |
 | FR-DRV-2 | Compute SHA-256 of every package and show status: Verified (matches a known-good manifest entry), Unverified (user-imported, hash not in manifest), or Mismatch (blocked). | P0 | PLAN |
 | FR-DRV-3 | Extract to a private app directory with path-traversal protection and ABI/content validation (presence of `libvulkan_freedreno.so`, arm64 ELF). | P0 | PLAN (AppSec) + PM |
-| FR-DRV-4 | Load via `adrenotools_open_libvulkan` in an isolated linker namespace, rootless, before any Vulkan call. No direct `libvulkan.so` link. | P0 | PLAN |
+| FR-DRV-4 | Load via `adrenotools_open_libvulkan` in an isolated linker namespace, rootless, before any Vulkan call. No direct `libvulkan.so` link. Not met by the code: libadrenotools is not in the tree, so the bundled driver cannot be used and the device's own Vulkan driver stays in use (ADR-0011). | P0 | PLAN |
 | FR-DRV-5 | Maintain a driver list: select active, delete, view hash, and keep the previous known-good as an automatic fallback. | P0 | PM |
 | FR-DRV-6 | If a driver fails to initialize (loader error, `vkCreateInstance` failure, crash during init), the app rolls back to the last known-good driver and reports the reason. | P0 | PM |
 | FR-DRV-7 | A pinned known-good Turnip A8xx build is identified by Mesa MR set `39874, 44838, 46551` (Architect locks exact commits in Phase 1). Distribution mode is OQ-3. | P0 | PLAN |
@@ -287,10 +287,10 @@ The Plan defines a **Thermal Mode toggle**, a **closed-loop ADPF + Thermal API g
 
 | ID | Requirement | Pri | Src |
 |---|---|---|---|
-| FR-THM-1 | A Thermal Mode toggle is available in-library and in-game. **Off** = Standard (governor still protects the device). **On** = Thermal Mode: ladder engages earlier and the target is capped conservatively for long sessions. A three-state selector is OQ-5. | P0 | PLAN (toggle) + PM (semantics) |
+| FR-THM-1 | A Thermal Mode toggle is available in-library and in-game. **Off** = Standard: the title keeps its own rate and Android's thermal limits protect the device (ADR-0018). **On** = Thermal Mode: ladder engages earlier and the target is capped conservatively for long sessions. A three-state selector is OQ-5. | P0 | PLAN (toggle) + PM (semantics) |
 | FR-THM-2 | The governor feeds ADPF `PerformanceHintManager` sessions with target and actual work durations and polls `AThermal_getThermalHeadroom` at 1 Hz. | P0 | PLAN |
-| FR-THM-3 | **Two-tier ladder.** Tier 1 (soft): reduce hinted load and shed optional work (e.g., HUD sampling rate, background flush priority). Tier 2 (hard): step the frame-rate limiter down in discrete steps (e.g., 30 to 24 to 20 FPS with even frame pacing) and cap worker threads. Which knobs each tier uses is an Architect ADR. | P0 | PLAN (two-tier) + PM (actions) |
-| FR-THM-4 | **Hysteresis.** Entering a tier uses a higher headroom threshold than leaving it, plus a minimum dwell time, to prevent oscillation. Starting defaults [PM]: enter T1 at headroom ≥ 0.80, exit < 0.70; enter T2 at ≥ 0.95, exit < 0.85; minimum dwell 30 s; recovery steps one tier at a time. Calibrate against 38–43 °C skin temperature on a physical device (OQ-2). | P0 | PM |
+| FR-THM-3 | **Two-tier ladder.** Tier 1 (soft): reduce hinted load and shed optional work (e.g., HUD sampling rate, background flush priority). Tier 2 (hard): step the frame-rate limiter down in discrete steps (e.g., 30 to 24 to 20 FPS with even frame pacing) and cap worker threads. Which knobs each tier uses is an Architect ADR; the frame-rate steps apply in Thermal Mode only (ADR-0018). | P0 | PLAN (two-tier) + PM (actions) |
+| FR-THM-4 | **Hysteresis.** Entering a tier uses a higher headroom threshold than leaving it, plus a minimum dwell time, to prevent oscillation. Starting defaults [PM]: enter T1 at headroom ≥ 0.80, exit < 0.70; enter T2 at ≥ 0.95, exit < 0.85; minimum dwell 30 s; recovery steps one tier at a time. Calibrate against 38–43 °C skin temperature on a physical device (OQ-2). ADR-0015 sets the calibrated values. | P0 | PM |
 | FR-THM-5 | The state machine is zero-allocation and lock-free on the hot path; it never blocks the render thread. | P0 | PLAN |
 | FR-THM-6 | The app shows current thermal state (Cool / Warm / Throttled) in the HUD and a notification-free in-app banner when a tier engages. | P1 | PM |
 | FR-THM-7 | **Bypass-charging guidance.** When the device is charging during a session, the app shows one-time (dismissible, re-enable in settings) guidance on Samsung's "Pause USB Power Delivery" / bypass-charging option to reduce heat, and links to a guide shipped by the Technical Writer. The app does not claim it can toggle the setting unless Phase 1 proves an API exists. | P1 | PLAN (guidance) + PM |
@@ -340,7 +340,7 @@ The Plan defines a **Thermal Mode toggle**, a **closed-loop ADPF + Thermal API g
 | FR-INP-3 | Per-stick and per-trigger deadzone curves are configurable, with sane defaults and a reset. | P1 | PLAN |
 | FR-INP-4 | Haptics/rumble is forwarded where the controller or device supports it; otherwise silently skipped. | P1 | PLAN |
 | FR-INP-5 | Controller button remapping and a controller UI in `:app`. | P1 | PLAN (controller UI) |
-| FR-INP-6 | Touch-overlay fallback for when no controller is connected, which can live in the Flex lower region. | P2 | PM |
+| FR-INP-6 | Touch-overlay fallback for when no controller is connected, which can live in the Flex lower region. Not implemented: a physical gamepad is required. | P2 | PM |
 | FR-INP-7 | A controller disconnect pauses the game (configurable) and shows a reconnect prompt; reconnect resumes with mapping intact. | P0 | PM |
 | FR-INP-8 | The input path from event to emulated pad state is sub-millisecond inside native code (excluding OS/BT latency). | P1 | PLAN |
 
@@ -546,7 +546,7 @@ Sequencing note [PLAN]: M5 (shell) runs in parallel with M3/M4.
 | ID | Risk | Likelihood | Impact | Mitigation | Owner |
 |---|---|---|---|---|---|
 | RK-1 | Sustained 30 FPS is not reachable on some priority titles even when cool (A64 JIT maturity, CPU-bound titles). | Med | High | Make NFR-1 title-scoped; PGO; per-game profiles; publish a compatibility matrix with honest status. | Backend / Data & AI |
-| RK-2 | No physical Fold 7 in the loop, so thermal thresholds (FR-THM-4), NFR-1 and posture behaviour are unverified. | Med | High | Decide OQ-2 at Gate 1; if absent, verify to host tests and simulation, label results "unverified on device", and defer device claims to a user sideload. | Eng. Director |
+| RK-2 | A Fold 7 is not available for every check, so thermal thresholds (FR-THM-4), NFR-1 and posture behaviour are unverified beyond the observations in the root `README.md` section "Verified and unverified". | Med | High | Decide OQ-2 at Gate 1; where no device is available, verify to host tests and simulation, label results "unverified on device", and defer device claims to a user sideload. | Eng. Director |
 | RK-3 | The thermal ladder oscillates or reacts too late because `AThermal_getThermalHeadroom` at 1 Hz is slow relative to the thermal cliff. | Med | High | Trend-based prediction, hysteresis, dwell; tune on-device; keep Tier 1 early. | Backend |
 | RK-4 | SELinux policy or One UI changes break the dual-mapped W^X JIT or the isolated linker namespace for Turnip. | Med | High | Early M2 proof; strict error paths (EC-3); avoid RWX. | Architect |
 | RK-5 | Cross-language ThinLTO fails on an LLVM version mismatch between NDK r29 Clang and `rustc`. | Med | Low | Documented fallback to a batched C ABI (Plan). | DevOps |
@@ -565,7 +565,7 @@ Sequencing note [PLAN]: M5 (shell) runs in parallel with M3/M4.
 | ID | Assumption | If wrong |
 |---|---|---|
 | AS-1 | The Plan is authoritative for crate names, hardware, titles, gates and flags; items tagged [PM] are proposals. | Re-baseline affected IDs. |
-| AS-2 | Fold 7 reports a 16 KB page size kernel, and arm64-v8a is the only ABI. | Page-size-agnostic design still holds; only gate parameters change. |
+| AS-2 | arm64-v8a is the only ABI, and the Fold 7 kernel page size may be 4 KB (as measured on the tested phone) or 16 KB. | Page-size-agnostic design still holds; only gate parameters change. |
 | AS-3 | Users supply their own legally obtained game files and a driver (or use the bundled one per OQ-3). | NG-2 and NFR-13 reassessed. |
 | AS-4 | NDK r29 provides the ADPF and Thermal NDK APIs used. | Fallback per EC-13. |
 | AS-5 | The Jetpack WindowManager provides adequate posture signals for Cover/Flat/Flex on the Fold 7. | Add direct `Display`/sensor fallbacks (Architect). |

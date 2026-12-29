@@ -3,16 +3,16 @@
 | Field | Value |
 |---|---|
 | Document | System & Component Architecture (Phase 1 deliverable) |
-| Target Hardware | Samsung Galaxy Z Fold 7 — Snapdragon 8 Elite (SM8750-AC, Oryon Gen 2, ARMv8.7-A, **no SVE/SVE2**), Adreno 830 (12 MiB GMEM, chip_id `0x44050001`), 16 KiB Linux kernel page size, `arm64-v8a` |
+| Target Hardware | Samsung Galaxy Z Fold 7 — Snapdragon 8 Elite (SM8750-AC, Oryon Gen 2, ARMv8.7-A, **no SVE/SVE2**), Adreno 830 (12 MiB GMEM, chip_id `0x44050001`), `arm64-v8a`. The phone the build was run on (`SM-F966U`, Android 17) reports 4 KiB kernel pages; ELF segments are 16 KiB aligned and the runtime queries the page size. |
 | Upstream Base | `has207/xenia-edge`, branch `edge`, pinned commit `8f8d7a3c70a388715e58161fdddbc98f921d0b8a` (see `adr/0001-upstream-base.md`) |
-| Status | Phase 1 Draft for Gate 2 |
-| Source of Truth | `PRD.md` (v0.1, Gate 1 approved), `FIRM-EXECUTION-PLAN.md`, `UPSTREAM-AUDIT.md` |
+| Status | Design as built at milestone M4 |
+| Source of Truth | `PRD.md` (v0.1, Gate 1 approved), `FIRM-EXECUTION-PLAN.md`, `UPSTREAM-AUDIT.md`, `adr/0011-emulator-host-and-vulkan-loader-baseline.md` |
 
 ---
 
 ## 1. Six-Layer Architecture
 
-Xenia Core (`has207/xenia-edge` static libs, excluding desktop `xenia-app`/wxWidgets) remains in C++ with a minimal patch queue (`third_party/patches/xenia/`, patches P1–P10) to keep rebasing feasible (`NFR-17`). All Android-specific runtime integration, concurrency-critical hot paths, storage/driver verification, and observability live in a 12-crate Rust Cargo workspace at `emulator-core/src/main/rust/`. Every C++ Android glue file under `emulator-core/src/main/cpp/bridges/` is strictly capped at **< 200 LOC** (`GATE-C7`).
+Xenia Core (`has207/xenia-edge` static libs, excluding desktop `xenia-app`/wxWidgets) remains in C++ with a minimal patch queue (`third_party/patches/xenia/`; its `README.md` lists the patches) to keep rebasing feasible (`NFR-17`). The core is compiled from source into `libxenia_android_core.so`; the source tree is not vendored in this repository. A C++ emulator host (`emulator-core/src/main/cpp/host/`, section 7) sits between the Rust runtime and the core: it plays the role of upstream's desktop app (window, audio system, input driver, title launch). All Android-specific runtime integration, concurrency-critical hot paths, storage/driver verification, and observability live in a 14-crate Rust Cargo workspace at `emulator-core/src/main/rust/` (`gpu_mem_pool` and `xenos_texture` are library-only and not linked into the runtime; ADR-0005 amendment 1). Every C++ Android glue file under `emulator-core/src/main/cpp/bridges/` is strictly capped at **< 200 LOC** (`GATE-C7`).
 
 ```mermaid
 flowchart TB
@@ -21,24 +21,24 @@ flowchart TB
     UI_DRV["Driver Manager (SHA-256 + ZIP Import + TU_DEBUG=sysmem)"]
     UI_POS["Posture Manager (WindowManager: Cover / Flat / Flex)"]
     UI_THM["Thermal Mode Toggle & Bypass-Charging Guide"]
-    UI_INP["Controller Mapping & On-Screen Flex Controls"]
+    UI_INP["Controller Mapping (physical gamepads)"]
     UI_HUD["Telemetry HUD & Diagnostic Export"]
   end
 
-  subgraph L5["Layer 5 — JNI / NDK Bridge (C++ / Kotlin, < 200 LOC per file)"]
+  subgraph L5["Layer 5 — JNI / NDK Bridge (C++, 11 files, < 200 LOC per file)"]
     JNI_LIFE["lifecycle_jni.cpp (< 200 LOC)"]
     JNI_SURF["surface_jni.cpp (< 200 LOC)"]
     JNI_SAF["saf_fd_jni.cpp (< 200 LOC)"]
     JNI_INP["input_ndk_bridge.cpp (< 200 LOC)"]
   end
 
-  subgraph L4["Layer 4 — Rust Android Runtime Workspace (12 Crates, emulator-core/src/main/rust/)"]
+  subgraph L4["Layer 4 — Rust Android Runtime Workspace (12 linked crates + 2 library-only, emulator-core/src/main/rust/)"]
     RT["xenia-android-runtime (FFI Facade & Lifecycle)"]
     ADPF["adpf_governor (ADPF + Thermal Ladder)"]
-    AUD["audio_pipeline (AAudio/Oboe + SPSC Ring)"]
+    AUD["audio_pipeline (AAudio + SPSC Ring)"]
     SAF["saf_vfs (pread FD + memfd)"]
     XIR["xex_iso_reader (Zero-Copy Prefetch Ring)"]
-    TUR["turnip_loader (SHA-256 + adrenotools ns + TU_DEBUG=sysmem)"]
+    TUR["turnip_loader (SHA-256 + load-failure reasons + TU_DEBUG=sysmem)"]
     PS["page_size (sysconf + 16 KiB + 4.5 GiB & JIT memfd)"]
     EXB["exception_bridge (Async-Signal-Safe SIGSEGV Wrapper)"]
     WW["writewatch_tracker (LSE/NEON Dirty Bitmap)"]
@@ -47,23 +47,24 @@ flowchart TB
     TEL["telemetry_ring (Lock-Free Ring Buffer)"]
   end
 
-  subgraph L3["Layer 3 — Batched C++ / Rust FFI Boundary"]
-    FFI_CXX["cxx::bridge (Control, Config, SAF VFS, Driver, Lifecycle)"]
+  subgraph L3["Layer 3 — C ABI Boundary (xenia_android_ffi.h, xenia_host.h)"]
+    FFI_CXX["xe_rt_* facade down, xe_host_* into the host (Control, Config, SAF VFS, Driver, Lifecycle)"]
     FFI_C["#[repr(C)] extern C (Hot Path: Frame Present, Audio CB, SIGSEGV, WriteWatch, Telemetry)"]
   end
 
-  subgraph L2["Layer 2 — Xenia Core (C++, has207/xenia-edge @ 8f8d7a3c + Patches P1-P10)"]
+  subgraph L2["Layer 2 — Emulator Host + Xenia Core (C++, has207/xenia-edge @ 8f8d7a3c + patch queue)"]
+    XE_HOST["Emulator host (cpp/host/): UI thread + Window, ImGuiDrawer, emulator thread, AudioSystem, InputDriver, pause worker"]
     XE_CPU["CPU: PPC -> HIR (VEC128 promo, DeadCRStore) -> A64Backend (x19=BackendCtx, x20=PPCContext*, x21=membase, x22-x28 alloc)"]
     XE_GPU["GPU: Command Processor, FBO-only Vulkan 1.4 + VK_KHR_dynamic_rendering, EndSubmissionIfGpuStarved (P7)"]
-    XE_KRN["Kernel/HLE: xboxkrnl, xam, Boost.Context fibers, VFS, XMA2 -> rust_audio_driver (P8)"]
+    XE_KRN["Kernel/HLE: xboxkrnl, xam, Boost.Context fibers, VFS, XMA2 (FFmpeg, P11)"]
   end
 
-  subgraph L1["Layer 1 — Android OS / HAL (NDK r29, 16 KiB Kernel, No libvulkan.so DT_NEEDED)"]
+  subgraph L1["Layer 1 — Android OS / HAL (NDK r29, 4 KiB or 16 KiB kernel pages, No libvulkan.so DT_NEEDED)"]
     OS_SAF["Storage Access Framework (ParcelFileDescriptor)"]
-    OS_AAU["AAudio / Oboe Exclusive LowLatency"]
+    OS_AAU["AAudio Exclusive LowLatency"]
     OS_ADPF["APerformanceHint + AThermal APIs"]
     OS_MEM["memfd_create (4.5 GiB sparse guest + dual-mapped RW/RX JIT)"]
-    OS_VK["Turnip A8xx vulkan.ad08xx.so (sealed memfd + android_dlopen_ext sphal namespace -> /dev/kgsl-3d0)"]
+    OS_VK["System Vulkan loader libvulkan.so (dlopen at run time; device driver)"]
     OS_INP["AInputEvent + Vibrator/Haptics"]
   end
 
@@ -93,11 +94,11 @@ flowchart TB
   IM --> FFI_C
   TEL --> FFI_C
 
-  FFI_CXX --> XE_KRN
-  FFI_CXX --> XE_GPU
-  FFI_C --> XE_CPU
-  FFI_C --> XE_GPU
-  FFI_C --> XE_KRN
+  FFI_CXX --> XE_HOST
+  FFI_C --> XE_HOST
+  XE_HOST --> XE_KRN
+  XE_HOST --> XE_GPU
+  XE_HOST --> XE_CPU
 
   SAF --> OS_SAF
   AUD --> OS_AAU
@@ -120,7 +121,7 @@ Codebase Navigator's audit of `has207/xenia-edge` (`8f8d7a3c`) and `xenia-canary
 | **W^X JIT Default** | Assumed dual-mapped by default | Upstream defaults `writable_executable_memory = true` (RWX); **Patch P3 sets `writable_executable_memory = false` by default on Android** to force dual-mapped RW/RX views, with edge's OS-chosen VA fallback if fixed `0x80000000/0xA0000000` is unavailable. |
 | **Vulkan Render Target Path** | `render_target_path_vulkan = "fbo"` | Edge removed FSI and the cvar; **FBO + `VK_KHR_dynamic_rendering` is the only Vulkan path**. |
 | **Zero-Copy Shared Memory** | `AHardwareBuffer` / zero-copy enabled | Edge enables `shared_memory_zero_copy` / `enable_host_buffer` (requiring `VK_EXT_external_memory_host`) on ARM64, which Mesa Turnip does not advertise. **Disable both (`false`) for Turnip bring-up** (P9) and use `writewatch_tracker`. |
-| **Mid-Frame Submission** | `vulkan_mid_frame_submission_draws = 1300` | Not a cvar upstream; edge hard-codes `kMinDraws=128`/`kDrawsPerCheck=16`/`kMaxQueuedSubmissions=1` in `EndSubmissionIfGpuStarved()`. **Patch P7 (~10 LOC)** exposes `vulkan_mid_frame_submission_draws`. |
+| **Mid-Frame Submission** | `vulkan_mid_frame_submission_draws = 1300` (the shipped profile sets 1312) | Not a cvar upstream; edge hard-codes `kMinDraws=128`/`kDrawsPerCheck=16`/`kMaxQueuedSubmissions=1` in `EndSubmissionIfGpuStarved()`. **Patch P7 (~10 LOC)** exposes `vulkan_mid_frame_submission_draws`. |
 | **Inline `CNTVCT_EL0` Clock** | Unconditional `× 125/48` | Present in edge (`clock_no_scaling && clock_source_raw`); **guarded on `CNTFRQ_EL0 == 19.2 MHz`** at emit time (50 MHz guest / `CNTFRQ_EL0`), falling back to helper call if Oryon reports another frequency. |
 | **Adreno 830 GMEM Glitches** | Assumed GMEM always clean | Community Turnip A830 reports GMEM write page faults; **`turnip_loader` exposes a `TU_DEBUG=sysmem` fallback toggle** prior to driver load. |
 | **`exception_bridge` Scope** | Full SIGSEGV decoder in Rust | Upstream `exception_handler_posix.cc` already decodes ARM64 `esr_context` (WnR); **Rust `exception_bridge` wraps/installs the async-signal-safe trampoline and routes dirty-page marks to `writewatch_tracker`** instead of duplicating ESR decoding. |
@@ -129,46 +130,45 @@ Codebase Navigator's audit of `has207/xenia-edge` (`8f8d7a3c`) and `xenia-canary
 
 ## 3. Data Flow & Runtime Lifecycle
 
-### 3.1 Boot, Driver Load, SAF Mount, and Frame Loop
+### 3.1 Boot, Driver Load, Title Hand-Over, and Frame Loop
 
 ```mermaid
 sequenceDiagram
   autonumber
   participant App as :app (Compose / Activity)
-  participant RT as xenia-android-runtime
+  participant RT as xenia-android-runtime (xe_rt_*)
   participant TUR as turnip_loader
-  participant SAF as saf_vfs / xex_iso_reader
-  participant MEM as page_size / exception_bridge
+  participant HOST as Emulator host (xe_host_*)
   participant XE as Xenia Core (xenia-edge A64 + Vulkan CP)
-  participant PCS as pipeline_cache_store
-  participant AUD as audio_pipeline
   participant TEL as telemetry_ring / adpf_governor
 
-  App->>RT: init_runtime(app_private_dir, active_driver_id, config_toml)
-  RT->>MEM: query_page_size() -> sysconf(_SC_PAGESIZE) (16384)
-  RT->>TUR: load_verified_driver(driver_id, tu_debug_sysmem_flag)
-  TUR-->>TUR: Verify SHA-256 against manifest, extract/check ELF arm64, optional TU_DEBUG=sysmem
-  TUR->>XE: adrenotools_open_libvulkan() -> void* handle (Patch P1)
-  Note over TUR,XE: Zero DT_NEEDED libvulkan.so; VK_NO_PROTOTYPES=1
-  App->>SAF: register_saf_fd(detached_fd, uri_key, size_bytes)
-  App->>RT: launch_title(title_uri_key, surface_native_window)
-  RT->>MEM: create_guest_memfd(4.5 GiB sparse) + create_jit_memfd(RW/RX dual-map, P2/P3)
-  RT->>MEM: install_sigsegv_trampoline() (wraps exception_handler_posix.cc)
-  RT->>PCS: open_store(cache_dir, driver_sha256, pipeline_cache_uuid)
-  RT->>AUD: start_aaudio_exclusive(16000_div_3_us_pump)
-  RT->>XE: boot_xex(xex_iso_reader_handle, vk_loader_handle, surface)
+  App->>RT: xe_rt_init(app_dir, ...)
+  RT->>RT: page_size query; TU_DEBUG=sysmem exported once when the switch is on
+  RT->>HOST: xe_host_start(<filesDir>/xenia, <noBackupFilesDir>/xenia)
+  HOST->>HOST: start UI thread (WindowedAppContext), pause worker
+  App->>RT: xe_rt_update_surface(ANativeWindow)
+  RT->>HOST: xe_host_set_surface(window, w, h)
+  App->>RT: xe_rt_launch_title(uri_key, base_profile_toml)
+  RT->>RT: resolve key: host path, or duplicate the SAF descriptor -> /proc/self/fd/N
+  RT->>HOST: xe_host_launch(path, toml)
+  HOST->>HOST: validate TOML, write xenia-edge.config.toml, start emulator thread
+  HOST->>RT: xe_vulkan_get_injected_handle() (Patch P1)
+  RT-->>HOST: system loader handle (dlopen libvulkan.so)
+  HOST->>XE: config::SetupConfig, LoadGameConfigForFile, Emulator::Setup, SetupSubsystems
+  HOST->>XE: LaunchPath(path)  (P15: descriptor paths are duplicated, not opened)
+  XE-->>HOST: status; BOOTING -> RUNNING, or FAILED with a readable error
+  HOST->>HOST: acquire thermal manager (headroom polling only)
 
-  loop Every Presented Frame (Batched FFI)
-    XE->>MEM: JIT emit into RW alias -> FlushCodeRange on RW+RX (P4) -> execute RX alias
-    XE-->>MEM: Guest store to write-watched page -> SIGSEGV -> exception_bridge -> writewatch_tracker
-    XE->>PCS: lookup/insert SPIR-V & VkPipelineCache (render thread never blocks)
-    XE->>XE: Vulkan FBO + dynamic_rendering (1x eDRAM in 12 MiB GMEM, P7 mid-frame submit, pre-rotation blit)
-    XE->>TEL: on_frame_presented(FrameMetrics) [single batched #[repr(C)] call]
-    TEL->>TEL: Lock-free ring push
-    TEL->>ADPF: report_actual_work_duration + 1 Hz AThermal headroom poll
-    ADPF-->>XE: return FramePacingTarget (target_fps, worker_cap, tier)
+  loop Every 500 ms on the host UI thread
+    HOST->>TEL: xe_rt_on_frame_presented(FrameMetrics) [one batched call, window averages]
+    TEL->>TEL: lock-free ring push, governor update
+    TEL-->>HOST: FramePacingTarget (target_fps, thermal tier)
+    HOST->>XE: framerate_limit = min(profile limit, target) while tier > Cool
+    HOST->>HOST: ANativeWindow_setFrameRate vote
   end
 ```
+
+`xe_rt_core_status()` returns `(core linked ? 0x100 : 0) | XeHostState`; the app polls it every 250 ms while the activity is at least STARTED.
 
 ### 3.2 Foldable Posture & Swapchain Lifecycle
 
@@ -191,7 +191,7 @@ stateDiagram-v2
 
   note right of Flex
     Upper half: letterboxed game viewport
-    Lower half: on-screen controls + HUD (user-toggleable)
+    Lower half: HUD (user-toggleable); input comes from a physical gamepad
     Audio & emulation loop continue uninterrupted
   end note
 ```
@@ -204,13 +204,17 @@ stateDiagram-v2
 
 | Thread Class | Count | Owner | Scheduling / Priority | Allowed Synchronization | Forbidden Operations |
 |---|---|---|---|---|---|
-| **UI / Main Thread** | 1 | Android / Compose (`:app`) | Default UI + `Choreographer` | Atomic snapshot reads from `telemetry_ring`, non-blocking `cxx` control calls | Blocking on emulation, disk I/O, Vulkan calls, or locks held by emulation threads |
-| **Guest CPU / Fiber Threads** | 1–6 (capped by ADPF Tier 2) | Xenia Core (`xenia-edge` Boost.Context fibers) | ADPF PerformanceHint session members | Guest sync primitives, lock-free `writewatch_tracker` atomics, lock-free `telemetry_ring` push | Heap alloc in signal handler, JVM/JNI calls |
+| **UI / Main Thread** | 1 | Android / Compose (`:app`) | Default UI + `Choreographer` | Atomic snapshot reads from `telemetry_ring`, non-blocking `xe_rt_*` control calls (the status word is polled every 250 ms) | Blocking on emulation, disk I/O, Vulkan calls, or locks held by emulation threads |
+| **Guest CPU / Fiber Threads** | Created by the title | Xenia Core (`xenia-edge` Boost.Context fibers) | Not in an ADPF hint session (the host starts the thermal manager with headroom polling only) | Guest sync primitives, lock-free `writewatch_tracker` atomics, lock-free `telemetry_ring` push | Heap alloc in signal handler, JVM/JNI calls |
 | **JIT Emitter / Code Cache** | Inline on Guest CPU thread (per-block mutex) | Xenia Core + `page_size` | Same as Guest CPU | Single `code_cache_write_mutex` protecting RW alias bump allocator | Concurrent RW writes without fence + `FlushCodeRange` on RW and RX aliases |
-| **GPU Command Processor / Present** | 1 | Xenia Core Vulkan CP | ADPF PerformanceHint session member | `pipeline_cache_store` lock-free read / non-blocking flush queue, `writewatch_tracker` range drain | Blocking disk I/O (`FR-PLC-2`), JVM/JNI calls, per-draw FFI crossings (`NG-10`) |
-| **AAudio Real-Time Callback** | 1 | Android AAudio / Oboe | `SCHED_FIFO` / Real-Time audio | Lock-free SPSC ring consumer (`Acquire`/`Release` atomics only) | **Zero** mutexes, **zero** heap allocs, **zero** syscalls, **zero** logging (`FR-AUD-2`) |
-| **XMA2 Audio Pump Thread** | 1 | `audio_pipeline` (Rust) | High priority (`nice -10`) | Lock-free SPSC ring producer, `timerfd` / `clock_nanosleep` at `16000/3 µs` (~5.333 ms) | Blocking UI or GPU locks |
-| **Background Utility Threads** | 3 | Rust Runtime | Low / Background priority | (1) `adpf_governor` 1 Hz `AThermal` poller; (2) `pipeline_cache_store` async zstd + atomic-rename flusher; (3) `xex_iso_reader` `pread` read-ahead worker | Taking any hot-path lock |
+| **GPU Command Processor / Present** | 1 | Xenia Core Vulkan CP | Not in an ADPF hint session | `pipeline_cache_store` lock-free read / non-blocking flush queue, `writewatch_tracker` range drain | Blocking disk I/O (`FR-PLC-2`), JVM/JNI calls, per-draw FFI crossings (`NG-10`) |
+| **AAudio Real-Time Callback** | 1 | Android AAudio | `SCHED_FIFO` / Real-Time audio | Lock-free SPSC ring consumer (`Acquire`/`Release` atomics only) | **Zero** mutexes, **zero** heap allocs, **zero** syscalls, **zero** logging (`FR-AUD-2`) |
+| **Host UI Thread** | 1 | Emulator host (`host.cc`, `host_ui.cc`) | Default | Pumps the `WindowedAppContext`; every 500 ms runs the tick (telemetry report, governor target, frame limit, display-rate vote); owns the `Window`, the `ImGuiDrawer` and the presenter wiring | Blocking on the guest |
+| **Emulator Thread** | 1 per launch attempt | Emulator host | Default | Runs `Emulator::Setup`, `SetupSubsystems` and `LaunchPath`, then ends; failures are published through the host state and `xe_host_last_error` | JNI calls |
+| **Pause Worker** | 1 | Emulator host | Default | Mutes audio, suspends and resumes every fiber-backed guest thread through the guest scheduler, then reports PAUSED or RUNNING | Being waited on by `xe_host_set_paused`, which returns at once |
+| **Title Watcher** | 1, after the title is RUNNING | Emulator host | Default | `Emulator::WaitUntilExit()`; the title's main thread ending by any other path ends the title | Anything else |
+| **Host Audio Pacing Thread** | 1 per audio driver | Emulator host (`host_audio.cc`) | Default | Releases the guest audio semaphore at the guest frame period (`16000/3 µs`, ~5.333 ms) when the AAudio output makes no progress | Blocking the AAudio callback |
+| **Background Utility Threads** | Per crate, when used | Rust Runtime | Low / Background priority | `pipeline_cache_store` async zstd + atomic-rename flusher (the store is not connected to the core); `xex_iso_reader` is a library crate with no thread of its own. Thermal headroom is polled by the host UI tick every 500 ms, not by a Rust thread | Taking any hot-path lock |
 
 ### 4.2 Lock Hierarchy (Deadlock Prevention)
 
@@ -233,7 +237,7 @@ Strict total ordering — a thread holding a lock at rank *N* may only acquire l
 ## 5. Memory Map & 16 KiB Page-Size / Dual-Mapped W^X JIT Model
 
 ### 5.1 Design Invariants
-- **Runtime Page Size:** Never hardcode `4096` or `0x1000` for host allocation, protection, guard pages, or write-watch stride (`NG-6`, `EC-2`). Always query `page_size::host_page_size()` (`sysconf(_SC_PAGESIZE)`, 16,384 bytes on Galaxy Z Fold 7).
+- **Runtime Page Size:** Never hardcode `4096` or `0x1000` for host allocation, protection, guard pages, or write-watch stride (`NG-6`, `EC-2`). Always query `page_size::host_page_size()` (`sysconf(_SC_PAGESIZE)`: 4,096 bytes on the Galaxy Z Fold 7 the build was run on, 16,384 bytes on a 16 KiB kernel).
 - **Only Permitted `0x1000` Constant:** The documented Xbox 360 guest `0xE0000000` physical-remap emitter offset (`+0x1000`, guarded by `NeedsPhysicalRemap()` in `xenia-edge`), tagged with `// ALLOW_4KB_GUEST_OFFSET: ADR-0003`.
 - **Strict W^X:** No mapping ever holds `PROT_READ | PROT_WRITE | PROT_EXEC` simultaneously (`EC-3`); Patch P3 forces `writable_executable_memory = false` on Android.
 
@@ -294,11 +298,77 @@ flowchart LR
 
 | Subsystem | Failure / Stress Event | Required Behavior | Recovery Path |
 |---|---|---|---|
-| **Turnip Driver (`turnip_loader`)** | SHA-256 mismatch, Zip Slip entry, missing entry library (`vulkan.ad08xx.so`), or `vkCreateInstance` failure | Block load; **never** fall back silently to system `libvulkan.so` (`NG-5`). Emit `DriverLoadError`. | Auto-rollback to previous known-good driver (or bundled Turnip A8xx asset) and show Driver Manager banner (`FR-DRV-6`). |
-| **Adreno 830 GMEM Glitches** | Visual corruption / write page faults in GMEM tiled mode | Expose `TU_DEBUG=sysmem` toggle in Driver Manager / per-game config applied by `turnip_loader` before `adrenotools_open_libvulkan`. | User toggles Sysmem Fallback Mode and relaunches title. |
+| **Vulkan driver (`turnip_loader`, loader baseline)** | Driver library cannot be loaded (linker message), does not export `vkGetInstanceProcAddr`, SHA-256 mismatch, Zip Slip entry, or missing entry library | Refuse the driver with the matching status (`XE_STATUS_DRIVER_SHA_MISMATCH`, `XE_STATUS_DRIVER_ZIP_UNSAFE`, `XE_STATUS_DRIVER_ELF_INVALID`, or `XE_STATUS_DRIVER_LOAD_FAILED` when the library cannot be loaded or does not export `vkGetInstanceProcAddr`) and a reason naming the cause; the Android system loader (`dlopen("libvulkan.so")`, never a `DT_NEEDED` entry) stays active. The Driver Manager shows `Driver not loaded (<reason>); the device's own Vulkan driver stays in use`. The system loader is the stated baseline, never a silent substitute (`NG-5`, ADR-0011). | Choose another driver, or keep the stock one. The bundled Turnip package is a Mesa HAL module that exports only `HMI`; it needs a hooked loader (libadrenotools), which is not in the tree, so it cannot be activated. |
+| **Adreno 830 GMEM Glitches** | Visual corruption / write page faults in GMEM tiled mode | `TU_DEBUG=sysmem` is exported once at `xe_rt_init` when the Driver Manager's sysmem switch is on, so a changed switch applies at the next app start. It affects only a loaded Turnip driver, which cannot be loaded at this milestone. | Toggle the switch and restart the app. |
 | **W^X JIT (`page_size`)** | SELinux `EACCES`/`EPERM` on `rx_base` `mmap` | Abort title launch cleanly; never retry-loop or crash silently (`EC-3`). | Display actionable error with `errno` and offer diagnostic bundle export. |
-| **Thermal Governor (`adpf_governor`)** | `AThermal_getThermalHeadroom` approaches 0.80 (T1) / 0.95 (T2) or rapid positive slope | Engage Tier 1 (shed HUD rate, deprioritize background cache flush, adjust ADPF hints) → Tier 2 (step FPS cap `30 → 24 → 20` with even pacing, cap worker threads). Hysteresis: exit T2 `< 0.85`, exit T1 `< 0.70`, min dwell 30 s (`FR-THM-4`). | Stepwise recovery one tier at a time; never terminate app (`EC-1`). If Thermal NDK API unavailable, degrade to frametime-only ADPF hints (`EC-13`). |
+| **Thermal Governor (`adpf_governor`)** | `AThermal_getThermalHeadroom` approaches 0.92 (T1) / 0.97 (T2) or rapid positive slope | The governor's base target is 60 fps. Tier 1 (Warm, entered at 0.92 headroom) targets `min(base, 30)` fps; Tier 2 (Throttled, entered at 0.97) targets `min(base, 20)` fps. Hysteresis: exit T2 `< 0.95`, exit T1 `< 0.90`, 30 s dwell per change; Thermal Mode shifts every threshold 0.10 earlier. The host applies the target to `framerate_limit` only while the tier is above Cool (section 7.6). | Stepwise recovery one tier at a time; never terminate app (`EC-1`). On the measured phone the headroom is `(skin temperature - 15) / 30`, so Tier 1 entry is 42.6 C and Tier 2 entry is 44.1 C (ADR-0015). The values come from one title on one phone; a run with them is unverified. |
 | **Audio (`audio_pipeline`)** | SPSC ring underrun or Bluetooth/wired route change | On underrun: apply 2 ms linear fade-out/fade-in to prevent pop (`FR-AUD-3`). On route disconnect: async rebuild of AAudio stream on pump thread, never blocking callback (`FR-AUD-4`). | Resync ring read/write pointers to emulation clock on stream restart. |
-| **Pipeline Cache (`pipeline_cache_store`)** | Disk full / free space drops near 2 GiB floor, or crash mid-flush | Compute adaptive budget `min(4 GiB, max(0, free_bytes - 2 GiB))`. Evict LRU asynchronously. Flush via `.tmp` + `fsync` + atomic `rename`. On corrupt checksum: delete entry and recompile (`FR-PLC-4/5`). | Never stall render thread; if free space `< 2 GiB`, run memory-only with HUD notice. |
+| **Pipeline Cache (`pipeline_cache_store`, not connected to the core)** | Disk full / free space drops near 2 GiB floor, or crash mid-flush | Compute adaptive budget `min(4 GiB, max(0, free_bytes - 2 GiB))`. Evict LRU asynchronously. Flush via `.tmp` + `fsync` + atomic `rename`. On corrupt checksum: delete entry and recompile (`FR-PLC-4/5`). | Never stall render thread; if free space `< 2 GiB`, run memory-only with HUD notice. |
 | **SAF / ISO Streaming (`saf_vfs`, `xex_iso_reader`)** | Truncated/corrupt ISO/GOD/XEX or revoked SAF URI permission | Return structured error per title; other library entries unaffected (`FR-LIB-6`). | Prompt user to re-grant folder permission or inspect unreadable reason. |
 | **Rust Panic (`panic = "abort"`)** | Unexpected panic inside Rust | Prevented at FFI boundary by defensive checked arithmetic and `Result` propagation (`RK-12`); residual aborts symbolicated via archived split DWARF (`NFR-18`). | Export diagnostic bundle on next launch. |
+
+---
+
+## 7. Emulator Host Layer (C++, ADR-0011)
+
+`emulator-core/src/main/cpp/host/` implements the C ABI in `emulator-core/src/main/cpp/include/xenia_host.h` and plays the role of upstream's desktop application. It makes no JNI calls and installs no signal handlers (upstream owns SIGSEGV, SIGBUS, SIGILL and SIGTRAP). The Rust runtime stays the app's only entry point (`xe_rt_*`): it resolves the title, owns the last error and the pacing policy, and calls the host through `xe_host_*`. The host calls back into the runtime for audio, input, frame pacing, the Vulkan loader handle and the guest memory file. Decision and alternatives: `adr/0011-emulator-host-and-vulkan-loader-baseline.md`; commands and results recorded on the build host: `m4-verification.md`.
+
+### 7.1 C ABI
+
+| Function | Behavior |
+|---|---|
+| `xe_host_is_linked()` | 1 when the Xenia core is linked into the library, else 0 |
+| `xe_host_start(storage_root, cache_root)` | One-time, idempotent setup: base init, storage roots, host UI thread, pause worker |
+| `xe_host_set_surface(window, w, h)` | Attaches or (NULL) detaches the `ANativeWindow`; blocks until the UI thread applied it; the host keeps its own reference |
+| `xe_host_launch(path, config_toml)` | Validates the TOML (`XE_STATUS_INVALID_ARG` plus a readable error), writes it to `<storage_root>/xenia-edge.config.toml`, starts the emulator thread and returns; `XE_STATUS_ALREADY_INITIALIZED` while a title runs |
+| `xe_host_set_paused(paused)` | Records the request and returns at once; `XE_STATUS_OK` in RUNNING or PAUSED, `XE_STATUS_NOT_INITIALIZED` otherwise (including BOOTING) |
+| `xe_host_stop()` | `XE_STATUS_OK` when nothing reached the guest, `XE_STATUS_RESTART_REQUIRED` once a guest has started |
+| `xe_host_get_stats(out)` | `XeHostStats`: frame count, `fps_milli`, title ID, state |
+| `xe_host_last_error(buf, cap)` | The last launch or setup error as UTF-8; returns the full length |
+
+`XeHostState` values: IDLE 0, BOOTING 1, RUNNING 2, PAUSED 3, STOPPING 4, FAILED 5. They and the `XE_STATUS` values are part of the C ABI and are never renumbered. Without an upstream tree the library builds with `host/host_stub.cc`, and every host call returns `XE_STATUS_CORE_NOT_LINKED` (-18).
+
+### 7.2 Parts
+
+| File | Part |
+|---|---|
+| `host/host.cc` | Lifecycle state, the host UI thread, the emulator thread, launch and failure handling, the 500 ms tick, the pause worker, the title watcher, the `xe_host_*` entry points |
+| `host/host_ui.cc`, `host_ui.h` | `HostAppContext` (the UI loop) and `HostWindow`, a `ui::Window` over the app's `ANativeWindow`, including the display-rate vote |
+| `host/host_audio.cc`, `host_audio.h` | `RustAudioSystem` and `RustAudioDriver`, which feed the Rust audio pipeline (AAudio only); there is no upstream audio patch |
+| `host/host_input.cc`, `host_input.h` | `AndroidInputDriver`, which reads the Rust input mapper (physical gamepads only) |
+| `host/host_stub.cc` | The not-linked implementation |
+
+The emulator needs a display window, a running UI loop and an `ImGuiDrawer` (guest message boxes, the storage device selector, sign-in UI and toasts draw over the game). The host forwards no touch input to them, so a gamepad answers guest dialogs. The host registers the listeners upstream's own front end registers (`on_launch`, `on_title_closing`, `on_before_shutdown`, `on_relaunch_failed`, `on_exit`), so a title that launches another title keeps a presenter.
+
+### 7.3 Launch, status, pause, stop and failure
+
+- **Launch.** The emulator thread checks that the Vulkan loader handle and its entry points exist, loads the base profile and the title's preset (`config/<TITLEID>.config.toml`, via upstream's `config::LoadGameConfigForFile`) before any cvar is read, runs `Emulator::Setup` and `SetupSubsystems` (Vulkan graphics system, `RustAudioSystem`, `AndroidInputDriver`), attaches the presenter to the window, then calls `LaunchPath`. BOOTING becomes RUNNING when it succeeds.
+- **Status.** `xe_rt_core_status() = (core linked ? 0x100 : 0) | XeHostState`; the app polls it every 250 ms while the activity is at least STARTED.
+- **Failure.** A launch that fails before the guest starts leaves the state FAILED with a readable error and leaves the process usable for the next launch. Examples of the error text: `Launching the title failed: the file is not a disc image, package or executable the emulator can launch (status C00000BB)` and `Launching the title failed: the title's executable is missing or could not be loaded (status C0000225)`. Upstream paths that would end the process (`xe::FatalError`, an unparsable TOML, an out-of-range internal resolution) are checked first and become launch failures.
+- **Pause.** `xe_host_set_paused` returns at once. The pause worker mutes audio, suspends every fiber-backed guest thread at a safepoint through the core's cooperative guest scheduler, and only then reports PAUSED; resume releases exactly those threads. Guest time is the raw host clock (`clock_no_scaling = true`), so a resumed title sees the elapsed time. Threads the host owns (GPU command processor, audio worker, scheduler dispatch thread) stay alive and wait for work. A guest thread that never reaches a safepoint keeps the request pending and the state stays RUNNING. The app pauses when the activity stops and when the Play destination is left, and remembers a pause requested while the title boots.
+- **Stop.** One title per process. `xe_host_stop` returns `XE_STATUS_RESTART_REQUIRED` once a guest has started, and the app restarts its own process. A stop requested while a launch is still booting makes the launch back out and ends in IDLE.
+- **Title ends by itself.** The exit callbacks (and the title watcher, when the main thread ends otherwise) move the state to STOPPING with a reason (`The title exited`, `The title ended`, `The next title could not be launched`) that the app shows next to the Stop control. Upstream's `std::quick_exit` is not reached.
+
+### 7.4 Vulkan loader baseline
+
+`xe_vulkan_get_injected_handle()` (patch P1) returns the Android system loader, opened at run time by the Rust runtime with `dlopen("libvulkan.so")`. `libvulkan.so` is never a `DT_NEEDED` entry of `libxenia_android_core.so`. A driver library that cannot be loaded, or that does not export `vkGetInstanceProcAddr`, is refused with `XE_STATUS_DRIVER_LOAD_FAILED` and a reason (for a failed load, the linker's own message); the system loader stays active. The bundled Turnip package is a Mesa HAL module that exports only `HMI`, so it needs a hooked loader (libadrenotools), which is not in the tree; the stock driver stays in use. The Driver Manager shows a "Vulkan driver in use" card, marks the chosen entry "Selected" (never "Active"), and reports the reason after "Use and test". Enabling Turnip is an owner decision. Dynamic dependencies of the core-linked library: `libaaudio.so`, `libandroid.so`, `liblog.so`, `libdl.so`, `libm.so`, `libnativewindow.so`, `libc.so`. The C++ runtime is linked statically (`-DANDROID_STL=c++_static`); the APK does not contain `libc++_shared.so`.
+
+### 7.5 How a title reaches the core
+
+- **Real path.** A title in the app's own games folder (`getExternalFilesDir("games")`: `.iso`, `.xex`, and extensionless Games on Demand or Arcade packages recognised by their first four bytes `LIVE`, `PIRS`, `CON `) is passed to the core as its path.
+- **Storage Access Framework descriptor.** A document in a folder picked through the Storage Access Framework (`.iso` only) arrives as `/proc/self/fd/<fd>`. The Rust runtime duplicates the descriptor at launch and keeps the duplicate until the next launch or shutdown. Android refuses to open a provider's document a second time by path, so patch P15 makes `OpenFile` and `MappedMemory::Open` duplicate the descriptor behind such a path instead of opening it. The duplicates share one file position, so one sequential stream can read such a title at a time; a memory-mapped disc image does not depend on the position. A loose `.xex` or a package reads sibling files, which a descriptor cannot provide, so those are offered only from the app's own folder.
+- **Configuration.** The app passes the base profile as TOML text (`app/src/main/assets/profiles/xenia-canary.config.toml`); there is no TOML parser in Rust or Kotlin, and the host only checks that it parses. Per-title presets (`assets/profiles/games/<TITLEID>.toml`) are copied to `<filesDir>/xenia/config/` only when absent, so user edits survive. Presets are settings, not test results.
+
+### 7.6 Pacing
+
+- **Frame limit.** The governor's base target is 60 fps (`FPS_LADDER` 60/40/30/24/20, the divisors of 120 Hz). On each 500 ms tick the host sets upstream's `framerate_limit` to `min(profile limit, governor target)` only while the thermal tier is above Cool, and restores the profile's own limit (0 is unlimited) at Cool. `framerate_limit` throttles presentation in the GPU command processor; guest vblank timing is unchanged.
+- **Thermal.** When a title reaches RUNNING the host acquires the thermal manager (`xe_adpf_ndk_start(nullptr, 0, 0)`: headroom polling, no performance hint session) and polls headroom every 500 ms. Tier thresholds and dwell are in section 6.
+- **Display-rate vote.** The host votes for the rate the title presents at with `ANativeWindow_setFrameRate` (60, the console's video output rate, or the active frame limit), so the 120 Hz panel can settle on an exact multiple. It is a hint to the compositor.
+- **Telemetry.** About twice a second the host reports window averages to the telemetry ring (`xe_rt_on_frame_presented`); the frame time is the window's average, `cpu_work_ns` carries that same average and `gpu_work_ns` is 0; CPU and GPU times are not measured separately.
+
+### 7.7 Not implemented, not verified
+
+- No on-screen touch controller (PRD `FR-INP-6`, priority P2); physical gamepads only (USB or Bluetooth).
+- No rumble; no Xbox music player (XMP) audio.
+- The pipeline cache store (`xe_pcs_*`) is not connected to the core; upstream keeps its own shader storage under `<noBackupFilesDir>/xenia`.
+- The release build was run on a Galaxy Z Fold 7 with one disc image (title ID `4156084E`) on the phone's own Vulkan driver. Unverified on a device: other titles, the custom-driver (Turnip) path, save and load, sessions beyond about 40 minutes, hinge postures, audio quality, battery-power behavior, and any benchmark-grade framerate.

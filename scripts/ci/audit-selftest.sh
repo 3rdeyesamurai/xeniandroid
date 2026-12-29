@@ -93,10 +93,17 @@ def mk(out, lib, stored):
 mk('deflated.apk', 'libs/libgood_neon.so', False)
 mk('stored_unaligned.apk', 'libs/libgood_neon.so', True)
 z = zipfile.ZipFile('wrong_abi.apk', 'w'); z.writestr('lib/armeabi-v7a/libx.so', open('libs/libgood_neon.so', 'rb').read()); z.close()
+for name, body in (('notices.apk', b'# Third-party notices\n'), ('notices_empty.apk', b'')):
+    z = zipfile.ZipFile(name, 'w', compression=zipfile.ZIP_DEFLATED)
+    z.writestr('lib/arm64-v8a/libgood_neon.so', open('libs/libgood_neon.so', 'rb').read())
+    z.writestr('assets/licenses/THIRD_PARTY_NOTICES.md', body); z.close()
 PY
 expect "APK deflated legacy packaging passes"   0 $A --legacy-packaging deflated.apk
 expect "APK STORED unaligned .so rejected"      1 $A --legacy-packaging stored_unaligned.apk
 expect "APK non-arm64 ABI rejected"             1 env CHECKS=APK $A wrong_abi.apk
+expect "LIC licence notices asset passes"       0 env CHECKS=LIC $A notices.apk
+expect "LIC missing notices asset rejected"     1 env CHECKS=LIC $A deflated.apk
+expect "LIC empty notices asset rejected"       1 env CHECKS=LIC $A notices_empty.apk
 
 # Permission / AudioTrack gates using aapt2-linked and hand-made APKs
 JAR="$ANDROID_HOME/platforms/android-36/android.jar"

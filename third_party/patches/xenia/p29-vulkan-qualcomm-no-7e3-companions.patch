@@ -1,0 +1,22 @@
+diff --git a/src/xenia/gpu/vulkan/vulkan_render_target_cache.cc b/src/xenia/gpu/vulkan/vulkan_render_target_cache.cc
+index 765d254..358138e 100644
+--- a/src/xenia/gpu/vulkan/vulkan_render_target_cache.cc
++++ b/src/xenia/gpu/vulkan/vulkan_render_target_cache.cc
+@@ -689,10 +689,13 @@ bool VulkanRenderTargetCache::Initialize() {
+ 
+   // The 2-bit alpha companions of the 7e3 render targets are attached at
+   // color locations 4 to 7 with their own blending, and copied per sample.
+-  alpha_7e3_companions_supported_ = device_properties.maxColorAttachments >=
+-                                        2 * xenos::kMaxColorRenderTargets &&
+-                                    device_properties.independentBlend &&
+-                                    device_properties.sampleRateShading;
++  // Qualcomm's driver (0800.64.8 on the Adreno 830) hangs the GPU in draws with
++  // them until the device is lost, with render passes and dynamic rendering.
++  alpha_7e3_companions_supported_ =
++      device_properties.driverID != VK_DRIVER_ID_QUALCOMM_PROPRIETARY &&
++      device_properties.maxColorAttachments >=
++          2 * xenos::kMaxColorRenderTargets &&
++      device_properties.independentBlend && device_properties.sampleRateShading;
+   if (alpha_7e3_companions_supported_) {
+     VkPipelineLayoutCreateInfo alpha_7e3_copy_pipeline_layout_create_info = {};
+     alpha_7e3_copy_pipeline_layout_create_info.sType =

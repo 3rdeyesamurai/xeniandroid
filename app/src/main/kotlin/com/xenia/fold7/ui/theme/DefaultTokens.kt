@@ -1,5 +1,4 @@
-// GENERATED FILE - DO NOT EDIT.
-// Source of truth: design/tokens/tokens.json (run design/tools/build-tokens.mjs).
+// Hand-maintained; generator (design/tokens) not in tree. Originally generated from design/tokens/tokens.json.
 // Tokens are unverified on a physical Galaxy Z Fold 7 (AGENTS.md honesty rule).
 
 package com.xenia.fold7.ui.theme
@@ -13,17 +12,17 @@ package com.xenia.fold7.ui.theme
 object DefaultTokens {
     val dark = DesignTokens(
         colors = ColorTokens(
-            background = 0xFF07090CL,
-            surface = 0xFF141820L,
-            surfaceVariant = 0xFF242A35L,
-            onBackground = 0xFFE9EDF3L,
-            onSurface = 0xFFE9EDF3L,
-            onSurfaceMuted = 0xFFAAB4C3L,
-            primary = 0xFF8BE15CL,
-            onPrimary = 0xFF0A1400L,
-            error = 0xFFFF9A78L,
+            background = 0xFF000000L,
+            surface = 0xFF0B170EL,
+            surfaceVariant = 0xFF16291BL,
+            onBackground = 0xFFE8F5EAL,
+            onSurface = 0xFFE8F5EAL,
+            onSurfaceMuted = 0xFFB7C9BCL,
+            primary = 0xFF39FF14L,
+            onPrimary = 0xFF031400L,
+            error = 0xFFFFAB91L,
             onError = 0xFF3A0E00L,
-            outline = 0xFF8590A2L,
+            outline = 0xFF6FA37AL,
             statusVerified = 0xFF6EC3FFL,
             statusUnverified = 0xFFFFF50FL,
             statusMismatch = 0xFFFF5A91L,

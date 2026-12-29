@@ -1,9 +1,10 @@
-"""TOML config merger and validator against config.schema.json + Fold 7 invariants."""
+"""TOML config merger and validator: cvars.py table, config.schema.json and Fold 7 invariants."""
 
 from __future__ import annotations
 
 import copy
 import json
+import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -11,15 +12,20 @@ from typing import Any
 
 from jsonschema import Draft202012Validator
 
+from xenia_data.config.cvars import CVARS, INERT, lookup
+
 
 def default_config_schema_path() -> Path:
-    """Locate docs/architecture/contracts/config.schema.json from repo root."""
+    """Locate contracts/config.schema.json from repo root."""
     here = Path(__file__).resolve()
     for parent in here.parents:
-        candidate = parent / "docs" / "architecture" / "contracts" / "config.schema.json"
+        candidate = parent / "contracts" / "config.schema.json"
         if candidate.is_file():
             return candidate
-    raise FileNotFoundError("Could not locate docs/architecture/contracts/config.schema.json")
+    raise FileNotFoundError("Could not locate contracts/config.schema.json")
+
+
+_TITLE_ID_STEM = re.compile(r"[0-9A-F]{8}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,33 +69,45 @@ def merge_configs(
     return merged
 
 
+def _check_table(config: dict[str, Any]) -> list[str]:
+    """Every key must be a cvar of the Android build, in the table of its category."""
+    errors: list[str] = []
+    for section, values in config.items():
+        if not isinstance(values, dict):
+            errors.append(f"table:{section}: top-level keys must be [Category] tables")
+            continue
+        for key in values:
+            if lookup(section, key) is not None:
+                continue
+            reason = INERT.get((section, key))
+            if reason is None:
+                homes = sorted({c.section for c in CVARS if c.name == key})
+                reason = (
+                    f"not a cvar of {section}; it belongs in {', '.join(homes)}"
+                    if homes
+                    else "no such cvar in the Android build"
+                )
+            errors.append(f"table:{section}.{key}: {reason}")
+    return errors
+
+
 def _check_fold7_invariants(
     config: dict[str, Any],
     *,
-    is_game_override: bool,
     require_base_keys: bool,
     strict_gmem_1x: bool,
 ) -> tuple[list[str], list[str]]:
     errors: list[str] = []
     warnings: list[str] = []
 
-    cpu = config.get("CPU", {})
+    memory = config.get("Memory", {})
     gpu = config.get("GPU", {})
-    apu = config.get("APU", {})
-    profile = config.get("Profile", {})
-
-    # Helpful diagnostic for legacy xenia-canary cvar removed in xenia-edge
-    if isinstance(gpu, dict) and "render_target_path_vulkan" in gpu:
-        errors.append(
-            "invariant:GPU.render_target_path_vulkan: legacy xenia-canary cvar was removed in "
-            "xenia-edge; use GPU.vulkan_dynamic_rendering = true (FBO-only path) per "
-            "UPSTREAM-AUDIT.md and config.schema.json"
-        )
+    vulkan = config.get("Vulkan", {})
 
     # Non-negotiable Fold 7 / Adreno 830 / Android safety invariants
-    if isinstance(cpu, dict) and cpu.get("writable_executable_memory") is True:
+    if isinstance(memory, dict) and memory.get("writable_executable_memory") is True:
         errors.append(
-            "invariant:CPU.writable_executable_memory: MUST be false on Android "
+            "invariant:Memory.writable_executable_memory: MUST be false on Android "
             "(strict W^X dual-mapped JIT, EC-3 / Patch P3)"
         )
     if isinstance(gpu, dict):
@@ -103,47 +121,32 @@ def _check_fold7_invariants(
                 "invariant:GPU.enable_host_buffer: MUST be false "
                 "(Patch P9: disabled for Turnip bring-up)"
             )
-        if gpu.get("vulkan_dynamic_rendering") is False:
-            errors.append(
-                "invariant:GPU.vulkan_dynamic_rendering: MUST be true "
-                "(FBO-only dynamic rendering path in xenia-edge)"
-            )
-        if "gpu" in gpu and gpu.get("gpu") != "vulkan":
-            errors.append(f"invariant:GPU.gpu: MUST be 'vulkan', got {gpu.get('gpu')!r}")
 
         for axis in ("draw_resolution_scale_x", "draw_resolution_scale_y"):
             val = gpu.get(axis)
             if isinstance(val, int) and val > 1:
                 msg = (
-                    f"invariant:GPU.{axis}={val}: >1x scale risks spilling 10 MiB eDRAM "
-                    "out of Adreno 830 12 MiB GMEM"
+                    f"invariant:GPU.{axis}={val}: >1x scale triples the GMEM bins of a 720p "
+                    "pass and quadruples its pass-break traffic (W3, est.)"
                 )
                 if strict_gmem_1x:
                     errors.append(msg)
                 else:
                     warnings.append(msg)
-
-    if isinstance(apu, dict) and "apu" in apu and apu.get("apu") != "android":
+    if isinstance(vulkan, dict) and vulkan.get("vulkan_dynamic_rendering") is False:
         errors.append(
-            f"invariant:APU.apu: MUST be 'android' (zero Java AudioTrack, NG-4), "
-            f"got {apu.get('apu')!r}"
+            "invariant:Vulkan.vulkan_dynamic_rendering: MUST be true "
+            "(dynamic rendering is the Turnip render path)"
         )
-
-    if is_game_override:
-        if not isinstance(profile, dict) or not profile.get("title_id"):
-            errors.append("invariant:Profile.title_id: required for per-game override profiles")
-        if not isinstance(profile, dict) or not profile.get("title_name"):
-            errors.append("invariant:Profile.title_name: required for per-game override profiles")
 
     if require_base_keys:
         required_base = {
-            ("CPU", "writable_executable_memory"): False,
-            ("GPU", "gpu"): "vulkan",
-            ("GPU", "vulkan_dynamic_rendering"): True,
+            ("Config", "defaults_date"): 2026121715,
+            ("Memory", "writable_executable_memory"): False,
             ("GPU", "shared_memory_zero_copy"): False,
             ("GPU", "enable_host_buffer"): False,
-            ("GPU", "vulkan_mid_frame_submission_draws"): 1300,
-            ("APU", "apu"): "android",
+            ("Vulkan", "vulkan_dynamic_rendering"): True,
+            ("Vulkan", "vulkan_mid_frame_submission_draws"): 1312,
         }
         for (sec, key), expected in required_base.items():
             sec_obj = config.get(sec)
@@ -162,7 +165,6 @@ def validate_config_dict(
     config: dict[str, Any],
     *,
     schema_path: Path | None = None,
-    is_game_override: bool = False,
     require_base_keys: bool = False,
     strict_gmem_1x: bool = False,
 ) -> ConfigValidationResult:
@@ -173,12 +175,14 @@ def validate_config_dict(
 
     errors: list[str] = []
     for err in sorted(validator.iter_errors(config), key=lambda e: list(e.absolute_path)):
+        if err.validator == "additionalProperties":
+            continue  # reported with a reason by _check_table
         path = ".".join(str(p) for p in err.absolute_path) or "<root>"
         errors.append(f"schema:{path}: {err.message}")
 
+    errors.extend(_check_table(config))
     inv_errors, warnings = _check_fold7_invariants(
         config,
-        is_game_override=is_game_override,
         require_base_keys=require_base_keys,
         strict_gmem_1x=strict_gmem_1x,
     )
@@ -195,7 +199,6 @@ def validate_config_file(
     path: Path,
     *,
     schema_path: Path | None = None,
-    is_game_override: bool = False,
     require_base_keys: bool = False,
     strict_gmem_1x: bool = False,
 ) -> ConfigValidationResult:
@@ -207,7 +210,6 @@ def validate_config_file(
     return validate_config_dict(
         data,
         schema_path=schema_path,
-        is_game_override=is_game_override,
         require_base_keys=require_base_keys,
         strict_gmem_1x=strict_gmem_1x,
     )
@@ -255,7 +257,6 @@ def validate_config_pack(
             g_res = validate_config_file(
                 game_path,
                 schema_path=schema_path,
-                is_game_override=True,
                 strict_gmem_1x=strict_gmem_1x,
             )
             extra_errors = list(g_res.errors)
@@ -264,11 +265,9 @@ def validate_config_pack(
             except (OSError, tomllib.TOMLDecodeError):
                 g_data = {}
 
-            title_id = g_data.get("Profile", {}).get("title_id")
-            if isinstance(title_id, str) and game_path.stem != title_id:
+            if not _TITLE_ID_STEM.fullmatch(game_path.stem):
                 extra_errors.append(
-                    f"naming: filename '{game_path.name}' does not match "
-                    f"Profile.title_id '{title_id}'"
+                    f"naming: '{game_path.name}' must be named <TITLEID as 8 uppercase hex>.toml"
                 )
 
             final_g_res = ConfigValidationResult(
@@ -284,7 +283,6 @@ def validate_config_pack(
             m_res = validate_config_dict(
                 merged,
                 schema_path=schema_path,
-                is_game_override=True,
                 strict_gmem_1x=strict_gmem_1x,
             )
             merged_results[game_path.name] = m_res

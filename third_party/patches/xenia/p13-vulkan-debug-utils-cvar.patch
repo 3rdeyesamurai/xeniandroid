@@ -1,0 +1,38 @@
+diff --git a/src/xenia/ui/vulkan/vulkan_instance.cc b/src/xenia/ui/vulkan/vulkan_instance.cc
+index fc42a1b..58d0d55 100644
+--- a/src/xenia/ui/vulkan/vulkan_instance.cc
++++ b/src/xenia/ui/vulkan/vulkan_instance.cc
+@@ -45,6 +45,19 @@ DEFINE_bool(
+     "the OS debug output.",
+     "Vulkan");
+ 
++// Object names and driver messages are a development aid. Android drivers
++// are exercised least on this path (the Android emulator's driver crashes
++// in vkSetDebugUtilsObjectNameEXT), so it is opt-in there.
++#if XE_PLATFORM_ANDROID
++#define XE_VULKAN_DEBUG_UTILS_DEFAULT false
++#else
++#define XE_VULKAN_DEBUG_UTILS_DEFAULT true
++#endif
++DEFINE_bool(vulkan_debug_utils, XE_VULKAN_DEBUG_UTILS_DEFAULT,
++            "Enable VK_EXT_debug_utils (object names and driver messages) "
++            "when the Vulkan instance offers it. Validation enables it too.",
++            "Vulkan");
++
+ #if XE_PLATFORM_ANDROID
+ extern "C" void* xe_vulkan_get_injected_handle(void);
+ #endif
+@@ -166,8 +179,11 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(
+              .ext_1_1_KHR_get_physical_device_properties2);
+   }
+   // #129.
+-  requested_extensions.emplace(
+-      "VK_EXT_debug_utils", &vulkan_instance->extensions_.ext_EXT_debug_utils);
++  if (cvars::vulkan_debug_utils || validation_level >= 1) {
++    requested_extensions.emplace(
++        "VK_EXT_debug_utils",
++        &vulkan_instance->extensions_.ext_EXT_debug_utils);
++  }
+   // #395.
+   requested_extensions.emplace(
+       "VK_KHR_portability_enumeration",

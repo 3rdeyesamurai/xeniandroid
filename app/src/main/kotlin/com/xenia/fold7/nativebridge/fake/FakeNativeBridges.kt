@@ -40,11 +40,20 @@ class FakeSafVfsBridge(var registerStatus: XeStatus = XeStatus.OK) : SafVfsBridg
     }
 }
 
+private const val STATE_RUNNING = 2
+private const val STATE_PAUSED = 3
+
 class FakeRuntimeBridge : RuntimeBridge {
     val surfaceUpdates = mutableListOf<SurfaceUpdate>()
     val thermalModeCalls = mutableListOf<Boolean>()
     var thermalModeStatus: XeStatus = XeStatus.NOT_INITIALIZED
     var launched: String? = null
+    var launchStatus: XeStatus = XeStatus.CORE_NOT_LINKED
+    var stopStatus: XeStatus = XeStatus.OK
+    var coreStatusWord: Int = 0
+    var lastErrorText: String = ""
+    val pausedCalls = mutableListOf<Boolean>()
+    val launchRequests = mutableListOf<Pair<String, String>>()
     var initialised = false
     var initStatus: XeStatus = XeStatus.OK
     val diagnosticZips = mutableListOf<String>()
@@ -65,14 +74,26 @@ class FakeRuntimeBridge : RuntimeBridge {
     }
 
     override fun launchTitle(uriKey: String, overrideToml: String): XeStatus {
-        launched = uriKey
-        return XeStatus.OK
+        launchRequests += uriKey to overrideToml
+        if (launchStatus == XeStatus.OK) launched = uriKey
+        return launchStatus
     }
 
     override fun stopTitle(): XeStatus {
         launched = null
-        return XeStatus.OK
+        return stopStatus
     }
+
+    /** Mirrors the host: a pause or resume is accepted only while the title is Running or Paused. */
+    override fun setPaused(paused: Boolean): XeStatus {
+        pausedCalls += paused
+        val state = coreStatusWord and 0xFF
+        return if (state == STATE_RUNNING || state == STATE_PAUSED) XeStatus.OK else XeStatus.NOT_INITIALIZED
+    }
+
+    override fun coreStatus(): Int = coreStatusWord
+
+    override fun lastError(): String = lastErrorText
 
     override fun updateSurface(update: SurfaceUpdate): XeStatus {
         surfaceUpdates += update
@@ -82,6 +103,14 @@ class FakeRuntimeBridge : RuntimeBridge {
     override fun setThermalMode(enabled: Boolean): XeStatus {
         thermalModeCalls += enabled
         return thermalModeStatus
+    }
+
+    val fpsFloorCalls = mutableListOf<Int>()
+    var fpsFloorStatus: XeStatus = XeStatus.NOT_INITIALIZED
+
+    override fun setFpsFloor(fps: Int): XeStatus {
+        fpsFloorCalls += fps
+        return fpsFloorStatus
     }
 }
 
@@ -98,8 +127,21 @@ class FakeDriverBridge : DriverBridge {
     /** Expected digests passed to [importZip], in call order (empty string = none). */
     val importedExpectedSha = mutableListOf<String>()
 
+    /** Digests passed to [importPinnedZip], in call order. */
+    val pinnedImportSha = mutableListOf<String>()
+
     override fun importZip(zipFd: Int, expectedSha256: String): DriverImportResult {
         importedExpectedSha += expectedSha256
+        return record(expectedSha256)
+    }
+
+    override fun importPinnedZip(zipFd: Int, pinnedSha256: String): DriverImportResult {
+        pinnedImportSha += pinnedSha256
+        if (pinnedSha256.isBlank()) return DriverImportResult(XeStatus.DRIVER_SHA_MISMATCH, null)
+        return record(pinnedSha256)
+    }
+
+    private fun record(expectedSha256: String): DriverImportResult {
         if (!nextImportStatus.isOk) return DriverImportResult(nextImportStatus, null)
         imports++
         // The fake cannot read the fd, so it trusts a non-empty expected digest the way native would after hashing the ZIP
@@ -126,9 +168,22 @@ class FakeDriverBridge : DriverBridge {
 
     override fun delete(driverId: String): XeStatus = if (installed.removeAll { it.driverId == driverId }) XeStatus.OK else XeStatus.INVALID_ARG
 
+    /** Every [openVulkan] driver id, in call order. */
+    val openedDriverIds = mutableListOf<String>()
+
+    /** What [probeVulkanDriverJson] returns; the default is the stub host's answer (CORE_NOT_LINKED). */
+    var probeJson: String = "{\"error_code\":-18}"
+    var probeCalls = 0
+
     override fun openVulkan(driverId: String, nativeLibDir: String, enableSysmemFallback: Boolean): XeStatus {
+        openedDriverIds += driverId
         lastSysmemFlag = enableSysmemFallback
         return if (driverId in failingDriverIds) XeStatus.DRIVER_LOAD_FAILED else XeStatus.OK
+    }
+
+    override fun probeVulkanDriverJson(): String {
+        probeCalls++
+        return probeJson
     }
 }
 
@@ -149,6 +204,7 @@ class FakeTelemetryBridge : TelemetryBridge {
 class FakeInputEventBridge : InputEventBridge {
     val keys = mutableListOf<Triple<Int, Int, Boolean>>()
     val motions = mutableListOf<MotionAxes>()
+    val connected = mutableListOf<Pair<Int, Boolean>>()
 
     override fun pushKey(playerIdx: Int, keyCode: Int, pressed: Boolean): XeStatus {
         keys += Triple(playerIdx, keyCode, pressed)
@@ -157,6 +213,11 @@ class FakeInputEventBridge : InputEventBridge {
 
     override fun pushMotion(playerIdx: Int, deviceId: Int, axes: MotionAxes): XeStatus {
         motions += axes
+        return XeStatus.OK
+    }
+
+    override fun setConnected(playerIdx: Int, connected: Boolean): XeStatus {
+        this.connected += playerIdx to connected
         return XeStatus.OK
     }
 }

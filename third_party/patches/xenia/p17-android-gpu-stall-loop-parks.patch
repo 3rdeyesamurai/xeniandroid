@@ -1,0 +1,51 @@
+diff --git a/src/xenia/gpu/command_processor.cc b/src/xenia/gpu/command_processor.cc
+index b737ec1..dea15d7 100644
+--- a/src/xenia/gpu/command_processor.cc
++++ b/src/xenia/gpu/command_processor.cc
+@@ -398,6 +398,11 @@ void CommandProcessor::CallInThread(std::function<void()> fn) {
+     if (!pending_fns_.empty() ||
+         !kernel::XThread::IsInThread(worker_thread_.get())) {
+       pending_fns_.push(std::move(fn));
++#if XE_PLATFORM_ANDROID
++      // The Android stall loop parks on the event after a short spin, so a
++      // posted call has to wake it.
++      write_ptr_index_event_->Set();
++#endif
+       return;
+     }
+   }
+@@ -575,8 +580,21 @@ void CommandProcessor::WorkerThreadMain() {
+       PrepareForWait();
+       uint32_t loop_count = 0;
+       do {
++#if XE_PLATFORM_ANDROID
++        // sched_yield is a system call, and a core that keeps making them
++        // never idles. Unless the guest is waiting on this thread, spin for
++        // about the cost of one block-and-wake without entering the kernel,
++        // then park on the event.
++        const bool guest_waits =
++            !held_guest_signals_.empty() ||
++            (zpd_mode_ == ZPDMode::kStrict && zpd_awaited_report_count_);
++        const uint32_t spin_loops = guest_waits ? 500 : 200;
++#else
++        const bool guest_waits = true;
++        const uint32_t spin_loops = 500;
++#endif
+         // If we spin around too much, revert to a "low-power" state.
+-        if (loop_count > 500) {
++        if (loop_count > spin_loops) {
+           constexpr int wait_time_ms = 2;
+           xe::threading::Wait(write_ptr_index_event_.get(),
+                               std::chrono::milliseconds(wait_time_ms));
+@@ -585,8 +603,10 @@ void CommandProcessor::WorkerThreadMain() {
+           if (zpd_mode_ == ZPDMode::kStrict && zpd_awaited_report_count_) {
+             PrepareForWait();
+           }
+-        } else {
++        } else if (guest_waits) {
+           xe::threading::MaybeYield();
++        } else {
++          xe::SpinPause();
+         }
+         loop_count++;
+         // The guest may be spinning on a held-back signal.

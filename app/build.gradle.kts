@@ -7,6 +7,24 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
+val xeniaSideloadSigning = (project.findProperty("xeniaSideloadSigning") as String?) == "true"
+// The property may also come from ~/.gradle/gradle.properties or ORG_GRADLE_PROJECT_xeniaPgo, so an
+// instrumented build fails closed: only `pgo` tasks, and never with a release signing config.
+val xeniaPgoGenerate = (project.findProperty("xeniaPgo") as String?) == "generate"
+if (xeniaPgoGenerate) {
+    if (xeniaSideloadSigning || project.hasProperty("android.injected.signing.store.file")) {
+        throw GradleException("-PxeniaPgo=generate cannot be combined with release signing (xeniaSideloadSigning / injected signing)")
+    }
+    val neutral = setOf("clean", "help", "tasks", "projects", "properties", "dependencies")
+    val bad = gradle.startParameter.taskNames.filter {
+        val name = it.substringAfterLast(':')
+        !name.contains("pgo", ignoreCase = true) && name !in neutral
+    }
+    if (bad.isNotEmpty()) {
+        throw GradleException("-PxeniaPgo=generate builds only the pgo variant (e.g. :app:assemblePgo); refusing $bad")
+    }
+}
+
 android {
     namespace = "com.xenia.fold7"
     compileSdk = libs.versions.compileSdk.get().toInt()
@@ -31,13 +49,32 @@ android {
         }
         release {
             isMinifyEnabled = false
-            signingConfig = null
+            // Unsigned by default: the release key never enters the repo (ADR-0010).
+            // -PxeniaSideloadSigning=true signs with this machine's Android debug key, so the
+            // optimized build can be sideloaded for testing. Never distribute that APK.
+            signingConfig = if (xeniaSideloadSigning) signingConfigs.getByName("debug") else null
+        }
+        // -PxeniaPgo=generate (emulator-core/build.gradle.kts): the instrumented runtime writes its
+        // .profraw to the app's files dir, which `adb shell run-as` reads only from a debuggable app.
+        // It is a separate app (.pgo) signed with the debug key; the release build type never changes.
+        if (xeniaPgoGenerate) {
+            create("pgo") {
+                initWith(getByName("release"))
+                isDebuggable = true
+                applicationIdSuffix = ".pgo"
+                versionNameSuffix = "-pgo-instrumented"
+                signingConfig = signingConfigs.getByName("debug")
+                matchingFallbacks += "release"
+            }
         }
     }
 
     packaging {
         jniLibs {
-            // Required per repo-layout.md and ci-local.sh (--legacy-packaging)
+            // Required per repo-layout.md and ci-local.sh (--legacy-packaging), and load-bearing for Turnip
+            // (ADR-0013): the .so files are extracted into nativeLibraryDir at install, which libadrenotools
+            // uses as its hook directory for libmain_hook.so / libhook_impl.so. With false, the hooks are not
+            // found and the device's own Vulkan driver loads instead. apk_audit.py CHECKS=ADT enforces this.
             useLegacyPackaging = true
         }
     }
@@ -107,9 +144,31 @@ abstract class CheckManifestPermissions : DefaultTask() {
     }
 }
 
+// The licence notices ship as assets/licenses/THIRD_PARTY_NOTICES.md, the path the open-source licences screen reads.
+// Copied from the repository root at build time so there is no second checked-in copy to drift.
+abstract class CopyLicenseNotices : DefaultTask() {
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val notices: RegularFileProperty
+
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
+
+    @TaskAction
+    fun copy() {
+        val dir = outputDir.get().asFile
+        dir.deleteRecursively()
+        notices.get().asFile.copyTo(dir.resolve("licenses/THIRD_PARTY_NOTICES.md"))
+    }
+}
+
 androidComponents {
     onVariants { variant ->
         val capName = variant.name.replaceFirstChar { it.uppercase() }
+        val copyNotices = tasks.register<CopyLicenseNotices>("copy${capName}LicenseNotices") {
+            notices.set(rootProject.layout.projectDirectory.file("THIRD_PARTY_NOTICES.md"))
+        }
+        variant.sources.assets?.addGeneratedSourceDirectory(copyNotices, CopyLicenseNotices::outputDir)
         val check = tasks.register<CheckManifestPermissions>("check${capName}ManifestPermissions") {
             mergedManifest.set(variant.artifacts.get(SingleArtifact.MERGED_MANIFEST))
             report.set(layout.buildDirectory.file("reports/manifest-permissions/${variant.name}.txt"))

@@ -56,6 +56,20 @@ class NativeHudSnapshotParserTest {
     }
 
     @Test
+    fun reportedHudCountersAreShownFromTheCompactSnapshot() {
+        val doc = realDoc.dropLast(1) +
+            ",\"shader_compile_stalls_total\":4,\"pipeline_cache_hit_rate\":0.9750,\"audio_underruns_total\":1}"
+        val s = ok(doc, physical = true)
+        assertEquals(4L, s.shaderCompileStallsTotal)
+        assertEquals(0.975f, s.pipelineCacheHitRate!!, 0.0001f)
+        assertEquals(1L, s.audioUnderrunsTotal)
+        val details = HudModel.from(s, null, DriverBadgeKind.Verified).details.associate { it.label to it.value }
+        assertEquals("4", details["Shader stalls"])
+        assertEquals("97.5%", details["Pipeline cache hit"])
+        assertEquals("1", details["Audio underruns"])
+    }
+
+    @Test
     fun unreportedStatsShowNotAvailableNeverZero() {
         val model = HudModel.from(ok(realDoc, true), null, DriverBadgeKind.Verified)
         val details = model.details.associate { it.label to it.value }
@@ -66,6 +80,30 @@ class NativeHudSnapshotParserTest {
         assertEquals("n/a", details["Audio underruns"])
         assertEquals("n/a", model.pills.single { it.label == "1% LOW" }.value)
         assertEquals("user-turnip-27e400a39cae, Verified", details["Driver"])
+    }
+
+    @Test
+    fun aDriverThatIsOnlySelectedIsNeverShownAsTheOneThatRenders() {
+        val doc = realDoc.dropLast(1) + ",\"thermal_headroom\":0.937,\"driver_name\":\"System Vulkan driver\"}"
+        val s = ok(doc, physical = true)
+        assertEquals("System Vulkan driver", s.driverName)
+        assertEquals("", s.driverStatus)
+        assertFalse(s.tuDebugSysmem)
+        assertEquals(0.937f, s.thermalHeadroom!!, 0.0005f)
+        val model = HudModel.from(s, null, DriverBadgeKind.Verified)
+        val details = model.details.associate { it.label to it.value }
+        assertEquals("System Vulkan driver", details["Driver"])
+        assertEquals("0.94", details["Thermal headroom"])
+        assertEquals("GMEM", model.pills.last().label)
+    }
+
+    @Test
+    fun theSelectedDriverKeepsItsBadgeWhenNativeSaysItRenders() {
+        val doc = realDoc.dropLast(1) + ",\"driver_name\":\"user-turnip-27e400a39cae\"}"
+        val s = ok(doc, physical = true)
+        assertTrue(s.tuDebugSysmem)
+        val driver = HudModel.from(s, null, DriverBadgeKind.Verified).details.single { it.label == "Driver" }
+        assertEquals("user-turnip-27e400a39cae, Verified", driver.value)
     }
 
     @Test

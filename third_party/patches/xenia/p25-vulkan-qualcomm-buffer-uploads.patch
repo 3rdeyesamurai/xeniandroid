@@ -1,0 +1,19 @@
+diff --git a/src/xenia/gpu/vulkan/vulkan_texture_cache.cc b/src/xenia/gpu/vulkan/vulkan_texture_cache.cc
+index efd59de..ba66eeb 100644
+--- a/src/xenia/gpu/vulkan/vulkan_texture_cache.cc
++++ b/src/xenia/gpu/vulkan/vulkan_texture_cache.cc
+@@ -3987,6 +3987,14 @@ bool VulkanTextureCache::AcquireScratchBlitStagingImage(
+ void VulkanTextureCache::InitializeScratchBlit() {
+   const ui::vulkan::VulkanDevice* const vulkan_device =
+       command_processor_.GetVulkanDevice();
++  // Qualcomm's driver allocates kernel memory in every vkCmdCopyImage out of the
++  // staging image and frees it when the command pool is reset, which costs more
++  // CPU time than the rest of the frame. Without the pipelines all uploads use
++  // vkCmdCopyBufferToImage.
++  if (vulkan_device->properties().driverID ==
++      VK_DRIVER_ID_QUALCOMM_PROPRIETARY) {
++    return;
++  }
+   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+   const ui::vulkan::VulkanInstance::Functions& ifn =
+       vulkan_device->vulkan_instance()->functions();
