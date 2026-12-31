@@ -1,9 +1,11 @@
 //! Thread bins: which cores each emulator thread may run on.
 //!
 //! Every core in a cluster shares one clock, set by the cluster's busiest core. Masks come from
-//! each online core's `cpu_capacity`: `all` is every such core, `slow` is every core below the
-//! largest capacity, and `fast` is every core at the largest capacity. Production code never
-//! names a core index or a recorded mask.
+//! each online core's `cpu_capacity`: `all` is every such core, `fast` is every core at the largest
+//! capacity, and `slow` is every core below it with at least half of it. A core with less than half
+//! (the two efficiency cores of the Exynos 2500, at 249 of 1024) is in `slow` only when there is no
+//! other: a guest thread, the graphics command thread or a compiler there stalls the frame. The
+//! Fold 7 has no such core. Production code never names a core index or a recorded mask.
 //!
 //! Guest processor threads that need a fast core are pinned to `fast`: the busiest one always, and
 //! further ones that fill a slower core, up to one thread per fast core. Every other guest
@@ -110,8 +112,8 @@ fn parse_cpu_list(list: &str) -> u64 {
 }
 
 /// Core masks `(all, slow, fast)` from each core's capacity, intersected with `online`. `slow`
-/// is every included core below the largest capacity; `fast` is every included core at that
-/// capacity. `None` when the included cores are all alike, or when `fast` or `slow` is empty.
+/// is every included core below the largest capacity that has at least half of it, or every one
+/// below it when none has; `fast` is every included core at the largest capacity. `None` when the included cores are all alike, or when `fast` or `slow` is empty.
 fn core_masks(capacities: &[u32], online: u64) -> Option<(u64, u64, u64)> {
     let mut fastest = 0u32;
     let mut any = false;
@@ -127,6 +129,7 @@ fn core_masks(capacities: &[u32], online: u64) -> Option<(u64, u64, u64)> {
     }
     let mut all = 0u64;
     let mut slow = 0u64;
+    let mut little = 0u64;
     let mut fast = 0u64;
     for (cpu, capacity) in capacities.iter().copied().enumerate().take(64) {
         if online & (1 << cpu) == 0 {
@@ -134,11 +137,16 @@ fn core_masks(capacities: &[u32], online: u64) -> Option<(u64, u64, u64)> {
         }
         let bit = 1u64 << cpu;
         all |= bit;
-        if capacity < fastest {
+        if capacity == fastest {
+            fast |= bit;
+        } else if capacity >= fastest.div_ceil(2) {
             slow |= bit;
         } else {
-            fast |= bit;
+            little |= bit;
         }
+    }
+    if slow == 0 {
+        slow = little;
     }
     (slow != 0 && fast != 0).then_some((all, slow, fast))
 }
@@ -636,6 +644,20 @@ mod tests {
         assert_eq!(core_masks(&FOLD7, 0x3F), None);
         assert_eq!(parse_cpu_list("0-7"), 0xFF);
         assert_eq!(parse_cpu_list("0-5,7"), 0xBF);
+    }
+
+    #[test]
+    fn efficiency_cores_are_left_out_of_the_slow_bin() {
+        // Recorded on the SM-S741U (Exynos 2500).
+        let exynos_2500 = [249, 249, 628, 628, 628, 628, 628, 731, 731, 1024];
+        assert_eq!(core_masks(&exynos_2500, 0x3FF), Some((0x3FF, 0x1FC, 0x200)));
+        // Only efficiency cores are left beside the fastest one.
+        assert_eq!(core_masks(&exynos_2500, 0x203), Some((0x203, 0x003, 0x200)));
+        // Exactly half is still a slow core.
+        assert_eq!(
+            core_masks(&[512, 511, 1024], 0b111),
+            Some((0b111, 0b001, 0b100))
+        );
     }
 
     #[test]
