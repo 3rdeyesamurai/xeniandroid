@@ -1,0 +1,234 @@
+diff --git a/src/xenia/gpu/pipeline_creation_queue.h b/src/xenia/gpu/pipeline_creation_queue.h
+index cb7cb88..e5c650a 100644
+--- a/src/xenia/gpu/pipeline_creation_queue.h
++++ b/src/xenia/gpu/pipeline_creation_queue.h
+@@ -117,6 +117,12 @@ class PipelineCreationQueue {
+ 
+   bool has_threads() const { return !threads_.empty(); }
+ 
++  // Whether anything is queued or being created.
++  bool IsBusy() {
++    std::lock_guard<std::mutex> lock(lock_);
++    return IsBusyLocked();
++  }
++
+   // Grows or shrinks the pool. Shrink with the queue drained - a thread only
+   // leaves between requests, so anything still queued would be stranded.
+   void SetThreadCount(size_t count) {
+diff --git a/src/xenia/gpu/vulkan/vulkan_pipeline_cache.cc b/src/xenia/gpu/vulkan/vulkan_pipeline_cache.cc
+index c61348c..1155065 100644
+--- a/src/xenia/gpu/vulkan/vulkan_pipeline_cache.cc
++++ b/src/xenia/gpu/vulkan/vulkan_pipeline_cache.cc
+@@ -82,6 +82,13 @@ DEFINE_bool(
+     "geometry shader makes values that are equal at every vertex exact.",
+     "Vulkan");
+ 
++DEFINE_bool(
++    vulkan_quick_pipelines, true,
++    "Samsung GPUs only. Compile a new pipeline without optimization first, so "
++    "what it draws appears sooner, and replace it with an optimized one when "
++    "no other pipelines are being created. Requires pipeline creation threads.",
++    "Vulkan");
++
+ DECLARE_bool(vulkan_dynamic_rendering);
+ DECLARE_bool(spirv_disable_rounding_mode_rte);
+ 
+@@ -358,6 +365,12 @@ bool VulkanPipelineCache::Initialize() {
+     }
+     creation_queue_.SetThreadCount(creation_thread_count);
+   }
++  // Samsung's compiler takes 100 to 700 ms per pixel shader on the Xclipse 950,
++  // about a third less without optimization.
++  quick_pipelines_ = cvars::vulkan_quick_pipelines &&
++                     creation_queue_.has_threads() &&
++                     vulkan_device->properties().driverID ==
++                         VK_DRIVER_ID_SAMSUNG_PROPRIETARY;
+ 
+   return true;
+ }
+@@ -398,6 +411,8 @@ void VulkanPipelineCache::Shutdown() {
+   // Destroy all pipelines.
+   last_pipeline_ = nullptr;
+   late_bound_pipelines_.clear();
++  quick_pipelines_to_replace_.clear();
++  optimized_pixel_shaders_.clear();
+   for (const auto& pipeline_pair : pipelines_) {
+     if (pipeline_pair.second.pipeline != VK_NULL_HANDLE) {
+       dfn.vkDestroyPipeline(device, pipeline_pair.second.pipeline, nullptr);
+@@ -804,6 +819,7 @@ bool VulkanPipelineCache::ConfigurePipeline(
+     creation_arguments.render_pass_key = render_pass_key;
+     pipeline_pair.second.creation_pending.store(true,
+                                                 std::memory_order_relaxed);
++    creation_arguments.compile_mode = GetDrawCompileMode(pixel_shader);
+     creation_queue_.Push(creation_arguments);
+   } else {
+     // Sync mode (no creation threads / async off / no pixel shader without
+@@ -840,6 +856,7 @@ bool VulkanPipelineCache::ConfigurePipeline(
+       pipeline_pair.second.late_bound.store(true, std::memory_order_relaxed);
+       pipeline_pair.second.creation_pending.store(true,
+                                                   std::memory_order_relaxed);
++      creation_arguments.compile_mode = GetDrawCompileMode(pixel_shader);
+       creation_queue_.PushFirst(creation_arguments);
+     } else {
+       shader_stalls_.fetch_add(1, std::memory_order_relaxed);
+@@ -932,6 +949,40 @@ void VulkanPipelineCache::EndSubmission() {
+   // Other pipeline creation isn't awaited. Draws use a placeholder or skip
+   // until it's done.
+   creation_queue_.Notify();
++  if (quick_pipelines_) {
++    QueueQuickPipelineReplacement();
++  }
++}
++
++VulkanPipelineCache::PipelineCompileMode
++VulkanPipelineCache::GetDrawCompileMode(
++    const VulkanShader::VulkanTranslation* pixel_shader) {
++  if (!quick_pipelines_ || !pixel_shader) {
++    return PipelineCompileMode::kOptimized;
++  }
++  // The driver reuses the binary it has for another pipeline's pixel shader,
++  // which is faster still.
++  std::lock_guard<std::mutex> lock(quick_pipelines_mutex_);
++  return optimized_pixel_shaders_.count(pixel_shader)
++             ? PipelineCompileMode::kOptimized
++             : PipelineCompileMode::kQuick;
++}
++
++void VulkanPipelineCache::QueueQuickPipelineReplacement() {
++  // One at a time, so a new scene's pipelines never wait behind these.
++  if (creation_queue_.IsBusy()) {
++    return;
++  }
++  PipelineCreationArguments creation_arguments;
++  {
++    std::lock_guard<std::mutex> lock(quick_pipelines_mutex_);
++    if (quick_pipelines_to_replace_.empty()) {
++      return;
++    }
++    creation_arguments = quick_pipelines_to_replace_.front();
++    quick_pipelines_to_replace_.pop_front();
++  }
++  creation_queue_.PushUnordered(creation_arguments);
+ }
+ 
+ void VulkanPipelineCache::ExpeditePipeline(Pipeline* pipeline) {
+@@ -1878,7 +1929,8 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
+       std::memory_order_acquire);
+   bool creating_placeholder = fragment_shader_override != VK_NULL_HANDLE;
+ 
+-  if (existing_pipeline != VK_NULL_HANDLE) {
++  if (existing_pipeline != VK_NULL_HANDLE &&
++      creation_arguments.compile_mode != PipelineCompileMode::kReplaceQuick) {
+     if (!is_placeholder || creating_placeholder) {
+       // Already have a real pipeline, or trying to create another placeholder.
+       return true;
+@@ -2555,7 +2607,10 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
+   pipeline_create_info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+   pipeline_create_info.pNext =
+       use_dynamic_rendering ? &pipeline_rendering_create_info : nullptr;
+-  pipeline_create_info.flags = 0;
++  pipeline_create_info.flags =
++      creation_arguments.compile_mode == PipelineCompileMode::kQuick
++          ? VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT
++          : 0;
+   pipeline_create_info.stageCount = shader_stage_count;
+   pipeline_create_info.pStages = shader_stages.data();
+   pipeline_create_info.pVertexInputState = &vertex_input_state;
+@@ -2647,6 +2702,12 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
+ void VulkanPipelineCache::StoreCreatedPipeline(
+     const PipelineCreationArguments& creation_arguments, VkPipeline pipeline,
+     bool creating_placeholder) {
++  const PipelineCompileMode compile_mode = creation_arguments.compile_mode;
++  if (pipeline == VK_NULL_HANDLE &&
++      compile_mode == PipelineCompileMode::kReplaceQuick) {
++    // The quick pipeline stays in use.
++    return;
++  }
+   if (pipeline == VK_NULL_HANDLE) {
+     // Nothing else will be created for this entry, so say what it is left as.
+     // Clearing the flag also stops it reporting as "waiting for real" forever,
+@@ -2696,6 +2757,24 @@ void VulkanPipelineCache::StoreCreatedPipeline(
+     }
+   }
+ 
++  if (quick_pipelines_ && !creating_placeholder &&
++      creation_arguments.pixel_shader) {
++    std::lock_guard<std::mutex> lock(quick_pipelines_mutex_);
++    if (compile_mode == PipelineCompileMode::kQuick) {
++      quick_pipelines_to_replace_.push_back(creation_arguments);
++      quick_pipelines_to_replace_.back().compile_mode =
++          PipelineCompileMode::kReplaceQuick;
++    } else {
++      optimized_pixel_shaders_.insert(creation_arguments.pixel_shader);
++    }
++  }
++  if (compile_mode == PipelineCompileMode::kReplaceQuick) {
++    XELOGI("Quick pipeline replaced for VS {:016X}, PS {:016X}",
++           creation_arguments.vertex_shader->shader().ucode_data_hash(),
++           creation_arguments.pixel_shader->shader().ucode_data_hash());
++    return;
++  }
++
+   // Mark as no longer a placeholder (for the case where we just created real).
+   if (!creating_placeholder) {
+     creation_arguments.pipeline->second.is_placeholder.store(
+diff --git a/src/xenia/gpu/vulkan/vulkan_pipeline_cache.h b/src/xenia/gpu/vulkan/vulkan_pipeline_cache.h
+index 831f3cf..74db630 100644
+--- a/src/xenia/gpu/vulkan/vulkan_pipeline_cache.h
++++ b/src/xenia/gpu/vulkan/vulkan_pipeline_cache.h
+@@ -23,6 +23,7 @@
+ #include <mutex>
+ #include <set>
+ #include <unordered_map>
++#include <unordered_set>
+ #include <utility>
+ #include <vector>
+ 
+@@ -408,6 +409,14 @@ class VulkanPipelineCache : public GuestSpirvShaderCache::Host {
+   });
+ 
+   // creation threads, with everything needed from caches pre-looked-up.
++  enum class PipelineCompileMode {
++    kOptimized,
++    // Without optimization, to be replaced later.
++    kQuick,
++    // Optimized, replacing a usable kQuick pipeline.
++    kReplaceQuick,
++  };
++
+   struct PipelineCreationArguments {
+     std::pair<const PipelineDescription, Pipeline>* pipeline;
+     VulkanShader::VulkanTranslation* vertex_shader;
+@@ -419,8 +428,16 @@ class VulkanPipelineCache : public GuestSpirvShaderCache::Host {
+     VkRenderPass render_pass;
+     // For dynamic rendering (VK_KHR_dynamic_rendering / Vulkan 1.3).
+     VulkanRenderTargetCache::RenderPassKey render_pass_key;
++    PipelineCompileMode compile_mode = PipelineCompileMode::kOptimized;
+   };
+ 
++  // How to compile a pipeline a draw is waiting for.
++  PipelineCompileMode GetDrawCompileMode(
++      const VulkanShader::VulkanTranslation* pixel_shader);
++  // Queues the optimized version of one kQuick pipeline if nothing else is
++  // being created.
++  void QueueQuickPipelineReplacement();
++
+   // Can be called from multiple threads. use_try_claim atomically claims the
+   // translation so concurrent callers (draw thread + creation threads)
+   // translate it exactly once, the losers waiting for the winner.
+@@ -659,6 +676,15 @@ class VulkanPipelineCache : public GuestSpirvShaderCache::Host {
+   std::vector<std::pair<VkPipeline, uint64_t>> deferred_destroy_pipelines_;
+   std::mutex deferred_destroy_mutex_;
+ 
++  bool quick_pipelines_ = false;
++  // Guards the two below.
++  std::mutex quick_pipelines_mutex_;
++  // kQuick pipelines in use, to be replaced in this order.
++  std::deque<PipelineCreationArguments> quick_pipelines_to_replace_;
++  // Pixel shaders the driver has an optimized binary of.
++  std::unordered_set<const VulkanShader::VulkanTranslation*>
++      optimized_pixel_shaders_;
++
+   // Shader and pipeline storage.
+   uint32_t shader_storage_title_id_ = 0;
+   std::atomic<bool> shader_storage_file_flush_needed_{false};

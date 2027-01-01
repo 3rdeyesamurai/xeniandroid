@@ -8,9 +8,10 @@ RUST_WS="$REPO_ROOT/emulator-core/src/main/rust"
 BRIDGES_DIR="$REPO_ROOT/emulator-core/src/main/cpp/bridges"
 XENIA_TOOLCHAINS="${XENIA_TOOLCHAINS:-/workspace/toolchains}"
 
-# Load the pinned native toolchain unless the caller already did (or we are in the build container).
+# Load the pinned native toolchain when it is installed (the build container has the pins on PATH instead).
+# env.sh is idempotent. Do not test ANDROID_NDK_ROOT: GitHub runners preset it to their own unpinned NDK.
 ensure_toolchain_env() {
-  if [ -z "${ANDROID_NDK_ROOT:-}" ] && [ -f "$XENIA_TOOLCHAINS/env.sh" ]; then
+  if [ -f "$XENIA_TOOLCHAINS/env.sh" ]; then
     # shellcheck disable=SC1091
     . "$XENIA_TOOLCHAINS/env.sh"
   fi

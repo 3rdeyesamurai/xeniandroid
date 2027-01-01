@@ -1,0 +1,78 @@
+diff --git a/src/xenia/gpu/spirv_shader_translator.cc b/src/xenia/gpu/spirv_shader_translator.cc
+index edc483b..e207278 100644
+--- a/src/xenia/gpu/spirv_shader_translator.cc
++++ b/src/xenia/gpu/spirv_shader_translator.cc
+@@ -215,7 +215,11 @@ SpirvShaderTranslator::Features::Features(
+           vulkan_device->properties().fragmentShaderBarycentric),
+       allow_float_contraction(cvars::spirv_moltenvk_allow_contraction &&
+                               vulkan_device->properties().driverID ==
+-                                  VK_DRIVER_ID_MOLTENVK) {
++                                  VK_DRIVER_ID_MOLTENVK),
++      // Samsung's shader compiler fails an internal check on every pixel shader
++      // with an Invariant output.
++      invariant_fragment_outputs(vulkan_device->properties().driverID !=
++                                 VK_DRIVER_ID_SAMSUNG_PROPRIETARY) {
+   const ui::vulkan::VulkanDevice::Properties& device_properties =
+       vulkan_device->properties();
+   if (device_properties.geometryShader) {
+@@ -3720,8 +3724,10 @@ void SpirvShaderTranslator::StartFragmentShaderBeforeMain() {
+                               int(color_target_index));
+       // Make invariant as pixel shaders may be used for various precise
+       // computations.
+-      builder_->addDecoration(output_fragment_data_rt,
+-                              spv::DecorationInvariant);
++      if (features_.invariant_fragment_outputs) {
++        builder_->addDecoration(output_fragment_data_rt,
++                                spv::DecorationInvariant);
++      }
+       main_interface_.push_back(output_fragment_data_rt);
+       if (!(shader_modification.pixel.alpha_7e3_companions &
+             (UINT32_C(1) << color_target_index))) {
+@@ -3769,7 +3775,9 @@ void SpirvShaderTranslator::StartFragmentShaderBeforeMain() {
+         builder_->addDecoration(
+             output_alpha_7e3, spv::DecorationLocation,
+             int(xenos::kMaxColorRenderTargets + color_target_index));
+-        builder_->addDecoration(output_alpha_7e3, spv::DecorationInvariant);
++        if (features_.invariant_fragment_outputs) {
++          builder_->addDecoration(output_alpha_7e3, spv::DecorationInvariant);
++        }
+         main_interface_.push_back(output_alpha_7e3);
+       }
+     }
+@@ -3782,8 +3790,10 @@ void SpirvShaderTranslator::StartFragmentShaderBeforeMain() {
+                               spv::DecorationLocation, 0);
+       builder_->addDecoration(output_fragment_data_rt0_blend_source_,
+                               spv::DecorationIndex, 1);
+-      builder_->addDecoration(output_fragment_data_rt0_blend_source_,
+-                              spv::DecorationInvariant);
++      if (features_.invariant_fragment_outputs) {
++        builder_->addDecoration(output_fragment_data_rt0_blend_source_,
++                                spv::DecorationInvariant);
++      }
+       main_interface_.push_back(output_fragment_data_rt0_blend_source_);
+     }
+   }
+@@ -3796,7 +3806,9 @@ void SpirvShaderTranslator::StartFragmentShaderBeforeMain() {
+         spv::NoPrecision, spv::StorageClassOutput, type_float_, "gl_FragDepth");
+     builder_->addDecoration(output_fragment_depth_, spv::DecorationBuiltIn,
+                             static_cast<int>(spv::BuiltIn::FragDepth));
+-    builder_->addDecoration(output_fragment_depth_, spv::DecorationInvariant);
++    if (features_.invariant_fragment_outputs) {
++      builder_->addDecoration(output_fragment_depth_, spv::DecorationInvariant);
++    }
+     main_interface_.push_back(output_fragment_depth_);
+   }
+ 
+diff --git a/src/xenia/gpu/spirv_shader_translator.h b/src/xenia/gpu/spirv_shader_translator.h
+index da394c1..9fe9ff7 100644
+--- a/src/xenia/gpu/spirv_shader_translator.h
++++ b/src/xenia/gpu/spirv_shader_translator.h
+@@ -587,6 +587,8 @@ class SpirvShaderTranslator : public ShaderTranslator {
+ 
+     bool allow_float_contraction = false;
+ 
++    bool invariant_fragment_outputs = true;
++
+     // A 2D fetch from a 3D or a stacked texture is a 3D fetch with Z from the
+     // third source component. Shaders always bind 3D textures for their 2D
+     // fetches too, and the modifications for draws having such a texture

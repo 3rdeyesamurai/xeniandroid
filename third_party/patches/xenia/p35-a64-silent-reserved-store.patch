@@ -1,0 +1,46 @@
+diff --git a/src/xenia/cpu/backend/a64/a64_backend.cc b/src/xenia/cpu/backend/a64/a64_backend.cc
+index 8d48879..2b022a4 100644
+--- a/src/xenia/cpu/backend/a64/a64_backend.cc
++++ b/src/xenia/cpu/backend/a64/a64_backend.cc
+@@ -954,7 +954,7 @@ void* A64HelperEmitter::EmitReservedStoreHelper(
+   };
+   constexpr uint32_t kReserveFlagBit = 1u << kA64BackendHasReserveBit;
+   const bool lse = IsFeatureEnabled(kA64EmitLSE);
+-  Label fail, release_fail, claim_mismatch, value_mismatch;
++  Label fail, release_fail, claim_mismatch, value_mismatch, changes_value;
+ 
+   // stwcx. always clears the reservation, stored or not
+   ldr(w8, bctx(offsetof(A64BackendContext, flags)));
+@@ -975,6 +975,32 @@ void* A64HelperEmitter::EmitReservedStoreHelper(
+   // publish the next even value, odd snapshots always fail
+   ldr(w15, bctx(offsetof(A64BackendContext, reserve_generation)));
+   tbnz(w15, 0, fail);
++
++  // A guest spin loop that finds its lock taken stores back the value it
++  // loaded. No thread can tell that store from none, so check the reservation
++  // without claiming: claims from every waiter keep the granule odd and take
++  // the cache line from the thread that would release the lock. A fault on the
++  // load holds no claim.
++  ldr(x16, bctx(offsetof(A64BackendContext, cached_reserve_value_)));
++  if (bit64) {
++    cmp(x2, x16);
++    b(NE, changes_value);
++    ldar(x14, ptr(x1));
++    cmp(x14, x16);
++  } else {
++    cmp(w2, w16);
++    b(NE, changes_value);
++    ldar(w14, ptr(x1));
++    cmp(w14, w16);
++  }
++  b(NE, fail);
++  ldr(w14, ptr(x11));
++  cmp(w14, w15);
++  b(NE, fail);
++  mov(w0, 1);
++  ret();
++
++  L(changes_value);
+   add(w17, w15, 1);
+ 
+   // a fault here leaves the claim in x11 and w17 for the handler

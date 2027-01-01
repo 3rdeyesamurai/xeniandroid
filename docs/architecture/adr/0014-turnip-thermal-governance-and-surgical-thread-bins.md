@@ -59,7 +59,7 @@ Masks are derived from `/sys/devices/system/cpu/cpuN/cpu_capacity` (and online c
 | Mask | Definition |
 |---|---|
 | `all` | Every online core that reported a capacity (recorded Fold 7: `0xFF`) |
-| `slow` | Online cores whose capacity is strictly below the largest (recorded: `0x3F`) |
+| `slow` | Online cores whose capacity is below the largest and at least half of it, or every core below the largest when none is (recorded: `0x3F`; Exynos 2500: `0x1FC`) |
 | `fast` | Online cores whose capacity equals the largest (recorded: `0xC0`) |
 
 When every core has the same capacity, or `fast` or `slow` is empty after intersecting with the online set, bins do nothing (every touched thread keeps `all`).

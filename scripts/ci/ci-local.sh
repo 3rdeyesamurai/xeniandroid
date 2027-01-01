@@ -112,7 +112,7 @@ find_apk() { # variant -> path or empty
 }
 gate_gradle() {
   [ -x ./gradlew ] && [ -f settings.gradle.kts ] || skip "no Gradle project (gradlew + settings.gradle.kts) yet"
-  ./gradlew --no-daemon --console=plain clean assembleDebug
+  ./gradlew --no-daemon --console=plain clean assembleDebug assembleRelease
 }
 rust_ws() { [ -f "$RUST_WS/Cargo.toml" ] || skip "no Cargo workspace at emulator-core/src/main/rust yet"; }
 gate_fmt()    { rust_ws; cargo fmt --manifest-path "$RUST_WS/Cargo.toml" --all -- --check; }
@@ -174,7 +174,7 @@ gate_apk_n14() { local apk; apk="$(find_apk debug)"; [ -n "$apk" ] || skip "no d
 gate_c11() {
   local rc=0
   if [ -f "$RUST_WS/Cargo.lock" ]; then (cd "$RUST_WS" && cargo audit) || rc=1; else echo "(no Cargo.lock yet: cargo-audit skipped)"; fi
-  gitleaks detect --source "$REPO_ROOT" --no-banner --redact || rc=1
+  gitleaks detect --source "$REPO_ROOT" --no-banner --redact --verbose || rc=1
   return "$rc"
 }
 audit_target() { # path
@@ -198,7 +198,7 @@ case "$MODE" in
   list)
     cat <<'EOF'
 TOOL    toolchain pins (this script --check-toolchain)
-C1      ./gradlew clean assembleDebug
+C1      ./gradlew clean assembleDebug assembleRelease
 C2      cargo fmt --check ; cargo clippy --workspace --all-targets -D warnings ; cargo test --workspace (also --features alloc_guard once it exists)
 C3      cargo +$XENIA_MIRI_TOOLCHAIN miri test (audio_pipeline telemetry_ring writewatch_tracker pipeline_cache_store input_mapper exception_bridge page_size[-Zmiri-tree-borrows] gpu_mem_pool adpf_governor[default and -Zmiri-tree-borrows])
 C4/C5/C6 apk_audit.py on the debug APK (16 KiB ELF, zero SVE/SVE2/SME, zero libvulkan DT_NEEDED) + wrappers check-*.sh
@@ -221,7 +221,7 @@ EOF
 esac
 
 gate TOOL "toolchain matches pins" check_toolchain
-gate C1   "Gradle assembleDebug" gate_gradle
+gate C1   "Gradle assembleDebug assembleRelease" gate_gradle
 gate C2a  "cargo fmt --check" gate_fmt
 gate C2b  "cargo clippy -D warnings" gate_clippy
 gate C2c  "cargo test --workspace" gate_test

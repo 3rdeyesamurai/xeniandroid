@@ -1,0 +1,3 @@
+# Findings checked by hand, one fingerprint per line: commit:file:rule:line.
+# The preference name "thermal.sustained30" assigned to KEY_SUSTAINED_30; not a credential.
+aece331b44bfe7a048ef69217f0d72f2cc1fe231:app/src/main/kotlin/com/xenia/fold7/thermal/ThermalViewModel.kt:generic-api-key:118
