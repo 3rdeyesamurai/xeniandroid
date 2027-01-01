@@ -174,7 +174,7 @@ gate_apk_n14() { local apk; apk="$(find_apk debug)"; [ -n "$apk" ] || skip "no d
 gate_c11() {
   local rc=0
   if [ -f "$RUST_WS/Cargo.lock" ]; then (cd "$RUST_WS" && cargo audit) || rc=1; else echo "(no Cargo.lock yet: cargo-audit skipped)"; fi
-  gitleaks detect --source "$REPO_ROOT" --no-banner --redact || rc=1
+  gitleaks detect --source "$REPO_ROOT" --no-banner --redact --verbose || rc=1
   return "$rc"
 }
 audit_target() { # path
