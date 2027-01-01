@@ -1,5 +1,5 @@
 diff --git a/src/xenia/cpu/backend/a64/a64_backend.cc b/src/xenia/cpu/backend/a64/a64_backend.cc
-index 8d48879..2b022a4 100644
+index 8d48879..c0f8490 100644
 --- a/src/xenia/cpu/backend/a64/a64_backend.cc
 +++ b/src/xenia/cpu/backend/a64/a64_backend.cc
 @@ -954,7 +954,7 @@ void* A64HelperEmitter::EmitReservedStoreHelper(
@@ -11,16 +11,18 @@ index 8d48879..2b022a4 100644
  
    // stwcx. always clears the reservation, stored or not
    ldr(w8, bctx(offsetof(A64BackendContext, flags)));
-@@ -975,6 +975,32 @@ void* A64HelperEmitter::EmitReservedStoreHelper(
+@@ -975,6 +975,46 @@ void* A64HelperEmitter::EmitReservedStoreHelper(
    // publish the next even value, odd snapshots always fail
    ldr(w15, bctx(offsetof(A64BackendContext, reserve_generation)));
    tbnz(w15, 0, fail);
 +
 +  // A guest spin loop that finds its lock taken stores back the value it
-+  // loaded. No thread can tell that store from none, so check the reservation
-+  // without claiming: claims from every waiter keep the granule odd and take
-+  // the cache line from the thread that would release the lock. A fault on the
-+  // load holds no claim.
++  // loaded. Claiming for that keeps the granule odd and stalls every lwarx on
++  // it, so move the generation to the next even value in one step instead. The
++  // step can't be skipped: it cancels other reservations and orders this
++  // thread's earlier stores before the next stwcx., without which a thread
++  // that announces itself and then sleeps is never woken. A fault on the load
++  // holds no claim.
 +  ldr(x16, bctx(offsetof(A64BackendContext, cached_reserve_value_)));
 +  if (bit64) {
 +    cmp(x2, x16);
@@ -34,9 +36,21 @@ index 8d48879..2b022a4 100644
 +    cmp(w14, w16);
 +  }
 +  b(NE, fail);
-+  ldr(w14, ptr(x11));
-+  cmp(w14, w15);
-+  b(NE, fail);
++  add(w17, w15, 2);
++  if (lse) {
++    mov(w14, w15);
++    casal(w14, w17, ptr(x11));
++    cmp(w14, w15);
++    b(NE, fail);
++  } else {
++    Label publish_retry;
++    L(publish_retry);
++    ldaxr(w14, ptr(x11));
++    cmp(w14, w15);
++    b(NE, claim_mismatch);
++    stlxr(w13, w17, ptr(x11));
++    cbnz(w13, publish_retry);
++  }
 +  mov(w0, 1);
 +  ret();
 +

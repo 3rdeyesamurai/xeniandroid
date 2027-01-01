@@ -1,0 +1,97 @@
+diff --git a/src/xenia/kernel/xobject.cc b/src/xenia/kernel/xobject.cc
+index 1c7a061..08ff10e 100644
+--- a/src/xenia/kernel/xobject.cc
++++ b/src/xenia/kernel/xobject.cc
+@@ -9,6 +9,7 @@
+ 
+ #include "xenia/kernel/xobject.h"
+ 
++#include <algorithm>
+ #include <array>
+ #include <optional>
+ 
+@@ -370,6 +371,12 @@ bool CooperativeWaiterFifo::MayAcquire(XThread* thread) {
+   return waiters_.empty() || waiters_.front() == thread;
+ }
+ 
++size_t CooperativeWaiterFifo::CountAhead(XThread* thread) {
++  std::lock_guard<std::mutex> lock(lock_);
++  return std::find(waiters_.begin(), waiters_.end(), thread) -
++         waiters_.begin();
++}
++
+ bool CooperativeWaiterFifo::HasWaiters() {
+   std::lock_guard<std::mutex> lock(lock_);
+   return !waiters_.empty();
+@@ -511,8 +518,7 @@ X_STATUS XObject::Wait(uint32_t wait_reason, uint32_t processor_mode,
+               WaitCallback();
+               return AcquireStatus();
+             }
+-            // Only the front-of-queue fiber may take a permit (no-op for
+-            // events).
++            // Permits belong to the waiters in line first.
+             if (!CooperativeMayAcquire(self)) {
+               return std::nullopt;
+             }
+@@ -636,8 +642,7 @@ X_STATUS XObject::SignalAndWait(XObject* signal_object, XObject* wait_object,
+               wait_object->WaitCallback();
+               return wait_object->AcquireStatus();
+             }
+-            // Only the front-of-queue fiber may take a permit (no-op for
+-            // events).
++            // Permits belong to the waiters in line first.
+             if (!wait_object->CooperativeMayAcquire(self)) {
+               return std::nullopt;
+             }
+diff --git a/src/xenia/kernel/xobject.h b/src/xenia/kernel/xobject.h
+index c41c16b..e6d36d7 100644
+--- a/src/xenia/kernel/xobject.h
++++ b/src/xenia/kernel/xobject.h
+@@ -46,6 +46,8 @@ class CooperativeWaiterFifo {
+   bool Remove(XThread* thread);
+   // True when |thread| is first in line (or no one is queued).
+   bool MayAcquire(XThread* thread);
++  // Waiters in line before |thread|, or all of them when it is not queued.
++  size_t CountAhead(XThread* thread);
+   bool HasWaiters();
+ 
+  private:
+diff --git a/src/xenia/kernel/xsemaphore.cc b/src/xenia/kernel/xsemaphore.cc
+index 1493e92..bf44cbf 100644
+--- a/src/xenia/kernel/xsemaphore.cc
++++ b/src/xenia/kernel/xsemaphore.cc
+@@ -12,6 +12,7 @@
+ #include "xenia/base/logging.h"
+ #include "xenia/kernel/guest_scheduler.h"
+ #include "xenia/kernel/kernel_state.h"
++#include "xenia/kernel/xthread.h"
+ #include "xenia/memory.h"
+ 
+ namespace xe {
+@@ -86,13 +87,25 @@ void XSemaphore::CooperativeWaitEnd(XThread* thread) {
+   }
+ }
+ 
++// Every waiter ahead is owed a permit and the rest are free to take. Making a
++// waiter behind another one wait regardless times out a zero-timeout poll that
++// overlaps someone else's, which tells a title its full semaphore is empty.
+ bool XSemaphore::CooperativeMayAcquire(XThread* thread) {
+-  return waiters_.MayAcquire(thread);
++  if (waiters_.MayAcquire(thread)) {
++    return true;
++  }
++  auto global_lock = global_critical_region_.Acquire();
++  return host_count_ > 0 &&
++         static_cast<size_t>(host_count_) > waiters_.CountAhead(thread);
+ }
+ 
+ void XSemaphore::WaitCallback() {
+   auto global_lock = global_critical_region_.Acquire();
+   host_count_ -= 1;
++  // Out of line along with its permit, or it would be counted as owed another.
++  if (XThread::IsInThread()) {
++    waiters_.Remove(XThread::GetCurrentThread());
++  }
+   memory()
+       ->TranslateVirtual<X_KSEMAPHORE*>(guest_object())
+       ->header.signal_state = host_count_;
